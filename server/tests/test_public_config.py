@@ -28,7 +28,7 @@ class PublicConfigTests(unittest.TestCase):
         job = workflow.split('  server-offline:', 1)[1].split('  server-docker:', 1)[0]
         self.assertIn('python3.12 server/tests/run_offline.py', job)
         self.assertIn("python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'", job)
-        self.assertIn('python3.12 tools/native_trace_test.py', job)
+        self.assertNotIn('tools/native_trace_test.py', job)
         self.assertIn('actions/setup-python@', job)
         self.assertIn("python-version: '3.11'", job)
         self.assertIn('python3 server/tests/run_offline.py', job.split("python-version: '3.11'")[1])
