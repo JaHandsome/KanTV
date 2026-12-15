@@ -239,6 +239,7 @@ class TestMediaSnapshot(unittest.TestCase):
         return self.db.query_one('SELECT * FROM sources')
 
     def test_same_url_metadata_change_invalidates_old_proof_and_lineup(self):
+        self.db.set_meta(f'slow_retry:{self.sid}', 'exhausted')
         changed = dict(self.entry, drm='widevine', kid='new-kid', drm_key=None,
                        encryption='cbcs', keyformat='new-format', caps_required='{"widevine":true}')
         self.discovery.ingest([changed], changed['origin'])
@@ -248,6 +249,7 @@ class TestMediaSnapshot(unittest.TestCase):
         self.assertEqual(row['status'], 'candidate')
         self.assertIsNone(row['av'])
         self.assertIsNone(row['last_verified'])
+        self.assertIsNone(self.db.get_meta(f'slow_retry:{self.sid}'))
         self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
 
     def test_only_signature_rotation_keeps_verification_and_source_identity(self):

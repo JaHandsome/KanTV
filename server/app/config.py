@@ -82,7 +82,7 @@ DEFAULT_SETTINGS = {
     'active_reverify_per_round': 30,
     'retention_days': 90,
     'verify_cache_hours': 24,
-    'slow_reverify_hours': 2,  # 分辨率和音轨达标、仅慢速或样本不足的候选优先复验
+    'slow_reverify_hours': 2,  # 分辨率和音轨达标、仅慢速或样本不足的候选可提前复验一次
     # 2026-09-25（方案A）：质量弱频道（首发阵容吞吐干净线不足）也获得候选验证预算。
     # 背景："数量够但全是慢线"的频道过去永远排不到验证（翡翠台 9 线在役仅 1 条干净，
     # 21 个候选 4 天未复验）。False 退回"仅数量弱优先"的两层旧行为。
@@ -226,6 +226,18 @@ def _deep_merge(base, override):
     return out
 
 
+def _merge_settings(data):
+    settings = _deep_merge(DEFAULT_SETTINGS, data)
+    # 老配置只指定了吞吐门槛时，准入和排线也沿用该值。显式质量门槛优先。
+    health = data.get('health', {})
+    quality = data.get('quality', {})
+    if (isinstance(health, dict) and 'throughput_realtime_ratio' in health
+            and isinstance(quality, dict) and 'max_deliverable_ratio' not in quality):
+        settings['quality']['max_deliverable_ratio'] = health['throughput_realtime_ratio']
+    _compile_private_source_origins(settings)
+    return settings
+
+
 def _load_json(path, default):
     """读 JSON；文件缺失/损坏时返回默认值并记 WARNING，不抛异常（仅首次加载使用）。"""
     if not os.path.isfile(path):
@@ -278,10 +290,7 @@ class Config(object):
     # ---------- 加载 ----------
     def load(self):
         """首次加载：读 4 个配置文件并与默认值深合并。"""
-        self.settings = _deep_merge(
-            DEFAULT_SETTINGS,
-            _load_json(os.path.join(self.config_dir, 'settings.json'), {}))
-        _compile_private_source_origins(self.settings)
+        self.settings = _merge_settings(_load_json(os.path.join(self.config_dir, 'settings.json'), {}))
         self.channels = _deep_merge(
             DEFAULT_CHANNELS,
             _load_json(os.path.join(self.config_dir, 'channels.json'), {}))
@@ -309,13 +318,14 @@ class Config(object):
             if data is None:
                 log.error('配置热加载失败, 保留上一轮生效配置: %s', fname)
                 continue
-            merged = _deep_merge(default, data)
             if attr == 'settings':
                 try:
-                    _compile_private_source_origins(merged)
+                    merged = _merge_settings(data)
                 except ValueError as exc:
                     log.error('配置热加载失败, 保留上一轮生效配置: %s (%s)', fname, redact_exc(exc))
                     continue
+            else:
+                merged = _deep_merge(default, data)
             updates.append((attr, fname, merged))
         with self.lock:
             for attr, fname, merged in updates:

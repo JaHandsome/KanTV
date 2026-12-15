@@ -80,6 +80,7 @@ class TestQualityWeakPriority(_Base):
     """方案A：质量弱频道候选验证排序（三层）。"""
 
     def _setup_quality_weak_vs_healthy(self):
+        self.cfg.channels['channels'] = ['CHAN_A', 'CHAN_B', 'CHAN_C']
         # 频道A：3 条有效线但 2 条吞吐脏（干净=1 < 2）-> 质量弱；候选 score 10
         make_deliverable_line(self.db, 'http://x/a1.m3u8', 'CHAN_A', 90, ratio=0.2)
         make_deliverable_line(self.db, 'http://x/a2.m3u8', 'CHAN_A', 80, ratio=1.5)

@@ -778,6 +778,8 @@ class SourceDiscovery(object):
                     "ttfb_ms=NULL,backoff_until=NULL WHERE id=?", [(sid,) for sid in to_invalidate])
                 conn.executemany('DELETE FROM lineups WHERE source_id=?',
                                 [(sid,) for sid in to_invalidate])
+                conn.executemany("DELETE FROM meta WHERE key='slow_retry:' || ?",
+                                [(sid,) for sid in to_invalidate])
             conn.executemany("""
                 INSERT INTO source_origins(source_id,origin,first_seen,last_seen)
                 SELECT id,?,?,? FROM sources WHERE url_key=?

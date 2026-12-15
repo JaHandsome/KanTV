@@ -6,6 +6,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from urllib.parse import urljoin, urlparse
 
 from app import bitstream, urlkey
@@ -28,6 +29,9 @@ log = get_logger('verifier')
 BACKOFF_DAYS = [3, 7, 30]
 COOLDOWN_CODES = (403, 404)
 COOLDOWN_DAYS = 30
+MEDIA_PROBE_SECONDS = 45
+RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
+RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
 
 # 探测结果 type -> container（record() 在探针未显式给 container 时的兜底推断）
 _CONTAINER_BY_TYPE = {'HLS': 'hls', 'FLV': 'flv', 'DASH': 'dash', 'unsupported': ''}
@@ -556,44 +560,60 @@ def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
     return '未知内容(%dB,%s)' % (len(data), ct[:18])
 
 
-def _bounded_net(net, deadline):
+def _playlist_net(net):
+    """清单请求只受单次请求预算和整轮截止时间约束。"""
     if isinstance(net, _RoundNet):
-        return _RoundNet(net.net, min(deadline, net.deadline), net.timeout, net.media_semaphore)
+        return net, net.deadline
+    deadline = time.monotonic() + MEDIA_PROBE_SECONDS
     if isinstance(net, NetClient):
-        return _RoundNet(net, deadline, net.cfg.settings['limits']['timeout_s'])
-    return net
+        net = _RoundNet(net, deadline, net.cfg.settings['limits']['timeout_s'])
+    return net, deadline
 
 
-def _sample(net, url, ua, size, deadline):
-    """Only full segments count towards bitrate, throughput or equality."""
-    gate = None
-    raw = net
-    if isinstance(net, _RoundNet):
-        gate = net.media_semaphore
-        deadline = min(deadline, net.deadline)
-        raw = net.net
-    # Waiting consumes the probe and round budgets, but is not download time.
+class _RoundExpired(TimeoutError):
+    """媒体采样尚未开始就耗尽整轮预算，不能记为单源失败。"""
+
+
+@contextmanager
+def _media_phase(net, round_deadline):
+    """每个源只排队一次，拿到名额后再为全部音视频请求计时。"""
+    if not isinstance(net, _RoundNet):
+        yield net, round_deadline
+        return
+    gate = net.media_semaphore
     if gate is not None:
-        remaining = max(0.0, deadline - time.monotonic())
-        if not remaining or not gate.acquire(timeout=remaining):
-            raise TimeoutError
+        remaining = round_deadline - time.monotonic()
+        if remaining <= 0 or not gate.acquire(timeout=remaining):
+            raise _RoundExpired
     try:
-        started = time.monotonic()
-        if started >= deadline:
-            raise TimeoutError
-        timing = {}
-        if isinstance(raw, NetClient):
-            budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
-            _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
-                                             require_complete=True, timing=timing)
-        else:
-            _, body, _, final = _fetch_ex(net, url, ua, size)
-            if len(body) >= size:
-                raise NetBodyLimitError('partial sample')
-        elapsed = time.monotonic() - started
+        now = time.monotonic()
+        if now >= round_deadline:
+            raise _RoundExpired
+        deadline = min(now + MEDIA_PROBE_SECONDS, round_deadline)
+        yield _RoundNet(net.net, deadline, net.timeout), deadline
     finally:
         if gate is not None:
             gate.release()
+
+
+def _sample(net, url, ua, size, deadline):
+    """Time one complete segment within the source's existing media slot."""
+    started = time.monotonic()
+    if isinstance(net, _RoundNet):
+        deadline = min(deadline, net.deadline)
+    if started >= deadline:
+        raise TimeoutError
+    timing = {}
+    raw = net.net if isinstance(net, _RoundNet) else net
+    if isinstance(raw, NetClient):
+        budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
+        _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
+                                         require_complete=True, timing=timing)
+    else:
+        _, body, _, final = _fetch_ex(net, url, ua, size)
+        if len(body) >= size:
+            raise NetBodyLimitError('partial sample')
+    elapsed = time.monotonic() - started
     if not body:
         raise ValueError('empty segment')
     first = timing.get('first_byte')
@@ -650,8 +670,7 @@ def _measurement(idx, uri, data, ms, elapsed, first, final):
 
 def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
     """Select a video rendition, then inspect up to three complete adjacent segments."""
-    deadline = time.monotonic() + 45
-    net = _bounded_net(net, deadline)
+    net, round_deadline = _playlist_net(net)
     variant = {}
     audio_url = None
     req_url = net.enc(url) if re.search(r'[^\x00-\x7f]', url) else url
@@ -693,33 +712,42 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             return {'alive': False, 'why': 'master循环'}
         seen.add(cur)
         depth += 1
-    out = _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture)
-    if not out.get('alive'):
-        return out
-    out.update(codecs=codecs_all, declared_width=variant.get('width'),
-               declared_height=variant.get('height'))
-    out['fps'] = out.get('fps') or variant.get('fps')
-    if audio_url and out.get('has_video') and not out.get('has_audio'):
-        # Separate audio renditions must also contain live, downloadable media.
+    # Resolve the selected audio playlist (including redirects) before taking a media slot.
+    # Only use its result if the video samples have no embedded audio.
+    audio = None
+    if audio_url:
         try:
-            _, body, _, base = _fetch_ex(net, audio_url, ua, limit)
-            audio = _hls_samples(net, base, body, ua, deadline, aes_probe_bytes, None)
+            _, audio_body, _, audio_base = _fetch_ex(net, audio_url, ua, limit)
         except Exception as exc:
             audio = _fail_result(exc)
-        if audio.get('verdict_reason') in ('init_undetermined', 'key_unreachable'):
-            # Keep the video route identity but use the actual audio fetch failure for retry.
-            return dict(out, alive=False, verdict_reason=audio['verdict_reason'],
-                        why=audio.get('why'), code=audio.get('code'))
-        if (audio.get('has_audio') and not audio.get('verdict_reason')
-                and audio.get('encryption') in ('', out.get('encryption'))):
-            out.update(has_audio=True, audio_codec=audio.get('audio_codec'))
-            out['sample_count'] = min(out['sample_count'], audio['sample_count'])
-            for key in ('ratio', 'ttfb_ms'):
-                if audio.get(key) is not None:
-                    out[key] = max(audio[key], out.get(key) or 0)
-        elif not audio.get('alive') or (audio.get('has_audio') and audio.get('sample_count', 0) < 2):
-            out.setdefault('verdict_reason', 'incomplete_samples')
-            out['audio_incomplete'] = True
+    with _media_phase(net, round_deadline) as (media, deadline):
+        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture)
+        if not out.get('alive'):
+            return out
+        out.update(codecs=codecs_all, declared_width=variant.get('width'),
+                   declared_height=variant.get('height'))
+        out['fps'] = out.get('fps') or variant.get('fps')
+        if audio_url and out.get('has_video') and not out.get('has_audio'):
+            # Separate audio renditions must also contain live, downloadable media.
+            if audio is None:
+                try:
+                    audio = _hls_samples(media, audio_base, audio_body, ua, deadline, aes_probe_bytes, None)
+                except Exception as exc:
+                    audio = _fail_result(exc)
+            if audio.get('verdict_reason') in ('init_undetermined', 'key_unreachable'):
+                # Keep the video route identity but use the actual audio fetch failure for retry.
+                return dict(out, alive=False, verdict_reason=audio['verdict_reason'],
+                            why=audio.get('why'), code=audio.get('code'))
+            if (audio.get('has_audio') and not audio.get('verdict_reason')
+                    and audio.get('encryption') in ('', out.get('encryption'))):
+                out.update(has_audio=True, audio_codec=audio.get('audio_codec'))
+                out['sample_count'] = min(out['sample_count'], audio['sample_count'])
+                for key in ('ratio', 'ttfb_ms'):
+                    if audio.get(key) is not None:
+                        out[key] = max(audio[key], out.get(key) or 0)
+            elif not audio.get('alive') or (audio.get('has_audio') and audio.get('sample_count', 0) < 2):
+                out.setdefault('verdict_reason', 'incomplete_samples')
+                out['audio_incomplete'] = True
     if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
         # Admission for protected HLS must pass the key and capability gates first.
         out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
@@ -840,8 +868,7 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
 
     返回 dict（键名与 HLS 路径对齐，供 record() 复用）。
     """
-    deadline = time.monotonic() + 45
-    net = _bounded_net(net, deadline)
+    net, round_deadline = _playlist_net(net)
     try:
         # MPD 抓取下限 4MB：TVB 某些 MPD（SegmentTimeline 密集）>512KB，按调用方 limit 会截断
         _st, body, _ct, final = _fetch_ex(
@@ -927,6 +954,11 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
                declared_width=video['width'], declared_height=video['height'],
                av='未判定(init段未判定)', note='MPD:dynamic')
     settings = _settings_from_net(net)
+    with _media_phase(net, round_deadline) as (media, deadline):
+        return _dash_samples(media, video, audio, out, ua, deadline, capture, settings)
+
+
+def _dash_samples(net, video, audio, out, ua, deadline, capture, settings):
     size = throughput_max_bytes(settings)
     for track, kind in ((video, 'video'), (audio, 'audio')):
         if not track or not track['init']:
@@ -1054,9 +1086,8 @@ def _quality_reason(result, quality):
             if not prefix and q['require_verified_resolution']:
                 return reason or 'unverified_resolution'
             continue
-        label = quality_label_for(w, h)
-        if minimum in (1080, 2160):
-            if label != '4K' and (minimum == 2160 or label != '1080p'):
+        if minimum in RESOLUTION_LABELS:
+            if quality_label_for(w, h) not in RESOLUTION_LABELS[minimum]:
                 return 'below_min_resolution'
         elif (h or 0) < minimum:
             return 'below_min_resolution'
@@ -1278,12 +1309,15 @@ class Verifier(object):
 
         sid = source['id']
         retry_key = f'verify_fail_streak:{sid}'
+        slow_key = f'slow_retry:{sid}'
+        if verdict == 'ok' or verdict_reason not in RETRYABLE_MEDIA_REASONS:
+            conn.execute('DELETE FROM meta WHERE key=?', (slow_key,))
         if verdict != 'ok' and _src('status') == 'active':
             why = (result.get('why') or '').rsplit(':', 1)[-1]
             fetch_failure = verdict == 'fail' or verdict_reason in ('init_undetermined', 'key_unreachable')
             code = result.get('code')
             transient = retryable_status(code) if code is not None else is_transport_reason(why)
-            if verdict_reason == 'incomplete_samples' or (fetch_failure and transient):
+            if verdict_reason in RETRYABLE_MEDIA_REASONS or (fetch_failure and transient):
                 # Playlist liveness resets sources.fail_streak independently of media quality.
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1
@@ -1295,6 +1329,15 @@ class Verifier(object):
             conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
         conn.execute('DELETE FROM meta WHERE key=?', (retry_key,))
+        if verdict == 'abnormal' and verdict_reason in RETRYABLE_MEDIA_REASONS:
+            # 只记录连续判定。分辨率和音轨是否允许提前复验由选批时的配置决定。
+            # 旧库首次写入时看上次判定；已有 pending 或 exhausted 均不能重新领一次。
+            conn.execute("""
+                INSERT INTO meta(key, value)
+                SELECT ?, CASE WHEN verdict_reason IN (?, ?) THEN 'exhausted' ELSE 'pending' END
+                FROM sources WHERE id=? AND status='candidate'
+                ON CONFLICT(key) DO UPDATE SET value='exhausted'""",
+                (slow_key, *RETRYABLE_MEDIA_REASONS, sid))
         if alive:
             label = quality_label_for(result.get('width'), result.get('height'))
             host = result.get('host') or urlkey.host(source['url'])
@@ -1435,10 +1478,13 @@ class Verifier(object):
                     out[key] += 1
         return out
 
+    def _target_channels(self):
+        targets = self.cfg.channels.get('channels') or ()
+        return tuple(dict.fromkeys(k for k in targets if k))
+
     def _active_reverify(self):
         settings = self.cfg.settings
-        targets = self.cfg.channels.get('channels') or []
-        channels = tuple(dict.fromkeys(k for k in targets if k))
+        channels = self._target_channels()
         if not channels:
             return []
         marks = ','.join('?' * len(channels))
@@ -1468,14 +1514,15 @@ class Verifier(object):
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
 
-        过滤：仅频道非空、缓存与退避都已到期的 candidate。普通缓存 24h，
-        实测分辨率和音轨达标、仅慢速或样本不足的候选默认 2h 后可复验。
+        过滤：仅目标频道中缓存与退避都已到期的 candidate。普通缓存 24h，
+        实测分辨率和音轨达标、仅慢速或样本不足的候选默认 2h 后可提前复验一次。
         排序（P1-F 弱频道优先，2026-09-25 扩展为三层）：
           tier0 数量弱：有效线路（active+video 且 profile ∈ DELIVERABLE_PROFILES）
                 < _WEAK_MIN_LINES —— 看不了的频道最紧急；
           tier1 质量弱：首发阵容吞吐干净线不足 _WEAK_MIN_LINES —— "数量够但全是
                 慢线"的频道（原两层设计里永远排不到验证预算）；
-          tier2 其他。同级优先复验上述短缓存候选，各组按 score DESC。
+          tier2 其他。同级优先复验等待最久的短缓存候选，同时间按 score DESC。
+        普通候选至少预留半批，名额不足时互补。
         开关 settings.verify_quality_weak_enabled=False 时退回两层旧行为。
         """
         settings = self.cfg.settings
@@ -1483,20 +1530,28 @@ class Verifier(object):
         cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
         retry_cutoff = iso_plus_hours(-int(settings.get(
             'slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours'])))
-        # 只取排序字段，整行（含 drm_key）留到入选后再取。
-        rows = self.db.query("""
-            SELECT id, channel_key, score, fast_retry FROM (
+        channels = self._target_channels()
+        scope = 'AND channel_key IN (' + ','.join('?' * len(channels)) + ')' if channels else ''
+        minimum = quality['min_deliverable_height']
+        labels = RESOLUTION_LABELS.get(minimum, ())
+        label_marks = ','.join('?' * len(labels)) or 'NULL'
+        # 只取排序字段，整行（含 drm_key）留到入选后再取。旧库没有标记时允许一次提前复验。
+        rows = self.db.query(f"""
+            SELECT id, channel_key, score, last_verified, fast_retry FROM (
                 SELECT id, channel_key, score, last_verified,
-                       CASE WHEN verdict_reason IN ('slow', 'incomplete_samples')
-                                  AND height >= ? AND (? = 0 OR has_audio = 1)
+                       CASE WHEN verdict_reason IN (?, ?)
+                                  AND (height >= ? OR quality_label IN ({label_marks}))
+                                  AND (? = 0 OR has_audio = 1)
+                                  AND COALESCE(retry.value, 'pending') = 'pending'
                             THEN 1 ELSE 0 END AS fast_retry
-                FROM sources WHERE status='candidate' AND channel_key != ''
+                FROM sources s LEFT JOIN meta retry ON retry.key = 'slow_retry:' || s.id
+                WHERE status='candidate' AND channel_key != '' {scope}
                   AND (backoff_until IS NULL OR backoff_until < ?)
             )
             WHERE last_verified IS NULL
                OR last_verified <= CASE WHEN fast_retry THEN ? ELSE ? END""",
-            (quality['min_deliverable_height'], quality['require_audio'], utcnow(),
-             retry_cutoff, cache_cutoff))
+            (*RETRYABLE_MEDIA_REASONS, minimum, *labels, quality['require_audio'], *channels,
+             utcnow(), retry_cutoff, cache_cutoff))
         line_counts = self._line_counts()
         quality_enabled = bool(self.cfg.settings.get(
             'verify_quality_weak_enabled',
@@ -1514,8 +1569,19 @@ class Verifier(object):
             return 2
 
         rows.sort(key=lambda r: (tier(r['channel_key']), -r['fast_retry'],
-                                 -float(r['score'] or 0.0)))
-        picked = [r['id'] for r in rows[:batch_size]]
+                                 (r['last_verified'] or '') if r['fast_retry'] else '',
+                                 -float(r['score'] or 0.0), r['id']))
+        regular_count = sum(not r['fast_retry'] for r in rows)
+        retries_left = max(batch_size // 2, batch_size - regular_count)
+        picked = []
+        for row in rows:
+            if len(picked) >= batch_size:
+                break
+            if row['fast_retry']:
+                if not retries_left:
+                    continue
+                retries_left -= 1
+            picked.append(row['id'])
         if not picked:
             return []
         full = {}
@@ -1653,9 +1719,16 @@ class Verifier(object):
             if t0 >= deadline:
                 return None
             # DRM 期望值取自已入库的清单。worker 只探测，超时后不能自行落库。
-            r = probe(net, row['url'], ua, limit=probe_limit,
-                      unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
-                      expect_drm=row['drm'], expect_kid=row['kid'])
+            try:
+                r = probe(net, row['url'], ua, limit=probe_limit,
+                          unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
+                          expect_drm=row['drm'], expect_kid=row['kid'])
+            except _RoundExpired:
+                return None
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    return None
+                raise
             finished = time.monotonic()
             if finished >= deadline:
                 return None  # 整轮耗尽预算不能作为单源失败证据

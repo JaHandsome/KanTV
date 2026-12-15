@@ -70,6 +70,21 @@ class TestConfigFaultTolerance(unittest.TestCase):
         self.assertEqual(cfg.settings['limits']['net_concurrency'], 16)  # 同组其余补齐
         self.assertEqual(cfg.settings['schedule']['probe_minutes'], 30)  # 其他组不受影响
 
+    def test_legacy_ratio_inherits_on_load_and_reload_unless_quality_is_explicit(self):
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.75}}')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .75)
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.8},'
+                    '"quality":{"max_deliverable_ratio":0.9}}')
+        cfg.reload()
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .9)
+        self.assertEqual(cfg.settings['health']['throughput_realtime_ratio'], .8)
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.85},"quality":{}}')
+        cfg.reload()
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .85)
+        self.assertEqual(cfg.settings['quality']['min_deliverable_height'], 1080)
+        self.assertEqual(DEFAULT_SETTINGS['quality']['max_deliverable_ratio'], .95)
+
     def test_unicode_bom_or_garbage_falls_back(self):
         """编码异常（二进制垃圾）-> 默认值不崩。"""
         with open(os.path.join(self.tmp, 'config', 'repos.json'), 'wb') as f:

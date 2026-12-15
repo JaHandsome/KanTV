@@ -308,7 +308,8 @@ class Database(object):
                     "('blacklisted','candidate') AND last_seen < ?", (ocutoff,)).rowcount
             if c4 or c5:
                 conn.execute("""DELETE FROM meta
-                    WHERE (key GLOB 'landing:*' OR key GLOB 'verify_fail_streak:*') AND NOT EXISTS (
+                    WHERE (key GLOB 'landing:*' OR key GLOB 'verify_fail_streak:*'
+                           OR key GLOB 'slow_retry:*') AND NOT EXISTS (
                         SELECT 1 FROM sources WHERE id=CAST(substr(meta.key,instr(meta.key,':')+1) AS INTEGER))""")
             # v7/v8：客户端回流记录与协议级事件（旧库无该表 -> 跳过，不打断其余裁剪）
             c6 = 0
