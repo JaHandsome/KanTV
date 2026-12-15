@@ -42,6 +42,8 @@ class ChannelBrowsePanel(
         fun play(channel: ChannelEntity, sourceIndex: Int? = null)
         fun showChannelSources(channel: ChannelEntity)
         fun showGroupChannels(groupTitle: String?)
+        /** GROUPS 页首行"搜索频道"：打开电视端搜索面板。 */
+        fun showSearch()
         fun showSettings()
         fun notifyProgrammeUnavailable(message: String)
         suspend fun loadEpg(refs: List<EpgChannelRef>): EpgGuide
@@ -52,6 +54,9 @@ class ChannelBrowsePanel(
 
     /** 分组行的焦点标记（GROUPS 页"确认进入该组"的判定依据）。 */
     data class GroupTarget(val title: String?)
+
+    /** GROUPS 页首行"搜索频道"的焦点标记（确认/右键打开搜索）。 */
+    object SearchTarget
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -84,16 +89,20 @@ class ChannelBrowsePanel(
         }
         panel.addView(ui.title("选择分类"))
         panel.addView(ui.body("每个频道只列一次 · 确认/右键查看频道"))
+        val searchButton = ui.tvButton("搜索频道", onRowFocused = ::rememberRowFocus) { host.showSearch() }
+        searchButton.tag = SearchTarget
         if (channels.isEmpty()) {
+            panel.addView(searchButton)
             panel.addView(ui.body("还没有频道"))
             panel.addView(ui.tvButton("前往设置", onRowFocused = ::rememberRowFocus) { host.showSettings() })
         } else {
             val groups = channels.groupBy { ChannelDirectory.category(it) }
             val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            rows.addView(searchButton)
             val allButton = ui.tvButton("全部频道    ${channels.size}", onRowFocused = ::rememberRowFocus) {
                 host.showGroupChannels(null)
             }
-            val groupButtons = mutableListOf(allButton)
+            val groupButtons = mutableListOf(searchButton, allButton)
             allButton.tag = GroupTarget(null)
             rows.addView(allButton)
             var focusTarget: View? = allButton
@@ -111,8 +120,8 @@ class ChannelBrowsePanel(
                 rows.addView(button)
                 groupButtons += button
             }
-            focusRowKey?.takeIf { it.startsWith("group:") }?.let { remembered ->
-                focusTarget = groupButtons.firstOrNull { focusKeyOf(it.tag) == remembered }
+            focusRowKey?.let { remembered ->
+                groupButtons.firstOrNull { focusKeyOf(it.tag) == remembered }?.let { focusTarget = it }
             }
             val scroll = ScrollView(activity).apply { addView(rows) }
             linkVerticalFocus(groupButtons, scroll)
@@ -290,6 +299,7 @@ class ChannelBrowsePanel(
     }
 
     private fun focusKeyOf(tag: Any?): String? = when (tag) {
+        is SearchTarget -> "search"
         is GroupTarget -> "group:${tag.title}"
         is ChannelEntity -> "channel:${tag.id}"
         else -> null

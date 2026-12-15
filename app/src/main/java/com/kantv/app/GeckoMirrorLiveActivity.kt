@@ -15,11 +15,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import com.kantv.app.catalog.AppPreferences
-import com.kantv.app.catalog.CatalogDatabase
-import com.kantv.app.catalog.CatalogRepository
 import com.kantv.app.catalog.ChannelDirectory
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.catalog.SecretBox
+import com.kantv.app.catalog.HubWiring
 import com.kantv.app.epg.DefaultEpgRepository
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.epg.EpgGuide
@@ -38,6 +36,10 @@ import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.ui.ChannelBrowseAnchor
 import com.kantv.app.ui.ChannelBrowseNav
 import com.kantv.app.ui.ChannelBrowsePanel
+import com.kantv.app.ui.ChannelSearchPanel
+import com.kantv.app.ui.hubBadgeLabel
+import com.kantv.app.catalog.ChannelAliasStore
+import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.ui.ChannelSourceLabels
 import com.kantv.app.ui.PlaybackMenuAction
 import com.kantv.app.ui.PlaybackMenuOverlay
@@ -278,6 +280,12 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     /** 浏览面板挂载层：独立于 container 其它子 View，整层清场不影响网页与播放器。 */
     private lateinit var browseRoot: FrameLayout
     private lateinit var browsePanel: ChannelBrowsePanel
+    /** 与 MainActivity 共用同一份电视端搜索面板。 */
+    private lateinit var searchPanel: ChannelSearchPanel
+    private val searchHubRoutes by lazy { HubRouteRegistry(HubWiring.store(this)) }
+    /** 搜索面板来源：从 GROUPS 进则返回键回 GROUPS，菜单/搜索键进则返回键关浮层回画面。 */
+    private var searchFromGroups = false
+    private val searchAliasCache by lazy { ChannelAliasStore.of(this) }
     /** 浏览浮层当前页（null = 未打开）；键位判定与 MainActivity.Screen.browsePage 同口径。 */
     private var browseScreen: ChannelBrowseNav.Page? = null
     private var browseChannels: List<ChannelEntity> = emptyList()
@@ -285,7 +293,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     private var browseCurrent: ChannelEntity? = null
     /** 作废跨轮次的异步频道加载：再次打开/关闭时旧结果不得落屏。 */
     private var browseLoadGeneration = 0L
-    private val browseRepository by lazy { CatalogRepository(CatalogDatabase.get(this), SecretBox()) }
+    private val browseRepository by lazy { HubWiring.repository(this) }
     private val browseShowing: Boolean get() = browseScreen != null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -323,6 +331,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         browseRoot = FrameLayout(this)
         container.addView(browseRoot, FrameLayout.LayoutParams(-1, -1))
         browsePanel = ChannelBrowsePanel(this, browseRoot, ui, browseHost)
+        searchPanel = ChannelSearchPanel(this, browseRoot, ui, searchHost)
         beginDiagnosticSession()
         if (playbackStrategy.usesMseMirror) {
             startMirrorPlayback()
@@ -1748,6 +1757,80 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         override suspend fun loadEpg(refs: List<EpgChannelRef>) =
             DefaultEpgRepository.shared(this@GeckoMirrorLiveActivity).load(refs)
         override fun dismissBrowse() = dismissChannelBrowse()
+        override fun showSearch() = showBrowseSearch(fromGroups = true)
+    }
+
+    /** 搜索面板宿主：播放走既有 browsePlay 契约回传 MainActivity，不触碰网页播放流程。 */
+    private val searchHost = object : ChannelSearchPanel.Host {
+        override fun channels(): List<ChannelEntity> = browseChannels
+        override fun currentChannel(): ChannelEntity? = browseCurrent
+        override fun play(channel: ChannelEntity, sourceIndex: Int?) = browsePlay(channel, sourceIndex)
+        override fun showChannelActions(channel: ChannelEntity) =
+            this@GeckoMirrorLiveActivity.showChannelActions(channel)
+        override fun dismissSearch() = dismissChannelSearch()
+        override suspend fun loadEpg(refs: List<EpgChannelRef>) =
+            DefaultEpgRepository.shared(this@GeckoMirrorLiveActivity).load(refs)
+        override fun qualityBadge(channelId: String): String? =
+            searchHubRoutes.channelForInternal(channelId)?.let { hubBadgeLabel(it.routes) }
+        override fun aliasTable() = searchAliasCache.current()
+        override fun serverChannelId(channelId: String): String? =
+            searchHubRoutes.serverChannelIdForInternal(channelId)
+    }
+
+    /** 打开搜索面板：锁住底层 GeckoView/镜像层焦点，杜绝按键穿透到网页。 */
+    private fun showBrowseSearch(fromGroups: Boolean = false) {
+        menu?.dismiss()
+        searchFromGroups = fromGroups
+        clearBrowseOverlay()
+        setUnderlyingSurfacesFocusable(false)
+        browseRoot.bringToFront()
+        browseScreen = ChannelBrowseNav.Page.SEARCH
+        searchPanel.show()
+    }
+
+    /** 返回键落点：GROUPS 进搜索 → 回 GROUPS；菜单/搜索键进搜索 → 关浮层回网页画面。 */
+    private fun dismissChannelSearch() {
+        val fromGroups = searchFromGroups
+        searchFromGroups = false
+        browseLoadGeneration++
+        searchPanel.hide()
+        if (fromGroups) {
+            browseScreen = ChannelBrowseNav.Page.GROUPS
+            clearBrowseOverlay()
+            setUnderlyingSurfacesFocusable(false)
+            browseRoot.bringToFront()
+            browsePanel.showGroups(resetGroupMemory = false)
+        } else {
+            browseScreen = null
+            clearBrowseOverlay()
+            setUnderlyingSurfacesFocusable(true)
+        }
+    }
+
+    /** 菜单/搜索键进入搜索：先按既有口径加载频道目录，再开面板。 */
+    private fun openChannelSearch() {
+        // 已在搜索页：忽略重复的搜索键，不重建、不清空当前输入。
+        if (browseScreen == ChannelBrowseNav.Page.SEARCH) return
+        menu?.dismiss()
+        val generation = ++browseLoadGeneration
+        lifecycleScope.launch {
+            val (ordered, anchor) = withContext(Dispatchers.IO) {
+                val ordered = ChannelDirectory.ordered(browseRepository.observeChannels().first())
+                val anchor = ChannelBrowseAnchor.resolve(
+                    channels = ordered,
+                    currentChannelId = intent.getStringExtra("channelId"),
+                    currentTvgId = intent.getStringExtra("channelTvgId") ?: page.tvgId,
+                    idOf = { it.id },
+                    tvgIdOf = { it.tvgId },
+                    sourceUrisOf = { channel -> browseRepository.playbackRequests(channel.id).map { it.uri } },
+                )
+                ordered to anchor
+            }
+            if (destroyed || generation != browseLoadGeneration) return@launch
+            browseChannels = ordered
+            browseCurrent = anchor
+            showBrowseSearch(fromGroups = false)
+        }
     }
 
     private fun showBrowseGroups() {
@@ -1788,6 +1871,8 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
 
     /** 整层清场：断开垂直焦点链、作废未完成的 EPG 填充，网页与播放器子 View 不受影响。 */
     private fun clearBrowseOverlay() {
+        // 搜索面板必须先收场：从搜索页进"查看节目单"等页面时不得残留 searchPanel 状态截断按键。
+        if (::searchPanel.isInitialized) searchPanel.hide()
         if (!::browsePanel.isInitialized) return
         browsePanel.onHidden()
         browseRoot.removeAllViews()
@@ -1818,11 +1903,16 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             repeatCount = repeatCount,
             focusIsChannel = currentFocus?.tag is ChannelEntity,
             focusIsGroup = currentFocus?.tag is ChannelBrowsePanel.GroupTarget,
+            focusIsSearch = currentFocus?.tag is ChannelBrowsePanel.SearchTarget,
         )
     }
 
     /** 浏览浮层键处理：判定全部交给 ChannelBrowseNav，语义与 MainActivity 浏览页一致。 */
     private fun handleBrowseKey(event: KeyEvent): Boolean {
+        if (::searchPanel.isInitialized && searchPanel.isShowing) {
+            if (searchPanel.handleKey(event)) return true
+            return super.dispatchKeyEvent(event)
+        }
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         val keyCode = event.keyCode
         if (browseDecision(keyCode) == ChannelBrowseNav.Decision.MOVE_FOCUS) {
@@ -1845,12 +1935,17 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                 currentFocus?.takeIf { it.tag is ChannelBrowsePanel.GroupTarget }?.performClick()
                 return true
             }
+            ChannelBrowseNav.Decision.OPEN_SEARCH -> {
+                currentFocus?.takeIf { it.tag is ChannelBrowsePanel.SearchTarget }?.performClick()
+                return true
+            }
             ChannelBrowseNav.Decision.CONSUME -> return true
             ChannelBrowseNav.Decision.RETREAT -> {
                 when (ChannelBrowseNav.retreat(browseScreen ?: return true)) {
                     ChannelBrowseNav.Retreat.BROWSE_GROUPS -> showBrowseGroups()
                     ChannelBrowseNav.Retreat.BROWSE_CHANNELS -> showBrowseChannels(browsePanel.currentGroupTitle)
                     ChannelBrowseNav.Retreat.DISMISS -> dismissChannelBrowse()
+                    ChannelBrowseNav.Retreat.LEAVE_SEARCH -> dismissChannelSearch()
                 }
                 return true
             }
@@ -1895,8 +1990,8 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             if (destroyed || isFinishing || !browseShowing || requests.isEmpty()) return@launch
             menu?.show(
                 "${channel.name} · 选择播放来源",
-                "确认使用所选来源 · 返回键取消",
-                ChannelSourceLabels.labels(requests.map { it.uri }).mapIndexed { index, label ->
+                "确认立即切换 · 当前使用的来源已标 ✓",
+                ChannelSourceLabels.labelsForRequests(requests, page.url).mapIndexed { index, label ->
                     PlaybackMenuAction(label) { browsePlay(channel, index) }
                 },
             )
@@ -1907,6 +2002,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         menu?.show("看电视", actions = listOf(
             PlaybackMenuAction("继续看电视") {},
             PlaybackMenuAction("频道与节目表", ::showChannelBrowser),
+            PlaybackMenuAction("搜索频道", ::openChannelSearch),
             PlaybackMenuAction("设置") {
                 setResult(RESULT_OK, routeResultIntent().putExtra("destination", "settings"))
                 finish()
@@ -1958,9 +2054,14 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (event.keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 menu?.dismiss()
+                if (::searchPanel.isInitialized) searchPanel.hide()
                 dismissChannelBrowse()
                 showMainMenu()
             }
+            return true
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_SEARCH) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) openChannelSearch()
             return true
         }
         // 网页全屏是浏览器状态，不是 KanTV 菜单状态：BACK 的第一优先级只退出
@@ -2084,6 +2185,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         offerExecutor.shutdownNow()
         menu?.dismiss()
         if (::browsePanel.isInitialized) browsePanel.release()
+        if (::searchPanel.isInitialized) searchPanel.release()
         finalizeDiagnosticSession(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         if (BuildConfig.KANTV_DIAGNOSTICS) diagnosticRecorder.close()
         stopMirrorPlayback()
