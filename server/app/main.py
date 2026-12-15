@@ -92,8 +92,10 @@ def main(argv):
         rebuilt = schema.ensure_url_keys_fresh(db, cfg.settings)
         if rebuilt is not None:
             log.info('签名名单指纹变化, 已全表重算 url_key: %s', rebuilt)
-    except Exception as e:  # noqa: BLE001 - 不阻塞启动，调度 tick 会重试
-        log.error('url_key 指纹守卫异常(调度 tick 将重试): %s', redact_exc(e))
+    except Exception as e:
+        log.error('url_key 重建失败，停止启动: %s', redact_exc(e))
+        db.close()
+        return 1
     net = NetClient(cfg)
 
     # 空库冷启动 + 首次构建（HTTP 立即可用）

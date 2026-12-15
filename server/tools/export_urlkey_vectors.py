@@ -6,8 +6,8 @@
 `[{ "url": …, "url_key": … }]`，**≥40 组**」「客户端必须用该端点内容逐条断言自身实现；
 **不一致即视为未通过，禁止上线**」。
 
-本工具产出的向量**由服务端权威实现直接计算**（`ChannelParser.url_key` +
-`ChannelParser.resolve_signed_params`），因此它就是客户端要实现的行为的机器可读定义。
+本工具产出的向量**由服务端权威实现直接计算**（`urlkey.url_key` +
+`urlkey.resolve_signed_params`），因此它就是客户端要实现的行为的机器可读定义。
 
 用法（项目根目录）:
     python tools/export_urlkey_vectors.py                    # 默认本地 data/iptv.db
@@ -40,8 +40,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from app import urlkey  # noqa: E402
 from app.config import DEFAULT_SETTINGS, Config     # noqa: E402
-from app.parser import ChannelParser                # noqa: E402
 
 # 真实 TVB MPD 签名 URL 的来源（每日 24h 轮换；只要 host/path 不变，url_key 恒定）
 TVB_SAMPLE_JSON = os.path.join(ROOT, 'docs', 'live.media3.sample.json')
@@ -155,7 +155,7 @@ def _db_vectors(db_path, per_kind=3):
     """
     import sqlite3
     if not db_path or not os.path.isfile(db_path):
-        print('[warn] 库不存在，跳过真实样本: %s' % db_path)
+        print('[warn] 库不存在，跳过真实样本')
         return []
     out = []
     try:
@@ -195,8 +195,8 @@ def _db_vectors(db_path, per_kind=3):
                 out.append((group, r['url'],
                             '%s id=%s key=%s' % (note, r['id'], r['channel_key'] or '-')))
         conn.close()
-    except sqlite3.Error as e:
-        print('[warn] 读取库失败，跳过真实样本: %s' % e)
+    except sqlite3.Error:
+        print('[warn] 读取库失败，跳过真实样本')
         return []
     return out
 
@@ -204,12 +204,12 @@ def _db_vectors(db_path, per_kind=3):
 def _tvb_mpd_vectors(path=TVB_SAMPLE_JSON):
     """从真实 TVB 样本 json 取 MPD 签名 URL（生产库当前无 TVB MPD 行）。"""
     if not os.path.isfile(path):
-        print('[warn] 缺 TVB 样本，跳过: %s' % path)
+        print('[warn] 缺 TVB 样本，跳过')
         return []
     try:
         obj = json.load(open(path, encoding='utf-8'))
-    except (ValueError, OSError) as e:
-        print('[warn] TVB 样本解析失败: %s' % e)
+    except (ValueError, OSError):
+        print('[warn] TVB 样本解析失败')
         return []
     out = []
     for ch in obj.get('channels') or []:
@@ -226,8 +226,7 @@ def _tvb_mpd_vectors(path=TVB_SAMPLE_JSON):
 def build(db_path=None, per_kind=3):
     """-> (vectors, groups_report)。vectors 为契约 §2 规定的 [{url, url_key}]。"""
     spec = _spec_vectors()
-    real = (_tvb_mpd_vectors() if db_path is None else _tvb_mpd_vectors())\
-        + _db_vectors(db_path, per_kind=per_kind)
+    real = _tvb_mpd_vectors() + _db_vectors(db_path, per_kind=per_kind)
     allv = spec + real
     vectors, seen = [], set()
     for group, url, note in allv:
@@ -249,19 +248,14 @@ def main(argv=None):
     # 权威实现的签名参数名单：优先读真实 settings.json（与生产同源）
     cfg = Config(ROOT)
     settings = cfg.settings or DEFAULT_SETTINGS
-    signed_global = settings.get('signed_url_params')
-    signed_host = settings.get('signed_url_params_by_host')
-    print('签名参数名单（全局）: %s' % signed_global)
-    print('签名参数名单（host 作用域）: %s' % signed_host)
-
     vectors, real = build(db_path=args.db, per_kind=args.per_kind)
 
     out, report = [], {}
     for group, url, note in vectors:
-        params = ChannelParser.resolve_signed_params(url, settings)
-        key = ChannelParser.url_key(url, params)
+        params = urlkey.resolve_signed_params(url, settings)
+        key = urlkey.url_key(url, params)
         out.append({'url': url, 'url_key': key})
-        report.setdefault(group, []).append((url, key, params))
+        report[group] = report.get(group, 0) + 1
 
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
     with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
@@ -270,12 +264,8 @@ def main(argv=None):
 
     print('\n===== 向量覆盖（%d 条，真实样本 %d 条）=====' % (len(out), len(real)))
     for group in sorted(report):
-        print('\n[%s] %d 条' % (group, len(report[group])))
-        for url, key, params in report[group]:
-            print('  %s  %s' % (key, url))
-            if params:
-                print('      └ 剥离名单: %s' % ','.join(params))
-    print('\n已写出: %s（%d 条）' % (args.out, len(out)))
+        print('[%s] %d 条' % (group, report[group]))
+    print('已写出 %d 条向量' % len(out))
 
     # 自检：合同要求的三条不变量（在服务端权威实现下逐条断言）
     bad = []

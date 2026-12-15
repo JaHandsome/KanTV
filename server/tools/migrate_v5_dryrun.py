@@ -28,9 +28,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from app import urlkey  # noqa: E402
 from app.config import Config               # noqa: E402
-from app.db import COLLISION_ORPHAN_STATUS  # noqa: E402
-from app.parser import ChannelParser        # noqa: E402
+from app.schema import COLLISION_ORPHAN_STATUS  # noqa: E402
 
 
 def _load_settings(root):
@@ -68,7 +68,6 @@ def dry_run(db_path, settings):
         select = 'SELECT id, url, status, last_seen%s FROM sources' % (
             ', url_key' if has_key else '')
         rows = [dict(r) for r in conn.execute(select)]
-        parser = ChannelParser(Config(ROOT))
 
         groups, pending, orphans, changed = {}, 0, 0, 0
         for r in rows:
@@ -78,11 +77,11 @@ def dry_run(db_path, settings):
                 if r.get('status') == COLLISION_ORPHAN_STATUS:
                     orphans += 1
                     continue
-                uk = parser.url_key(
-                    url, parser.resolve_signed_params(url, settings))
+                uk = urlkey.url_key(
+                    url, urlkey.resolve_signed_params(url, settings))
                 pending += 1
             groups.setdefault(uk, []).append(r)
-            if uk != parser.url_hash(url):
+            if uk != urlkey.url_hash(url):
                 changed += 1
 
         collisions = []

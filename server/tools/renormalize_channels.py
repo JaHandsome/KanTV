@@ -21,7 +21,9 @@
 NAS 容器内执行:
     docker exec iptv-nas python3 /app/tools/renormalize_channels.py
 """
+from contextlib import closing
 import os
+import sqlite3
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,20 +32,29 @@ if ROOT not in sys.path:
 
 from app.config import Config          # noqa: E402
 from app.db import Database, utcnow    # noqa: E402
+from app.dbbackup import _readonly_uri  # noqa: E402
 from app.logutil import get_logger, setup_logging  # noqa: E402
 from app.parser import ChannelParser   # noqa: E402
 
 log = get_logger('renormalize')
 
 
-def renormalize(db, parser, dry_run=False):
-    """重归一化所有 channel_key='' 的源；返回 (scanned, claimed, updates)。"""
-    rows = db.query("SELECT id, channel_name FROM sources WHERE channel_key=''")
+_UNMATCHED = "SELECT id, channel_name FROM sources WHERE channel_key=''"
+
+
+def _scan(rows, parser):
     updates = []
     for r in rows:
         key = parser.normalize_channel(r['channel_name'])
         if key:
             updates.append((key, r['id']))
+    return updates
+
+
+def renormalize(db, parser, dry_run=False):
+    """重归一化所有未匹配源，返回 (scanned, claimed, updates)。"""
+    rows = db.query(_UNMATCHED)
+    updates = _scan(rows, parser)
     if dry_run:
         return len(rows), len(updates), []
     if updates:
@@ -55,18 +66,34 @@ def renormalize(db, parser, dry_run=False):
 def main(argv):
     dry = '--dry-run' in argv
     cfg = Config(ROOT)
-    setup_logging(cfg.log_dir)
-    db = Database(cfg.db_path)
-    db.migrate(cfg.settings)   # 传 settings：v5 回填需 host 作用域签名参数名单
     parser = ChannelParser(cfg)
-    scanned, n, updates = renormalize(db, parser, dry_run=dry)
     if dry:
-        log.info('[dry-run] 扫描 %d 条未匹配源, 可认领 %d 条', scanned, n)
-        for key, _sid in updates[:30]:
-            log.info('[dry-run] 认领 -> %s', key)
-    else:
+        path = os.path.realpath(cfg.db_path)
+        if not os.path.isfile(path):
+            print('[dry-run] 数据库不存在')
+            return 1
+        uri = _readonly_uri(path)
+        # 已关闭的 WAL 库用普通 mode=ro 也会新建 -wal/-shm。活库必须读到 WAL。
+        if not os.path.exists(path + '-wal'):
+            uri += '&immutable=1'
+        elif not os.path.exists(path + '-shm'):
+            print('[dry-run] WAL 缺少共享索引，无法无写入扫描')
+            return 1
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(_UNMATCHED).fetchall()
+        except sqlite3.Error:
+            print('[dry-run] 无法只读扫描数据库')
+            return 1
+        print('[dry-run] 扫描 %d 条未匹配源, 可认领 %d 条' % (len(rows), len(_scan(rows, parser))))
+        return 0
+
+    setup_logging(cfg.log_dir)
+    with closing(Database(cfg.db_path)) as db:
+        db.migrate(cfg.settings)
+        scanned, n, _ = renormalize(db, parser)
         log.info('重归一化完成: 扫描 %d 条, 认领 %d 条', scanned, n)
-    db.close()
     return 0
 
 

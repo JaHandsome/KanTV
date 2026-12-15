@@ -15,6 +15,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app import main
+from app import urlkey  # noqa: E402
 from app.config import Config, _DOMAINS
 from app.db import Database, utcnow
 from app.hub import Hub
@@ -46,12 +47,61 @@ class TestConfigSync(unittest.TestCase):
         with open(os.path.join(self.root, 'config', filename), 'w', encoding='utf-8') as f:
             json.dump(value, f, ensure_ascii=False)
 
+    def test_startup_key_rebuild_failure_stops_before_serving(self):
+        with (patch.object(main, 'ROOT', self.root), patch.object(main, 'setup_logging'),
+              patch.object(threading, 'excepthook'), patch.object(main, 'HttpServer') as http,
+              patch.object(main, 'Scheduler') as scheduler, patch.object(main, 'NetClient') as net,
+              patch.object(main.schema, 'ensure_url_keys_fresh', side_effect=RuntimeError('failed'))):
+            self.assertEqual(main.main([]), 1)
+            net.assert_not_called()
+            scheduler.assert_not_called()
+            http.assert_not_called()
+
     def assemble(self):
         cfg = Config(self.root)
         db = Database(cfg.db_path)
         db.migrate(cfg.settings)
         self.addCleanup(db.close)
         return cfg, Hub(cfg, db), StatusProvider(cfg, db)
+
+    def test_public_readers_wait_for_settings_rollback(self):
+        cfg, hub, status = self.assemble()
+        old = cfg.settings
+        entered = threading.Event()
+        finished = threading.Event()
+        result = []
+
+        def read():
+            entered.set()
+            result.append(hub.enabled())
+            finished.set()
+
+        with cfg.lock:
+            cfg.settings = dict(old, hub={'enabled': False})
+            thread = threading.Thread(target=read)
+            thread.start()
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(finished.wait(0.05))
+            cfg.settings = old
+        thread.join(1)
+        self.assertEqual(result, [True])
+
+        class CheckingConfig:
+            lock = cfg.lock
+
+            def __getattr__(self, name):
+                if name in ('settings', 'channels') and not self.lock._is_owned():
+                    raise AssertionError('unlocked config read')
+                return getattr(cfg, name)
+
+        hub.cfg = status.cfg = CheckingConfig()
+        hub.feedback_authorized(None)
+        hub.signed_params()
+        hub.feedback_summary()
+        hub.channel_ids()
+        hub._line_rows()
+        status._coverage()
+        status._max_tick_age()
 
     def quiet_tick(self, scheduler):
         scheduler.last_run.update({task: time.time() for task in TASK_ORDER})
@@ -199,11 +249,11 @@ class TestConfigSync(unittest.TestCase):
         scheduler = Scheduler(self.root, cfg=cfg)
         self.addCleanup(scheduler.db.close)
         url = 'https://example.invalid/live.m3u8?test_signature=first'
-        old_key = ChannelParser.url_key(url, set())
+        old_key = urlkey.url_key(url, set())
         hub.db.execute(
             'INSERT INTO sources(url, url_hash, url_key, channel_name, channel_key, status, '
             'av, profile, container, first_seen, last_seen) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (url, ChannelParser.url_hash(url), old_key, '测试一台', '测试一台', 'active', 'video',
+            (url, urlkey.url_hash(url), old_key, '测试一台', '测试一台', 'active', 'video',
              'direct', 'hls', utcnow(), utcnow()))
         main.schema.ensure_url_keys_fresh(scheduler.db, cfg.settings)
         self.write('settings.json', {'signed_url_params': ['test_signature']})
@@ -251,7 +301,7 @@ class TestConfigSync(unittest.TestCase):
         self.assertEqual(errors, [])
         payload = results[0]
         self.assertEqual(payload['signed_params']['global'], ['test_signature'])
-        expected_key = ChannelParser.url_key(url, {'test_signature'})
+        expected_key = urlkey.url_key(url, {'test_signature'})
         self.assertNotEqual(old_key, expected_key)
         self.assertEqual(payload['channels'][0]['routes'][0]['url_key'], expected_key)
 

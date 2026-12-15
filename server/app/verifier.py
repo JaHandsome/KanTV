@@ -22,11 +22,13 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
+from app import urlkey
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS
 from app.db import DELIVERABLE_PROFILES, delivery_profile, iso_plus_hours, utcnow
 from app.throughput import (THROUGHPUT_FAIL_RATIO, THROUGHPUT_REALTIME_RATIO,
                             is_transport_reason, throughput_window_factor)
 from app.logutil import get_logger, redact_exc, redact_url
+from app.net import NetClient
 from app.parser import ChannelParser
 
 log = get_logger('verifier')
@@ -68,7 +70,7 @@ def _fail_result(exc, why_prefix=''):
     return out
 
 
-def _fetch_ex(net, url, ua, limit):
+def _fetch_ex(net, url, ua, limit, **kwargs):
     """取 (status, body, content_type, final_url)。
 
     优先用 ``NetClient.fetch_ex``（暴露 302 后的最终 URL —— DASH 分片/init 与 HLS 变体
@@ -77,10 +79,35 @@ def _fetch_ex(net, url, ua, limit):
     """
     fx = getattr(net, 'fetch_ex', None)
     if fx is not None:
-        st, body, ct, final = fx(url, ua=ua, limit=limit)
+        st, body, ct, final = fx(url, ua=ua, limit=limit, **kwargs)
         return st, body, ct, (final or url)
-    st, body, ct = net.fetch(url, ua=ua, limit=limit)
+    st, body, ct = net.fetch(url, ua=ua, limit=limit, **kwargs)
     return st, body, ct, url
+
+
+class _RoundNet:
+    """每次请求都按本轮剩余时间收紧预算，不延长 NetClient 的单次默认预算。"""
+
+    def __init__(self, net, deadline, timeout):
+        self.net = net
+        self.cfg = getattr(net, 'cfg', None)
+        self.deadline = deadline
+        self.request_budget = NetClient._default_budget(timeout)
+
+    def enc(self, url):
+        return self.net.enc(url)
+
+    def _budget(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('验证预算已耗尽')
+        return min(remaining, self.request_budget)
+
+    def fetch_ex(self, url, ua, limit):
+        return _fetch_ex(self.net, url, ua, limit, budget_s=self._budget())
+
+    def fetch(self, url, ua, limit):
+        return self.net.fetch(url, ua=ua, limit=limit, budget_s=self._budget())
 
 
 def _tag_local(tag):
@@ -1111,12 +1138,12 @@ class Verifier(object):
     def _signed_params(self, url=''):
         """签名 URL query 参数名清单（全局 ∪ host 作用域，单一事实来源）。
 
-        委托 `ChannelParser.resolve_signed_params`（与 discovery 共用同一函数，
+        委托 `urlkey.resolve_signed_params`（与 discovery 共用同一函数，
         避免两处各写一套名单）。大小写不敏感 + 精确匹配，见 _is_signed_url。
 
         url 缺省 ''：此时仅返回全局名单（向后兼容无参调用）。
         """
-        return ChannelParser.resolve_signed_params(url, self.cfg.settings)
+        return urlkey.resolve_signed_params(url, self.cfg.settings)
 
     @staticmethod
     def _parse_caps_req(raw):
@@ -1345,30 +1372,40 @@ class Verifier(object):
         realtime = float(h.get('throughput_realtime_ratio',
                                THROUGHPUT_REALTIME_RATIO))
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
-        out = {}
-        for key in {k for k in channel_keys if k}:
-            tops = self.db.query(
-                "SELECT id FROM sources WHERE channel_key=? AND status='active' "
-                "AND av LIKE 'video%' ORDER BY score DESC, id ASC LIMIT ?",
-                (key, max_lines))
-            clean = 0
-            for t in tops:
-                checks = self.db.query(
-                    'SELECT ok, ratio FROM throughput_checks WHERE source_id=? '
-                    'ORDER BY ts DESC, id DESC LIMIT ?', (t['id'], window))
-                ratios = []
-                for c in checks:
-                    if c['ok']:
-                        if c['ratio'] is not None:
-                            ratios.append(float(c['ratio']))
-                    else:
-                        ratios.append(THROUGHPUT_FAIL_RATIO)
-                if not ratios:
-                    clean += 1          # 无吞吐数据 -> 保守按干净
+        out = dict.fromkeys((key for key in channel_keys if key), 0)
+        keys = list(out)
+        for start in range(0, len(keys), 500):
+            batch = keys[start:start + 500]
+            marks = ','.join('?' * len(batch))
+            # 保留同分按源 id 升序、同秒按检查 id 降序。先取每频道前 N 条，
+            # 再按 (source_id, ts) 索引截取窗口，避免把整个历史表读入内存。
+            rows = self.db.query(f"""
+                WITH ranked AS (
+                    SELECT id, channel_key, ROW_NUMBER() OVER (
+                        PARTITION BY channel_key ORDER BY score DESC, id ASC) AS pos
+                    FROM sources WHERE channel_key IN ({marks})
+                    AND status='active' AND av LIKE 'video%'
+                )
+                SELECT r.channel_key, r.id, c.id AS check_id, c.ok, c.ratio
+                FROM ranked r LEFT JOIN throughput_checks c ON c.id IN (
+                    SELECT id FROM throughput_checks WHERE source_id=r.id
+                    ORDER BY ts DESC, id DESC LIMIT ?
+                )
+                WHERE ? < 0 OR r.pos <= ?
+                ORDER BY r.channel_key, r.pos, c.ts DESC, c.id DESC
+            """, (*batch, window, max_lines, max_lines))
+            by_source = {}
+            for row in rows:
+                ratios = by_source.setdefault((row['channel_key'], row['id']), [])
+                if row['check_id'] is None:
                     continue
-                if throughput_window_factor(ratios, realtime) >= 1.0:
-                    clean += 1
-            out[key] = clean
+                if not row['ok']:
+                    ratios.append(THROUGHPUT_FAIL_RATIO)
+                elif row['ratio'] is not None:
+                    ratios.append(float(row['ratio']))
+            for (key, _), ratios in by_source.items():
+                if not ratios or throughput_window_factor(ratios, realtime) >= 1.0:
+                    out[key] += 1
         return out
 
     def _select_batch(self, batch_size):
@@ -1426,7 +1463,7 @@ class Verifier(object):
 
     def _rule_blocked(self, url):
         """现行死源规则判定（与 discovery.apply_rules 同一语义：host 前缀/域名子串）。"""
-        host = ChannelParser.host(url).lower()
+        host = urlkey.host(url).lower()
         rules = self.cfg.rules
         for pfx in rules.get('blacklist_host_prefixes') or []:
             if host.startswith(pfx):
@@ -1537,37 +1574,43 @@ class Verifier(object):
                  'unsupported': 0, 'need_key': 0, 'need_client_cap': 0, 'timeout': False,
                  'circuit_open': False}
         ua = self.net.ua
+        net = _RoundNet(self.net, deadline, float(limits['timeout_s']))
 
         def work(row):
-            t0 = time.time()
-            # expect_drm/expect_kid 来自清单落库的源行（_select_batch 用 SELECT *）：
-            # 通行 HK MPD 路线做"清单优先"DRM 分类（§5.3）；非清单源两列为 None，语义不变。
-            r = probe(self.net, row['url'], ua, limit=probe_limit,
+            t0 = time.monotonic()
+            if t0 >= deadline:
+                return None
+            # DRM 期望值取自已入库的清单。worker 只探测，超时后不能自行落库。
+            r = probe(net, row['url'], ua, limit=probe_limit,
                       unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
                       expect_drm=row['drm'], expect_kid=row['kid'])
-            return row, r, int((time.time() - t0) * 1000)
+            finished = time.monotonic()
+            if finished >= deadline:
+                return None  # 整轮耗尽预算不能作为单源失败证据
+            return row, r, int((finished - t0) * 1000)
 
-        # 先收集整批结果：超时即停止收集并 cancel 未完成任务（ThreadPoolExecutor
-        # 上下文退出会等待运行中的任务，不能强杀）。future 异常记日志跳过——
-        # 结果数因此小于 batch，长度门禁会禁用熔断（未知异常不算完整样本）。
         results = []
-        with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        ex = ThreadPoolExecutor(max_workers=concurrency)
+        try:
             futs = [ex.submit(work, row) for row in batch]
-            try:
-                for f in as_completed(futs):
-                    try:
-                        row, result, dur = f.result()
-                    except Exception as e:  # noqa: BLE001 - 单源探测异常不杀整轮
-                        log.error('验证探测异常: %s', redact_exc(e))
-                        continue
-                    results.append((row, result, dur))
-                    if time.monotonic() > deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            for f in as_completed(futs, timeout=remaining):
+                try:
+                    result = f.result()
+                    if result is None:
                         stats['timeout'] = True
                         break
-            finally:
-                if stats['timeout']:
-                    for f in futs:
-                        f.cancel()
+                    results.append(result)
+                except Exception as e:  # 单源异常不代表整批超时
+                    log.error('验证探测异常: %s', redact_exc(e))
+                if time.monotonic() >= deadline:
+                    stats['timeout'] = True
+                    break
+        except TimeoutError:
+            stats['timeout'] = True
+        finally:
+            # DNS 等阻塞操作不能强杀。到期取消排队任务，不在调度线程等迟到结果。
+            ex.shutdown(wait=not stats['timeout'], cancel_futures=True)
 
         # 熔断门禁：仅"计划结果全部正常收齐且未超时"才允许判定，避免用超时前的
         # 部分样本错误代表整批；判定为真时本轮零落库。

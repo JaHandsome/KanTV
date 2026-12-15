@@ -55,7 +55,9 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 
 将 `YOUR_TEST_DEVICE_SERIAL` 替换为 `adb devices` 中自己的测试设备序列号。客户端包名为 `com.kantv.app`，开发签名与既有正式签名可能不同。已有正式安装遇到签名或降级冲突时，保留原应用与数据，换独立测试环境；不要通过卸载、清空数据或覆盖稳定入口来强行安装候选。
 
-启动后可使用官网目录，或在设置中导入自己的 M3U/TXT。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。若已部署自己的列表服务，可直接导入其 `http://你的服务地址:8420/live.txt`，无需为普通 M3U 订阅重新编译客户端。
+启动后可使用官网目录，或在设置中导入以 `#EXTM3U` 开头的 M3U 播放列表。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。
+
+若已部署自己的列表服务，在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`，无需重新编译客户端。`/live.txt` 供 TVBox 使用。
 
 ## 实例配对与签名
 

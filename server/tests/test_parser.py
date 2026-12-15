@@ -9,6 +9,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import make_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.parser import ChannelParser  # noqa: E402
 
 
@@ -176,23 +177,23 @@ class TestQualitySuffixCleaning(unittest.TestCase):
 
 class TestUrlNormalize(unittest.TestCase):
     def test_hash_host_case(self):
-        h1 = ChannelParser.url_hash('http://fixture-43.example.invalid/x?a=1 ')
-        h2 = ChannelParser.url_hash('HTTP://fixture-43.example.invalid/x?a=1')
+        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1 ')
+        h2 = urlkey.url_hash('HTTP://fixture-43.example.invalid/x?a=1')
         self.assertEqual(h1, h2)   # host 大小写归一 + strip
 
     def test_hash_query_differs(self):
-        h1 = ChannelParser.url_hash('http://fixture-43.example.invalid/x?a=1')
-        h2 = ChannelParser.url_hash('http://fixture-43.example.invalid/x?a=2')
+        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1')
+        h2 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=2')
         self.assertNotEqual(h1, h2)   # query 不归一（鉴权依赖）
 
     def test_fragment_removed(self):
-        h1 = ChannelParser.url_hash('http://fixture-43.example.invalid/x?a=1#frag')
-        h2 = ChannelParser.url_hash('http://fixture-43.example.invalid/x?a=1')
+        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1#frag')
+        h2 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1')
         self.assertEqual(h1, h2)
 
     def test_path_case_preserved(self):
-        h1 = ChannelParser.url_hash('http://fixture-43.example.invalid/Live.m3u8')
-        h2 = ChannelParser.url_hash('http://fixture-43.example.invalid/live.m3u8')
+        h1 = urlkey.url_hash('http://fixture-43.example.invalid/Live.m3u8')
+        h2 = urlkey.url_hash('http://fixture-43.example.invalid/live.m3u8')
         self.assertNotEqual(h1, h2)   # path 大小写敏感不归一
 
 

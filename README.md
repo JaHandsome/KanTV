@@ -1,6 +1,6 @@
 # KanTV
 
-KanTV 是 Android TV 直播客户端，支持导入自己的 M3U/TXT 播放列表和浏览内置官网频道。可选服务端位于 `server/`，提供列表生成、线路健康检查与 Hub 接口；客户端和服务端在同一仓库维护。
+KanTV 是 Android TV 直播客户端，支持导入自己的 M3U 播放列表和浏览内置官网频道。可选服务端位于 `server/`，提供列表生成、线路健康检查与 Hub 接口；客户端和服务端在同一仓库维护。
 
 源码、FFmpeg r2 构建材料和首个公开 APK 测试版一并提供。仓库及通用 APK 不附带私人播放源、订阅凭据或家庭服务器配对；只使用客户端无需部署服务端。
 
@@ -35,7 +35,7 @@ cd KanTV
 ./gradlew :app:assembleDebug -Pkantv.abi=armeabi-v7a
 ```
 
-两种构建使用同一输出路径；需要保留两个包时，先保存前一个产物。将开发包安装到自己的测试设备后，可浏览官网目录，或在设置中导入自己的 M3U/TXT。ABI 选择、SDK 安装、签名与常见问题见 [构建与实例配置](docs/CONFIGURATION.md)。
+两种构建使用同一输出路径；需要保留两个包时，先保存前一个产物。将开发包安装到自己的测试设备后，可浏览官网目录，或在设置中导入自己的 M3U。ABI 选择、SDK 安装、签名与常见问题见 [构建与实例配置](docs/CONFIGURATION.md)。
 
 ## 客户端：直接选择官网频道
 
@@ -43,7 +43,7 @@ cd KanTV
 
 在设置中打开“选择官网频道”，选择央视频、广东荔枝网或第一财经官网，勾选需要的频道后添加；也可全部选择。直接粘贴已支持站点的首页会打开该站目录，粘贴已支持的频道链接会定位对应频道。重复添加会合并已有来源，添加操作不会自动切换当前播放。
 
-目录只列出应用已经适配的频道，不代表实时扫描官网全部节目。未知频道或不支持的官网页面会给出提示；自己的 M3U/TXT 订阅和本地文件仍可单独导入。具体步骤、支持的链接与限制见 [官网频道使用说明](docs/OFFICIAL_WEBSITES.md)。
+目录只列出应用已经适配的频道，不代表实时扫描官网全部节目。未知频道或不支持的官网页面会给出提示；自己的 M3U 订阅和本地 M3U 文件仍可单独导入。具体步骤、支持的链接与限制见 [官网频道使用说明](docs/OFFICIAL_WEBSITES.md)。
 
 ## 可选：部署自己的列表服务
 
@@ -57,7 +57,11 @@ docker compose up -d --build
 curl -fsS http://127.0.0.1:8420/healthz
 ```
 
-容器启动后再检查健康接口；若尚未就绪，用 `docker compose ps` 和 `docker compose logs --tail=100 iptv-nas` 查看状态。若 Docker Hub 基础镜像下载失败，见 [官方镜像备用路径](server/deploy/README.md#基础镜像下载失败)。初始配置没有来源和目标频道，空播放列表是正常结果。按 [服务端部署说明](server/deploy/README.md#添加自己有权使用的来源) 先配置目标频道，再添加自己有权使用的来源，并显式配置局域网访问。随后在客户端导入 `http://你的服务地址:8420/live.txt` 即可使用；Hub 配对属于进阶选项。默认 Compose 只向宿主机回环地址映射端口，不适合直接映射公网。
+容器启动后再检查健康接口；若尚未就绪，用 `docker compose ps` 和 `docker compose logs --tail=100 iptv-nas` 查看状态。若 Docker Hub 基础镜像下载失败，见 [官方镜像备用路径](server/deploy/README.md#基础镜像下载失败)。初始配置没有来源和目标频道，空播放列表是正常结果。按 [服务端部署说明](server/deploy/README.md#添加自己有权使用的来源) 先配置目标频道，再添加自己有权使用的来源，并显式配置局域网访问。
+
+在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`。KanTV 要求播放列表以 `#EXTM3U` 开头。`/live.txt` 供 TVBox 使用。普通 M3U 订阅无需 Hub 配对。
+
+默认 Compose 只向宿主机回环地址映射端口，不适合直接映射公网。
 
 NAS 上的固定内网媒体来源可按 [显式内网授权](server/deploy/README.md#显式授权内网来源) 逐条配置协议、IP 和端口；默认仍拒绝内网抓取，不开放整个网段。
 
@@ -79,7 +83,10 @@ NAS 上的固定内网媒体来源可按 [显式内网授权](server/deploy/READ
 
 ```sh
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+python3.11 server/tests/run_offline.py
 python3.12 server/tests/run_offline.py
+python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'
+python3.12 tools/native_trace_test.py
 node tools/test_gecko_audio_observer.cjs
 node tools/test_gecko_frame_observer.cjs
 node tools/test_gecko_startup_resource.cjs
@@ -87,7 +94,7 @@ python3 tools/check_public_tree.py
 python3 tools/check_public_history.py
 ```
 
-服务端没有 pip 依赖；离线回归按 CI 使用 Python 3.12，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
+服务端没有 pip 依赖；CI 在 Python 3.11 和 3.12 上运行服务端离线回归，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
 
 安装并启动本机 Docker 后，还可运行内网源授权的完整合成验收；CI 的 `server-docker` 任务执行相同入口：
 

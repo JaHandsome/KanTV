@@ -78,6 +78,22 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.sched.builder = b
         return b
 
+    def test_failed_cleanup_keeps_watermark_and_retries(self):
+        self._wire([])
+        db = self.sched.db
+        db.set_meta('last_cleanup', '1')
+        db.execute("INSERT INTO sources(url,url_hash,channel_name,channel_key,origin,status,"
+                   "first_seen,last_seen) VALUES ('s','s','s','s','','active','','')")
+        db.execute("INSERT INTO health_checks(source_id,ts,alive) SELECT id,'',1 FROM sources")
+        db.execute("ALTER TABLE health_events RENAME TO unavailable")
+        self.sched.tick()
+        self.assertEqual(db.get_meta('last_cleanup'), '1')
+        self.assertTrue(db.query('SELECT 1 FROM health_checks'))
+        db.execute("ALTER TABLE unavailable RENAME TO health_events")
+        self.sched.tick()
+        self.assertGreater(int(db.get_meta('last_cleanup')), 1)
+        self.assertFalse(db.query('SELECT 1 FROM health_checks'))
+
     def test_tick_swallows_all_task_exceptions(self):
         """四个任务全部抛异常，tick() 不向上传播（无人值守硬要求）。"""
         calls = []

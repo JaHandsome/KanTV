@@ -43,14 +43,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def get(url, limit=8 << 20, follow=True, timeout=25):
     op = (urllib.request.build_opener() if follow
           else urllib.request.build_opener(_NoRedirect))
-    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
     try:
+        req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': '*/*'})
         with op.open(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read(limit), r.geturl()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read(4096), url
-    except Exception as e:  # noqa: BLE001
-        return None, {}, ('ERR %s' % e).encode(), url
+    except Exception:  # noqa: BLE001
+        return None, {}, b'', url
 
 
 def parse_entries(path):
@@ -89,26 +89,22 @@ def expand_timeline(adaptation_set):
 
 
 def probe(url, kid_hex=None, key_hex=None, pick_rep=None):
-    print('MPD : %s' % url[:160])
+    print('MPD 长度: %d' % len(url))
     st, hd, body, _ = get(url, limit=1024, follow=False)
-    print('  直连  : HTTP %s  Location=%s' % (st, hd.get('Location', '(none)')[:120]))
+    print('  直连  : HTTP %s  Location=%s' % (st, bool(hd.get('Location'))))
 
     st, hd, body, final = get(url, follow=True)
-    print('  跟随  : HTTP %s  %d bytes  ct=%s' % (st, len(body), hd.get('Content-Type')))
+    print('  跟随  : HTTP %s  %d bytes' % (st, len(body)))
     if st != 200:
-        print('  body: %s' % body[:300])
         return 1
     txt = body.decode('utf-8', 'replace')
 
     kids = {k.replace('-', '').lower() for k in re.findall(r'cenc:default_KID="([^"]+)"', txt)}
-    print('  default_KID: %s' % (kids or '(none)'))
+    print('  default_KID 数量: %d' % len(kids))
     if kid_hex:
         print('  KID 一致   : %s' % (kids == {kid_hex.lower()}))
-    for cp in re.findall(r'<ContentProtection[^>]*>', txt)[:6]:
-        print('  CP  : %s' % cp.strip()[:170])
-
     reps = re.findall(r'<Representation[^>]*id="([^"]+)"', txt)
-    print('  Representation: %s' % reps[:8])
+    print('  Representation 数量: %d' % len(reps))
 
     # 选一个视频 Representation（默认第一个 v*）
     rep = pick_rep or next((r for r in reps if r.startswith('v')), reps[0] if reps else None)
@@ -128,8 +124,8 @@ def probe(url, kid_hex=None, key_hex=None, pick_rep=None):
         tl = expand_timeline(a)
         break
     bases = re.findall(r'<BaseURL[^>]*>([^<]*)</BaseURL>', txt)
-    print('  rep=%s  init=%s  media=%s  BaseURL=%s  时间点=%s'
-          % (rep, seg_init, seg_media, bases, len(tl) if tl else 0))
+    print('  init=%s  media=%s  BaseURL 数量=%d  时间点=%d'
+          % (bool(seg_init), bool(seg_media), len(bases), len(tl or [])))
 
     def build(suffix):
         base = urljoin(final, ''.join(bases)) if bases else final
@@ -140,15 +136,14 @@ def probe(url, kid_hex=None, key_hex=None, pick_rep=None):
     if seg_init:
         u = build(seg_init)
         st, hd, b, _ = get(u, limit=65536)
-        print('  INIT  : HTTP %s  %d bytes  ct=%s  magic=%s'
-              % (st, len(b), hd.get('Content-Type'), b[:16].hex()))
-        print('          %s' % u[:160])
+        print('  INIT  : HTTP %s  %d bytes' % (st, len(b)))
     if tl and seg_media:
         for label, idx in (('首个', 0), ('中间', len(tl) // 2), ('次末', -3), ('末个', -1)):
+            if idx < -len(tl):
+                continue
             u = build(seg_media.replace('$Time$', str(tl[idx])))
             st, hd, b, _ = get(u, limit=8 << 20)
-            print('  SEG(%-4s): HTTP %s  %d bytes  ct=%s  t=%s'
-                  % (label, st, len(b), hd.get('Content-Type'), tl[idx]))
+            print('  SEG(%-4s): HTTP %s  %d bytes' % (label, st, len(b)))
         # 分片是否依赖 token
         if '?' in u:
             st2, _, b2, _ = get(u.split('?')[0], limit=65536)
@@ -174,10 +169,9 @@ def main():
         ents = parse_entries(a.list)
         hit = [e for e in ents if a.name in e.get('name', '')]
         if not hit:
-            print('未匹配；清单台名：%s' % [e.get('name') for e in ents])
+            print('未匹配，清单条数: %d' % len(ents))
             return 2
         e = hit[0]
-        print('台名: %s' % e['name'])
         kid_hex = key_hex = None
         ck = (e.get('kodiprop') or {}).get('inputstream.adaptive.license_key')
         if ck:
@@ -187,9 +181,9 @@ def main():
                     o['kid'] + '=' * (-len(o['kid']) % 4)).hex()
                 key_hex = base64.urlsafe_b64decode(
                     o['k'] + '=' * (-len(o['k']) % 4)).hex()
-                print('KID : %s\nKEY : %s' % (kid_hex, key_hex))
-            except Exception as ex:  # noqa: BLE001
-                print('密钥解析失败: %s' % ex)
+                print('KID/KEY 长度: %d/%d' % (len(kid_hex), len(key_hex)))
+            except (ValueError, KeyError, IndexError, TypeError):
+                print('密钥解析失败')
         ts = re.search(r'[?&]ts=(\d+)', e['url'])
         if ts:
             left = (int(ts.group(1)) - time.time()) / 3600

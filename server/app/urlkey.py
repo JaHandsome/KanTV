@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """URL 身份键（url_hash / url_key / 签名参数剥离）—— 契约冻结算法的唯一事实来源。
 
-从 app.parser 迁出（2026-09-25 重构）：HUB_CONTRACT_V1 §2 的算法集中在本模块，
-parser.ChannelParser 上的同名方法只是兼容委托。改这里 = 改契约，先登记
+HUB_CONTRACT_V1 §2 的算法集中在本模块。变更算法前须先登记
 server/docs/HUB_CONTRACT_CHANGELOG.md 并两端同步。
 """
 import hashlib

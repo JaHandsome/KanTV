@@ -22,11 +22,12 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import make_config, write_test_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.config import Config                                    # noqa: E402
-from app.db import (COLLISION_ORPHAN_STATUS, DDL_V1, DDL_V2,     # noqa: E402
-                    DDL_V3, DDL_V4, SCHEMA_VERSION, Database, utcnow)
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import (COLLISION_ORPHAN_STATUS, DDL_V1, DDL_V2, DDL_V3, DDL_V4,
+                        SCHEMA_VERSION)  # noqa: E402
 from app.discovery import SourceDiscovery                        # noqa: E402
-from app.parser import ChannelParser                             # noqa: E402
 from app.verifier import Verifier, _is_signed_url                # noqa: E402
 from tools.migrate_v5_dryrun import dry_run                      # noqa: E402
 
@@ -77,30 +78,30 @@ def insert_v4(db, url, status='candidate', last_seen=None, url_hash=None):
 # --------------------------- 纯函数（AC-N1/N2/N3） ---------------------------
 class TestResolveSignedParams(unittest.TestCase):
     def test_global_plus_host_scope(self):
-        ps = ChannelParser.resolve_signed_params(TVB_A, SETTINGS)
+        ps = urlkey.resolve_signed_params(TVB_A, SETTINGS)
         for p in ('token', 'signature', 'sig', 'ts', 'c', 'ext_start_limit', 'int_start_limit'):
             self.assertIn(p, ps)
         self.assertEqual(len(ps), len(set(ps)))   # 去重
 
     def test_host_suffix_match_and_lookalike(self):
         # 后缀匹配：等值 / 子域命中；仿冒 / 前缀干扰域名不命中
-        self.assertIn('ts', ChannelParser.resolve_signed_params(TVB_A, SETTINGS))   # 等值
-        self.assertIn('ts', ChannelParser.resolve_signed_params(
+        self.assertIn('ts', urlkey.resolve_signed_params(TVB_A, SETTINGS))   # 等值
+        self.assertIn('ts', urlkey.resolve_signed_params(
             'http://a.edgeware.tvb.com/x.mpd?ts=1', SETTINGS))                      # 子域
-        self.assertNotIn('ts', ChannelParser.resolve_signed_params(
+        self.assertNotIn('ts', urlkey.resolve_signed_params(
             'http://edgeware.tvb.com.evil.net/x.mpd?ts=1', SETTINGS))               # 仿冒
-        self.assertNotIn('ts', ChannelParser.resolve_signed_params(
+        self.assertNotIn('ts', urlkey.resolve_signed_params(
             'http://notedgeware.tvb.com/x.mpd?ts=1', SETTINGS))                     # 前缀干扰
 
     def test_host_with_port_still_matches(self):
-        self.assertIn('ts', ChannelParser.resolve_signed_params(
+        self.assertIn('ts', urlkey.resolve_signed_params(
             'http://edgeware.tvb.com:8420/x.mpd?ts=1', SETTINGS))
 
     def test_missing_or_invalid_settings(self):
-        self.assertEqual(ChannelParser.resolve_signed_params(TVB_A, {}), [])
-        self.assertEqual(ChannelParser.resolve_signed_params(TVB_A, None), [])
+        self.assertEqual(urlkey.resolve_signed_params(TVB_A, {}), [])
+        self.assertEqual(urlkey.resolve_signed_params(TVB_A, None), [])
         # 全局名单非法类型 -> 回退空
-        self.assertEqual(ChannelParser.resolve_signed_params('http://h/p', {'signed_url_params': 'x'}), [])
+        self.assertEqual(urlkey.resolve_signed_params('http://h/p', {'signed_url_params': 'x'}), [])
 
 
 class TestStripSignedParams(unittest.TestCase):
@@ -114,39 +115,39 @@ class TestStripSignedParams(unittest.TestCase):
             KEY_URL,                                   # key= 全局不剥离
         ]
         for u in urls:
-            self.assertEqual(ChannelParser.strip_signed_params(u, GLOBAL),
-                             ChannelParser.normalize_url(u), u)
+            self.assertEqual(urlkey.strip_signed_params(u, GLOBAL),
+                             urlkey.normalize_url(u), u)
 
     def test_all_signed_params_stripped_no_trailing_question(self):
-        self.assertEqual(ChannelParser.strip_signed_params(
-            TVB_A, ChannelParser.resolve_signed_params(TVB_A, SETTINGS)),
+        self.assertEqual(urlkey.strip_signed_params(
+            TVB_A, urlkey.resolve_signed_params(TVB_A, SETTINGS)),
             'http://edgeware.tvb.com/index.mpd')
 
     def test_partial_strip_preserves_order_and_encoding(self):
-        out = ChannelParser.strip_signed_params(
+        out = urlkey.strip_signed_params(
             'http://h/p?b=2&sign=x&a=1', GLOBAL)
         self.assertEqual(out, 'http://h/p?b=2&a=1')
 
     def test_duplicate_names_both_dropped(self):
-        self.assertEqual(ChannelParser.strip_signed_params(
+        self.assertEqual(urlkey.strip_signed_params(
             'http://h/p?sign=a&sign=b&k=1', GLOBAL), 'http://h/p?k=1')
 
     def test_percent_encoded_name_not_stripped(self):
         # 不 URL 解码 -> %73ig != sig，不剥离
-        self.assertEqual(ChannelParser.strip_signed_params(
+        self.assertEqual(urlkey.strip_signed_params(
             'http://h/p?%73ig=x', ['sig']), 'http://h/p?%73ig=x')
 
     def test_no_value_param_stripped(self):
-        self.assertEqual(ChannelParser.strip_signed_params(
+        self.assertEqual(urlkey.strip_signed_params(
             'http://h/p?sign=&k=1', GLOBAL), 'http://h/p?k=1')
 
     def test_non_http_scheme_untouched(self):
         for u in ('rtmp://h/p?token=x', 'rtsp://h/p?sign=y', 'udp://h/p?token=z'):
-            self.assertEqual(ChannelParser.strip_signed_params(u, GLOBAL),
-                             ChannelParser.normalize_url(u), u)
+            self.assertEqual(urlkey.strip_signed_params(u, GLOBAL),
+                             urlkey.normalize_url(u), u)
 
     def test_fragment_handled_by_normalize(self):
-        self.assertEqual(ChannelParser.strip_signed_params(
+        self.assertEqual(urlkey.strip_signed_params(
             'http://h/p?sign=x#frag', GLOBAL), 'http://h/p')
 
 
@@ -154,19 +155,19 @@ class TestUrlKey(unittest.TestCase):
     def test_no_params_equals_url_hash(self):
         """★ AC-N1：无签名参数时 url_key == url_hash。"""
         for u in ('http://a/x.m3u8?foo=1', KEY_URL, 'rtmp://h/p?token=x'):
-            self.assertEqual(ChannelParser.url_key(u, GLOBAL),
-                             ChannelParser.url_hash(u), u)
+            self.assertEqual(urlkey.url_key(u, GLOBAL),
+                             urlkey.url_hash(u), u)
 
     def test_key_and_authid_not_stripped(self):
         """AC-N2：key/authid 静态凭据不剥离。"""
-        p = ChannelParser.resolve_signed_params(KEY_URL, SETTINGS)
-        self.assertEqual(ChannelParser.url_key(KEY_URL, p), ChannelParser.url_hash(KEY_URL))
+        p = urlkey.resolve_signed_params(KEY_URL, SETTINGS)
+        self.assertEqual(urlkey.url_key(KEY_URL, p), urlkey.url_hash(KEY_URL))
 
     def test_cross_day_signature_same_key(self):
         """AC-N3：TVB 跨日两组签名 -> url_key 相等、url_hash 不等。"""
-        p = ChannelParser.resolve_signed_params(TVB_A, SETTINGS)
-        self.assertEqual(ChannelParser.url_key(TVB_A, p), ChannelParser.url_key(TVB_B, p))
-        self.assertNotEqual(ChannelParser.url_hash(TVB_A), ChannelParser.url_hash(TVB_B))
+        p = urlkey.resolve_signed_params(TVB_A, SETTINGS)
+        self.assertEqual(urlkey.url_key(TVB_A, p), urlkey.url_key(TVB_B, p))
+        self.assertNotEqual(urlkey.url_hash(TVB_A), urlkey.url_hash(TVB_B))
 
 
 # --------------------------- 迁移（AC-N1/N4/N5/N6/N7/N8） ---------------------------
@@ -277,7 +278,7 @@ class TestV5Migration(unittest.TestCase):
         insert_v4(db, 'http://a/1')
         db.migrate(SETTINGS)
         # 再次直接调用（列已存在）不应抛异常
-        from app.db import _apply_ddl_v5
+        from app.schema import _apply_ddl_v5
         _apply_ddl_v5(db.conn)
         db.conn.commit()
         db.close()
@@ -335,7 +336,7 @@ class TestIngestDedupRefresh(unittest.TestCase):
         self.assertEqual(row['key_source'], 'normalized')      # 剥离过签名
         self.assertNotEqual(row['url_key'], row['url_hash'])
         p = self.disc._signed_params(TVB_A)
-        self.assertEqual(row['url_key'], ChannelParser.url_key(TVB_A, p))
+        self.assertEqual(row['url_key'], urlkey.url_key(TVB_A, p))
 
 
 # --------------------------- verifier 对齐 ---------------------------

@@ -27,7 +27,8 @@ if ROOT not in sys.path:
 from app import schema, urlkey                                    # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
 from app.config import Config                                     # noqa: E402
-from app.db import COLLISION_ORPHAN_STATUS, Database, utcnow      # noqa: E402
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import COLLISION_ORPHAN_STATUS  # noqa: E402
 from app.discovery import SourceDiscovery                         # noqa: E402
 
 # 旧名单：不感知 TVB host 作用域参数

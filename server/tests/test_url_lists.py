@@ -16,8 +16,9 @@ if ROOT not in sys.path:
 
 from offline_fixtures import write_test_config  # noqa: E402
 from app.config import Config                                          # noqa: E402
-from app.db import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, SCHEMA_VERSION,   # noqa: E402
-                    Database, _apply_ddl_v5, _post_migrate_v5, utcnow)
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, SCHEMA_VERSION, _apply_ddl_v5,
+                        _post_migrate_v5)  # noqa: E402
 from app.discovery import (CLEARKEY_KEYFORMAT, DASH_CLEARKEY_CAPS,     # noqa: E402
                            SourceDiscovery, UrlListProvider)
 from app.parser import ChannelParser                                   # noqa: E402

@@ -19,6 +19,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import make_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.db import Database                 # noqa: E402
 from app.discovery import SourceDiscovery   # noqa: E402
 from app.parser import ChannelParser, Entry  # noqa: E402
@@ -66,22 +67,22 @@ class TestUrlNormalization(unittest.TestCase):
 
     def test_query_auth_params_preserved(self):
         u = 'http://198.51.100.48:9901/tsfile/live/0018_1.m3u8?key=fixture-auth-eec577e289ee&playlive=1&authid=0'
-        self.assertEqual(self.p.normalize_url(u), u)
+        self.assertEqual(urlkey.normalize_url(u), u)
 
     def test_normalize_only_touches_host_and_fragment(self):
         self.assertEqual(
-            self.p.normalize_url('HTTP://Host.EXAMPLE.com:8080/A/b.m3u8?Token=Xx&y=1#frag'),
+            urlkey.normalize_url('HTTP://Host.EXAMPLE.com:8080/A/b.m3u8?Token=Xx&y=1#frag'),
             'http://host.example.com:8080/A/b.m3u8?Token=Xx&y=1')
 
     def test_hash_equal_iff_same_normalized(self):
         a = 'https://Srv1.example/PL.m3u8?k=1 '
         b = 'https://srv1.example/PL.m3u8?k=1#t=0'
-        self.assertEqual(self.p.url_hash(a), self.p.url_hash(b))
-        self.assertNotEqual(self.p.url_hash(b), self.p.url_hash('https://srv1.example/PL.m3u8?k=2'))
+        self.assertEqual(urlkey.url_hash(a), urlkey.url_hash(b))
+        self.assertNotEqual(urlkey.url_hash(b), urlkey.url_hash('https://srv1.example/PL.m3u8?k=2'))
 
     def test_empty_url(self):
-        self.assertEqual(self.p.normalize_url(''), '')
-        self.assertEqual(self.p.normalize_url(None), '')
+        self.assertEqual(urlkey.normalize_url(''), '')
+        self.assertEqual(urlkey.normalize_url(None), '')
 
 
 class TestIngestDedup(unittest.TestCase):

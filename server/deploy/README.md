@@ -1,6 +1,6 @@
 # KanTV 服务端部署
 
-本服务使用 Python 标准库，无需安装 pip 依赖。建议宿主机使用 Python 3.11 或更新版本运行初始化工具；Docker 镜像基于 Python 3.11，离线回归按 CI 使用 Python 3.12。公开默认配置不包含播放来源，首次启动时列表为空属于预期状态。以下步骤从仓库根目录开始，使用 Docker Compose 和独立的 `server/runtime/` 持久化目录。
+本服务使用 Python 标准库，无需安装 pip 依赖。建议宿主机使用 Python 3.11 或更新版本运行初始化工具；Docker 镜像基于 Python 3.11，CI 在 Python 3.11 和 3.12 上运行服务端离线回归。公开默认配置不包含播放来源，首次启动时列表为空属于预期状态。以下步骤从仓库根目录开始，使用 Docker Compose 和独立的 `server/runtime/` 持久化目录。
 
 ## 首次启动
 
@@ -18,10 +18,11 @@ docker compose ps
 
 初始化器仅用代码中的公开默认值生成 `settings.json`、`channels.json`、`repos.json`、`rules.json` 和 `url_lists.json`。若目标目录已有这些文件之一或同名符号链接，命令会失败且不会覆盖；保留现有配置，或改用新的空目录并调整下文的 `IPTV_CONFIG_DIR`。`docker compose config --quiet` 在创建容器前检查 Compose 配置语法，不连接 Docker daemon。
 
-Compose 默认把宿主机 `127.0.0.1:8420` 映射到容器 `8420`，容器内服务监听 `0.0.0.0:8420`。程序启动时先构建播放列表文件，再启动 HTTP 服务，所以在正常启动后 `/live.txt` 会存在，即使内容为空。检查服务和当前列表：
+Compose 默认把宿主机 `127.0.0.1:8420` 映射到容器 `8420`，容器内服务监听 `0.0.0.0:8420`。程序启动时先构建播放列表文件，再启动 HTTP 服务，所以在正常启动后 `/live.m3u` 和 `/live.txt` 都会存在，即使尚无频道。检查服务和当前列表：
 
 ```sh
 curl -i http://127.0.0.1:8420/healthz
+curl -i http://127.0.0.1:8420/live.m3u
 curl -i http://127.0.0.1:8420/live.txt
 ```
 
@@ -153,9 +154,14 @@ docker compose restart iptv-nas
 IPTV_BIND_ADDRESS=192.168.1.10 docker compose up -d --no-build --pull never
 ```
 
-将示例地址替换为该主机当前实际使用的局域网 IP。客户端订阅地址为 `http://192.168.1.10:8420/live.txt`；也可用 `/live.m3u`。先从另一台局域网设备打开该地址确认可达。不要把服务直接映射到公网。每次运行 `docker compose up` 创建或更新服务时都要带上相同的 `IPTV_BIND_ADDRESS` 赋值，否则 Compose 会按默认值改回 `127.0.0.1`。`docker compose start` 只是启动现有容器，不更改端口映射。仓库当前未忽略 `server/.env`，不要把 Compose 变量写入该文件以免误提交。
+将示例地址替换为该主机当前实际使用的局域网 IP。先从另一台局域网设备确认订阅地址可达。
 
-如果使用生成的 TVBox snippet，需将 `server/runtime/config/settings.json` 中 `http.snippet_host` 改成客户端可访问的主机名或 IP。snippet 使用 `http.port`（默认 8420），因此改变宿主映射端口时请直接配置客户端使用 `http://主机:端口/live.txt`，不要依赖 snippet。
+- KanTV 和其他 M3U 播放器使用 `http://192.168.1.10:8420/live.m3u`。KanTV 要求列表以 `#EXTM3U` 开头。
+- `/live.txt` 供 TVBox 使用，示例地址为 `http://192.168.1.10:8420/live.txt`。
+
+不要把服务直接映射到公网。每次运行 `docker compose up` 创建或更新服务时都要带上相同的 `IPTV_BIND_ADDRESS` 赋值，否则 Compose 会按默认值改回 `127.0.0.1`。`docker compose start` 只是启动现有容器，不更改端口映射。仓库当前未忽略 `server/.env`，不要把 Compose 变量写入该文件以免误提交。
+
+如果使用生成的 TVBox snippet，需将 `server/runtime/config/settings.json` 中 `http.snippet_host` 改成客户端可访问的主机名或 IP。snippet 使用 `http.port`（默认 8420），因此改变宿主映射端口时请直接配置 TVBox 使用 `http://主机:端口/live.txt`，不要依赖 snippet。
 
 普通 M3U 订阅不需要启用 Hub、配对或重编客户端。Hub 是独立的进阶接口，默认关闭且 token 为空；只有在了解既有 [Hub 契约](../docs/HUB_CONTRACT_V1.md)并完成独立的安全配置后才应启用。不要把 token 写入公开仓库、镜像或示例文件。
 

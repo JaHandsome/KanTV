@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
 """sqlite 迁移 DDL 与迁移钩子（schema v1..v10 的唯一事实来源）。
 
-本模块从 app.db 原样搬出（纯搬移、零行为变更）：SCHEMA_VERSION、DDL_V1..V10、
-逐列守卫的 ADD COLUMN 钩子（_apply_ddl_v5/v9/v10）、v5 回填后置钩子
-（_post_migrate_v5）与 _MIGRATION_POST。app.db 以 re-export 保持旧 import
-路径可用（测试与 tools 大量 from app.db import DDL_*/_apply_ddl_v5 等）。
-
-url_key 计算直连 app.urlkey（契约冻结算法的唯一事实来源），
-不再经 app.parser.ChannelParser 间接调用（parser 侧兼容委托保留，仅供旧调用方）。
+url_key 计算统一调用 app.urlkey。
 """
 import json
 

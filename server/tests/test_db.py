@@ -10,7 +10,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.db import SCHEMA_VERSION, Database, utcnow  # noqa: E402
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import SCHEMA_VERSION  # noqa: E402
 
 EXPECTED_TABLES = {'meta', 'sources', 'repos', 'verifications',
                    'health_checks', 'health_events', 'lineups'}
@@ -28,6 +29,45 @@ class TestDb(unittest.TestCase):
         db = Database(self.path)
         db.migrate()
         return db
+
+    def test_released_savepoint_is_private_until_outer_commit(self):
+        db = self._db()
+        self.addCleanup(db.close)
+        reader = Database(self.path)
+        self.addCleanup(reader.close)
+        for rollback in (True, False):
+            try:
+                with db.transaction() as conn:
+                    conn.execute('SAVEPOINT one')
+                    conn.execute("INSERT INTO meta VALUES ('batch', 'done')")
+                    conn.execute('RELEASE one')
+                    self.assertTrue(conn.in_transaction)
+                    self.assertIsNone(reader.get_meta('batch'))
+                    if rollback:
+                        raise RuntimeError('abort')
+            except RuntimeError as exc:
+                self.assertEqual(str(exc), 'abort')
+            self.assertFalse(db.conn.in_transaction)
+            self.assertEqual(reader.get_meta('batch'), None if rollback else 'done')
+
+    def test_migrate_rejects_future_schema(self):
+        db = self._db()
+        self.addCleanup(db.close)
+        db.set_meta('schema_version', SCHEMA_VERSION + 1)
+        with self.assertRaisesRegex(RuntimeError, 'schema_version'):
+            db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION + 1))
+
+    def test_cleanup_checks_all_limits_before_deleting(self):
+        db = self._db()
+        self.addCleanup(db.close)
+        for key in ('retention_days', 'checks_retention_days',
+                    'dead_retention_days', 'orphan_retention_days'):
+            values = [-1, -0.5, True] + ([0] if key in ('retention_days', 'checks_retention_days') else [])
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    db.cleanup(**{key: value})
+        self.assertIs(db.cleanup(1, 0, 1, 0), True)
 
     def test_migrate_creates_all_tables(self):
         db = self._db()

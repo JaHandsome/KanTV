@@ -71,7 +71,7 @@ class ProbeNet(object):
     def enc(url):
         return url
 
-    def fetch(self, url, ua=None, limit=393216, timeout=None):
+    def fetch(self, url, ua=None, limit=393216, timeout=None, budget_s=None):
         with self.lock:
             self.fetched.append((url, limit))
         if url not in self.responses:

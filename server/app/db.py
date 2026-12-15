@@ -18,8 +18,7 @@
 - 写操作统一经 execute/executemany（内部加 threading.Lock）。
 
 本模块保留 Database 连接/事务门面、cleanup 裁剪、共享叶子常量（投递画像 /
-FREEZE_*）与时间工具；迁移 DDL 与在线备份已分别迁至 app.schema / app.dbbackup，
-下方以 re-export 保持 from app.db import ... 旧路径可用（纯搬移、零行为变更）。
+FREEZE_*）与时间工具；迁移 DDL 与在线备份已分别迁至 app.schema / app.dbbackup。
 """
 import contextlib
 import datetime
@@ -29,14 +28,7 @@ import threading
 
 from app import schema
 from app.config import DEFAULT_SETTINGS
-from app.dbbackup import _quick_check_ok, _readonly_uri, _remove_quiet, online_backup
-from app.logutil import get_logger, redact_exc
-# 兼容 re-export：迁移 DDL / 钩子迁至 app.schema 后，旧 import 路径保持可用
-# （测试与 tools 大量 from app.db import DDL_*/_apply_ddl_v5/_post_migrate_v5 等）。
-from app.schema import (COLLISION_ORPHAN_STATUS, DDL_V1, DDL_V2, DDL_V3, DDL_V4,
-                        DDL_V5, DDL_V6, DDL_V7, DDL_V8, DDL_V9, DDL_V10,
-                        SCHEMA_VERSION, _apply_ddl_v5, _apply_ddl_v9,
-                        _column_exists, _post_migrate_v5)
+from app.logutil import get_logger
 
 log = get_logger('db')
 
@@ -143,7 +135,10 @@ class Database(object):
             row = self.conn.execute(
                 "SELECT value FROM meta WHERE key='schema_version'").fetchone()
             current = int(row['value']) if row else 0
-            if current >= schema.SCHEMA_VERSION:
+            if current > schema.SCHEMA_VERSION:
+                raise RuntimeError(
+                    f'数据库 schema_version={current} 高于程序支持的 v{schema.SCHEMA_VERSION}，拒绝降级')
+            if current == schema.SCHEMA_VERSION:
                 return
             ddl_map = {1: schema.DDL_V1, 2: schema.DDL_V2, 3: schema.DDL_V3,
                        4: schema.DDL_V4, 6: schema.DDL_V6, 7: schema.DDL_V7,
@@ -169,17 +164,13 @@ class Database(object):
     # ---------- 读写 ----------
     def execute(self, sql, params=()):
         """单条写（带锁短事务），返回 cursor。"""
-        with self._lock:
-            cur = self.conn.execute(sql, params)
-            self.conn.commit()
-            return cur
+        with self._lock, self.conn:
+            return self.conn.execute(sql, params)
 
     def executemany(self, sql, seq_of_params):
         """批量写（带锁短事务）。"""
-        with self._lock:
-            cur = self.conn.executemany(sql, seq_of_params)
-            self.conn.commit()
-            return cur
+        with self._lock, self.conn:
+            return self.conn.executemany(sql, seq_of_params)
 
     @contextlib.contextmanager
     def transaction(self):
@@ -188,13 +179,21 @@ class Database(object):
         注意：with 块内必须用 conn.execute（裸连接），
         不能再调 self.execute/self.query（Lock 不可重入会死锁）。
         """
+        # sqlite3 不会在 SAVEPOINT 前隐式 BEGIN，否则第一次 RELEASE 就会提交。
+        # 连接上下文在正常退出时提交，异常（含提交失败）时回滚。
+        with self._lock, self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute('BEGIN')
+            yield self.conn
+
+    def change_token(self):
+        """同一连接的 DML/DDL 与其他连接的提交共同决定缓存有效性。"""
         with self._lock:
-            try:
-                yield self.conn
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
+            if self.conn.in_transaction:
+                return None  # 未提交的数据不能进缓存，回滚不会减少 total_changes
+            return (self.conn.total_changes,
+                    self.conn.execute('PRAGMA schema_version').fetchone()[0],
+                    self.conn.execute('PRAGMA data_version').fetchone()[0])
 
     def query(self, sql, params=()):
         """只读查询，返回 list[dict]。"""
@@ -246,58 +245,58 @@ class Database(object):
             return (datetime.datetime.now(datetime.timezone.utc)
                     - datetime.timedelta(days=int(days))).strftime('%Y-%m-%dT%H:%M:%SZ')
 
+        def days(value, minimum, name):
+            if isinstance(value, str):
+                value = int(value)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f'{name} 必须为 >= {minimum} 的整数')
+            return value
+
+        retention_days = days(retention_days, 1, 'retention_days')
+        checks_retention_days = days(checks_retention_days, 1, 'checks_retention_days')
+        dead_days = days(dead_retention_days, 0, 'dead_retention_days')
+        orphan_days = days(orphan_retention_days, 0, 'orphan_retention_days')
         cutoff = _ago(retention_days)
-        try:
-            c1 = self.execute('DELETE FROM health_checks WHERE ts < ?',
+        with self.transaction() as conn:
+            c1 = conn.execute('DELETE FROM health_checks WHERE ts < ?',
                               (_ago(checks_retention_days),)).rowcount
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             # v10：吞吐探测记录与探活同档（仅服务最近 window 次折算聚合，
             # 短保留即可，同因防库膨胀）
             c1b = 0
-            if self._table_exists('throughput_checks'):
-                c1b = self.execute('DELETE FROM throughput_checks WHERE ts < ?',
+            if 'throughput_checks' in tables:
+                c1b = conn.execute('DELETE FROM throughput_checks WHERE ts < ?',
                                    (_ago(checks_retention_days),)).rowcount
-            c2 = self.execute('DELETE FROM health_events WHERE ts < ?', (cutoff,)).rowcount
-            c3 = self.execute('DELETE FROM verifications WHERE ts < ?', (cutoff,)).rowcount
+            c2 = conn.execute('DELETE FROM health_events WHERE ts < ?', (cutoff,)).rowcount
+            c3 = conn.execute('DELETE FROM verifications WHERE ts < ?', (cutoff,)).rowcount
             c4 = 0
-            dead_days = int(dead_retention_days or 0)
             if dead_days > 0:
-                c4 = self.execute(
+                c4 = conn.execute(
                     "DELETE FROM sources WHERE status='dead' AND last_seen < ?",
                     (_ago(dead_days),)).rowcount
             c5 = 0
-            orphan_days = int(orphan_retention_days or 0)
             if orphan_days > 0:
                 ocutoff = _ago(orphan_days)
-                c5 = self.execute(
+                c5 = conn.execute(
                     "DELETE FROM sources WHERE channel_key = '' AND status IN "
                     "('blacklisted','candidate') AND last_seen < ?", (ocutoff,)).rowcount
             # v7/v8：客户端回流记录与协议级事件（旧库无该表 -> 跳过，不打断其余裁剪）
             c6 = 0
-            if self._table_exists('playback_reports'):
-                c6 = self.execute('DELETE FROM playback_reports WHERE reported_at < ?',
+            if 'playback_reports' in tables:
+                c6 = conn.execute('DELETE FROM playback_reports WHERE reported_at < ?',
                                   (cutoff,)).rowcount
             c7 = 0
-            if self._table_exists('hub_notices'):
-                c7 = self.execute('DELETE FROM hub_notices WHERE reported_at < ?',
+            if 'hub_notices' in tables:
+                c7 = conn.execute('DELETE FROM hub_notices WHERE reported_at < ?',
                                   (cutoff,)).rowcount
-            log.info('cleanup: 删除过期数据 health_checks=%d throughput_checks=%d '
-                     'health_events=%d '
-                     'verifications=%d dead_sources=%d orphan_sources=%d '
-                     'playback_reports=%d hub_notices=%d '
-                     '(历史 %d 天 / 探活 %d 天 / dead %d 天 / 孤儿源 %d 天)',
-                     c1, c1b, c2, c3, c4, c5, c6, c7, retention_days, checks_retention_days,
-                     dead_days, orphan_days)
-        except sqlite3.Error as e:
-            log.error('cleanup 失败: %s', redact_exc(e))
-
-    def _table_exists(self, name):
-        """sqlite_master 判表存在（v7 新增表的清理守卫；name 为内部常量，无注入面）。"""
-        try:
-            return self.query_one(
-                "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?",
-                (name,)) is not None
-        except sqlite3.Error:
-            return False
+        log.info('cleanup: 删除过期数据 health_checks=%d throughput_checks=%d '
+                 'health_events=%d '
+                 'verifications=%d dead_sources=%d orphan_sources=%d '
+                 'playback_reports=%d hub_notices=%d '
+                 '(历史 %d 天 / 探活 %d 天 / dead %d 天 / 孤儿源 %d 天)',
+                 c1, c1b, c2, c3, c4, c5, c6, c7, retention_days, checks_retention_days,
+                 dead_days, orphan_days)
+        return True
 
     def close(self):
         with self._lock:

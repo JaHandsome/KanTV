@@ -25,6 +25,8 @@ import socket
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 import unittest
 import urllib.error
 import urllib.request
@@ -35,14 +37,14 @@ if ROOT not in sys.path:
 
 from offline_fixtures import KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON  # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.config import Config                                    # noqa: E402
-from app.db import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V6,      # noqa: E402
-                    DDL_V7, DDL_V8, SCHEMA_VERSION, Database, utcnow)
-from app.hub import (CAPS_ENUM, HUB_SCHEMA, MAX_FEEDBACK_BYTES,  # noqa: E402
-                     MAX_FEEDBACK_NOTICES, MAX_FEEDBACK_RESULTS, NOTICE_CODES,
-                     Hub, parse_caps, route_of)
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V6, DDL_V7, DDL_V8, SCHEMA_VERSION)  # noqa: E402
+from app.delivery import CAPS_ENUM, route_of  # noqa: E402
+from app.hub import (HUB_SCHEMA, MAX_FEEDBACK_BYTES, MAX_FEEDBACK_NOTICES,
+                     MAX_FEEDBACK_RESULTS, NOTICE_CODES, Hub, parse_caps)  # noqa: E402
 from app.httpserver import HttpServer                            # noqa: E402
-from app.parser import ChannelParser                             # noqa: E402
 
 TOKEN = 'unit-test-token-0123456789abcdef'
 # 合成 ClearKey 样本；kid 与测试 MPD/许可证向量保持一致
@@ -68,10 +70,10 @@ def make_root(hub_enabled=True):
 def add_source(db, url, channel_key, **kw):
     """插一条源（默认 active + video + 可投递），返回 id。url_key 按权威实现计算。"""
     settings = kw.pop('settings', {'signed_url_params': [], 'signed_url_params_by_host': {}})
-    uk = ChannelParser.url_key(url, ChannelParser.resolve_signed_params(url, settings))
+    uk = urlkey.url_key(url, urlkey.resolve_signed_params(url, settings))
     now = utcnow()
     row = {
-        'url': url, 'url_hash': ChannelParser.url_hash(url), 'channel_name': channel_key,
+        'url': url, 'url_hash': urlkey.url_hash(url), 'channel_name': channel_key,
         'channel_key': channel_key, 'origin': 'test', 'status': 'active',
         'av': 'video', 'score': 10.0, 'first_seen': now, 'last_seen': now,
         'last_verified': now, 'profile': 'direct', 'url_key': uk,
@@ -240,8 +242,8 @@ class TestSubscription(unittest.TestCase):
         dash = [r for r in c['routes'] if r['route'] == 'dash-clearkey']
         self.assertEqual(len(dash), 1)
         d = dash[0]
-        self.assertEqual(d['url_key'], ChannelParser.url_key(
-            TVB_MPD, ChannelParser.resolve_signed_params(TVB_MPD, self.settings)))
+        self.assertEqual(d['url_key'], urlkey.url_key(
+            TVB_MPD, urlkey.resolve_signed_params(TVB_MPD, self.settings)))
         self.assertEqual(len(d['url_key']), 40)
         self.assertEqual(d['kid'], TVB_KID)
         self.assertEqual(d['clearkey']['keys'][0]['k'], '_-7dzLuqmYh3ZlVEMyIRAA')
@@ -287,6 +289,70 @@ class TestSubscription(unittest.TestCase):
         # 同一进程同一时刻两次调用必须一致（ETag 稳定的前提）
         self.assertEqual(self.hub._seq_and_generated_at()[1],
                          self.hub._seq_and_generated_at()[1])
+
+    def test_cache_invalidated_without_artifact_mtime_change(self):
+        response = self.hub.subscription_response
+        with patch.object(self.hub, '_line_rows', wraps=self.hub._line_rows) as read:
+            _, headers, original = response('hls-ts')
+            etag = headers['ETag']
+            headers.clear()
+            self.assertEqual(response('HLS-TS,hls-ts', if_none_match=etag)[0], 304)
+            self.assertEqual(read.call_count, 1)
+            sid = add_source(self.db, HLS_URL, '无线新闻')
+            code, headers, body = response('hls-ts', if_none_match=etag)
+            self.assertEqual(code, 200)
+            self.assertTrue(body != original)
+            other = Database(self.db.path)
+            try:
+                other.execute("UPDATE sources SET status='dead' WHERE id=?", (sid,))
+            finally:
+                other.close()
+            code, _, body = response('hls-ts', if_none_match=headers['ETag'])
+            self.assertEqual(code, 200)
+            self.assertTrue(body == original)
+            self.assertEqual(read.call_count, 3)
+            self.cfg.channels = dict(self.cfg.channels, channels=['测试'])
+            code, headers, _ = response('hls-ts', if_none_match=etag)
+            self.assertEqual(code, 200)
+            self.cfg.settings = dict(self.cfg.settings, signed_url_params=['sample'])
+            self.assertEqual(response('hls-ts', if_none_match=headers['ETag'])[0], 200)
+            self.db.set_meta('hub_seq', 42)
+            self.assertEqual(response('hls-ts')[1]['X-Hub-Seq'], '42')
+            for schema in range(20):
+                response('hls-ts', schema=schema)
+            self.assertLessEqual(len(self.hub._subscriptions), 16)
+            self.assertEqual(read.call_count, 26)
+
+    def test_commit_during_subscription_build_cannot_produce_stale_304(self):
+        response = self.hub.subscription_response
+        _, old, _ = response('hls-ts')
+        sid = add_source(self.db, HLS_URL, '无线新闻', status='dead')
+        read = self.hub._line_rows
+
+        def concurrent_change():
+            lines = read()
+            self.db.execute("UPDATE sources SET status='active' WHERE id=?", (sid,))
+            return lines
+
+        with patch.object(self.hub, '_line_rows', side_effect=concurrent_change):
+            code, headers, body = response('hls-ts', if_none_match=old['ETag'])
+        self.assertEqual(code, 200)
+        self.assertTrue(body == response('hls-ts')[2])
+        self.assertEqual(response('hls-ts', if_none_match=headers['ETag'])[0], 304)
+
+    def test_uncommitted_cache_entry_cannot_survive_rollback(self):
+        sid = add_source(self.db, HLS_URL, '无线新闻')
+        response = self.hub.subscription_response
+        original = response('hls-ts')[2]
+        self.db.conn.execute("UPDATE sources SET status='dead' WHERE id=?", (sid,))
+        try:
+            _, headers, body = response('hls-ts')
+            self.assertTrue(body != original)
+        finally:
+            self.db.conn.rollback()
+        code, _, body = response('hls-ts', if_none_match=headers['ETag'])
+        self.assertEqual(code, 200)
+        self.assertTrue(body == original)
 
     def test_etag稳定与304(self):
         self._seed()
@@ -420,6 +486,61 @@ class TestFeedback(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_feedback_counts_serialized_including_empty_and_notices(self):
+        from app.hub import HUB_SCHEMA_COUNTS_META
+        requests = [{'hub_schema': True}, {'hub_schema': False, 'results': []},
+                    {'hub_schema': 1, 'notices': [{'code': 'other'}]},
+                    {'hub_schema': 1, 'results': [{'url_key': self.url_key}]}] * 10
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(self.hub.record_feedback, requests))
+        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'unset': 20, '1': 20})
+        self.assertEqual(len(self.db.query('SELECT 1 FROM hub_notices')), 10)
+        self.assertEqual(len(self.db.query('SELECT 1 FROM playback_reports')), 10)
+
+    def test_concurrent_empty_requests_across_connections(self):
+        from app.hub import HUB_SCHEMA_COUNTS_META
+        second = Database(self.db.path)
+        self.addCleanup(second.close)
+        other = Hub(self.cfg, second)
+        barrier = threading.Barrier(2)
+
+        def record(hub):
+            barrier.wait(timeout=2)
+            for _ in range(30):
+                hub.record_feedback({})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(record, [self.hub, other]))
+        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'unset': 60})
+
+    def test_count_and_reports_rollback_together(self):
+        from app.hub import HUB_SCHEMA_COUNTS_META
+        count = self.hub._count_feedback_hub_schema
+
+        def fail_after_count(conn, payload):
+            count(conn, payload)
+            raise RuntimeError('abort')
+
+        with patch.object(self.hub, '_count_feedback_hub_schema', fail_after_count):
+            with self.assertRaisesRegex(RuntimeError, 'abort'):
+                self.hub.record_feedback(self._payload())
+        self.assertIsNone(self.db.get_meta(HUB_SCHEMA_COUNTS_META))
+        self.assertFalse(self.db.query('SELECT 1 FROM playback_reports'))
+
+    def test_known_keys_use_deduplicated_index_batches_including_history(self):
+        self.db.execute("UPDATE sources SET status='dead'")
+        incoming = [self.url_key, self.url_key.upper(), None] + [str(i) for i in range(501)]
+        with patch.object(self.db, 'query', wraps=self.db.query) as query:
+            out = self.hub.record_feedback({'results': [{'url_key': k} for k in incoming]})
+        self.assertEqual(out['unknown_url_key'], 502)
+        calls = [call for call in query.call_args_list if 'FROM sources' in call.args[0]]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sum(len(call.args[1]) for call in calls), 502)
+        for call in calls:
+            self.assertIn('WHERE url_key IN (', call.args[0])
+            plan = self.db.query('EXPLAIN QUERY PLAN ' + call.args[0], call.args[1])
+            self.assertTrue(any('SEARCH sources' in row['detail'] for row in plan))
 
     def _payload(self, **over):
         r = {'channel_id': 'TVB翡翠台', 'url_key': self.url_key, 'route': 'hls-ts',
@@ -666,7 +787,7 @@ class TestMigrationV7(unittest.TestCase):
         # 手工造一个 v6 库（V1..V4 + V5 列 + V6）
         for stmt in DDL_V1 + DDL_V2 + DDL_V3 + DDL_V4 + DDL_V6:
             db.conn.execute(stmt)
-        from app.db import _apply_ddl_v5
+        from app.schema import _apply_ddl_v5
         _apply_ddl_v5(db.conn)
         db.conn.execute("INSERT OR REPLACE INTO meta(key,value) "
                         "VALUES ('schema_version','6')")
@@ -879,16 +1000,16 @@ class TestF2UrlKeyNonEmpty(unittest.TestCase):
     def test_缺url_key现场补算(self):
         row = self._row()
         entry = self.hub._route_entry(row)
-        expect = ChannelParser.url_key(
-            HLS_URL, ChannelParser.resolve_signed_params(HLS_URL, self.cfg.settings))
+        expect = urlkey.url_key(
+            HLS_URL, urlkey.resolve_signed_params(HLS_URL, self.cfg.settings))
         self.assertEqual(entry['url_key'], expect)
         self.assertEqual(len(entry['url_key']), 40)
 
     def test_长度非法的url_key也补算(self):
         for bad in ('', 'abc', 'x' * 39, 'y' * 41):
             entry = self.hub._route_entry(self._row(url_key=bad))
-            self.assertEqual(entry['url_key'], ChannelParser.url_key(
-                HLS_URL, ChannelParser.resolve_signed_params(HLS_URL, self.cfg.settings)),
+            self.assertEqual(entry['url_key'], urlkey.url_key(
+                HLS_URL, urlkey.resolve_signed_params(HLS_URL, self.cfg.settings)),
                 bad)
 
     def test_已有合法url_key不改写(self):
@@ -919,7 +1040,7 @@ class TestF2UrlKeyNonEmpty(unittest.TestCase):
             self.assertEqual(len(r['url_key']), 40)
         # 且补算值 = 权威实现直算（与 sources.id 无关）
         keys = {r['url_key'] for r in ch['routes']}
-        expect = {ChannelParser.url_key(u, ChannelParser.resolve_signed_params(
+        expect = {urlkey.url_key(u, urlkey.resolve_signed_params(
             u, self.cfg.settings)) for u in (HLS_URL, 'http://a/2.m3u8')}
         self.assertEqual(keys, expect)
         self.assertIsNotNone(sid)
@@ -960,7 +1081,6 @@ class TestF3SignedParams(unittest.TestCase):
 
     def test_fingerprint与守卫锚点同算法同源(self):
         """P0-2 方案 C：投递指纹必须与 schema 指纹守卫的 meta 锚点同值（同源可执行证据）。"""
-        from app import urlkey
         fp = urlkey.signed_params_fingerprint(self.cfg.settings)
         self.assertEqual(self.hub.signed_params()['fingerprint'], fp)
         self.assertEqual(self.hub.build_subscription(caps='hls-ts')['signed_params']['fingerprint'], fp)
@@ -998,8 +1118,8 @@ class TestF3SignedParams(unittest.TestCase):
                    profile='media3-json', settings=self.cfg.settings)
         p = self.hub.build_subscription(caps='dash-clearkey')
         route = [c for c in p['channels'] if c['channel_id'] == '无线新闻'][0]['routes'][0]
-        self.assertEqual(route['url_key'], ChannelParser.url_key(
-            TVB_MPD, ChannelParser.resolve_signed_params(TVB_MPD, self.cfg.settings)))
+        self.assertEqual(route['url_key'], urlkey.url_key(
+            TVB_MPD, urlkey.resolve_signed_params(TVB_MPD, self.cfg.settings)))
 
 
 class TestF4VectorsEndpoint(unittest.TestCase):
@@ -1239,7 +1359,7 @@ class TestMigrationV8(unittest.TestCase):
         db = Database(self.path)
         for stmt in DDL_V1 + DDL_V2 + DDL_V3 + DDL_V4 + DDL_V6:
             db.conn.execute(stmt)
-        from app.db import _apply_ddl_v5
+        from app.schema import _apply_ddl_v5
         _apply_ddl_v5(db.conn)
         for stmt in DDL_V7:
             db.conn.execute(stmt)

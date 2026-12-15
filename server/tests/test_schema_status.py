@@ -23,9 +23,9 @@ if ROOT not in sys.path:
 
 from offline_fixtures import write_test_config  # noqa: E402
 from app.config import Config                              # noqa: E402
-from app.db import (DDL_V1, DDL_V2, DELIVERABLE_PROFILES,  # noqa: E402
-                    NON_DELIVERABLE_PROFILES, SCHEMA_VERSION, Database,
-                    infer_container_from_url, utcnow)
+from app.db import (DELIVERABLE_PROFILES, NON_DELIVERABLE_PROFILES, Database,
+                    infer_container_from_url, utcnow)  # noqa: E402
+from app.schema import DDL_V1, DDL_V2, SCHEMA_VERSION  # noqa: E402
 from app.status import STATUS_KEYS, StatusProvider         # noqa: E402
 
 NEW_COLUMNS = ('container', 'encryption', 'drm', 'keyformat', 'kid', 'profile',
@@ -321,6 +321,13 @@ class TestStatusView(unittest.TestCase):
                       encryption='', drm='')
         p = StatusProvider(self.cfg, self.db, None)
         self.assertEqual(p.snapshot()['data_invariant']['active_video_direct_with_drm'], 0)
+
+    def test_html_includes_collision_orphans_and_mobile_dark_styles(self):
+        insert_source(self.db, 'sample', status='collision-orphan')
+        page = StatusProvider(self.cfg, self.db).render_html()
+        self.assertIn('collision-orphan</td><td class="num">1</td>', page)
+        self.assertIn('name="viewport"', page)
+        self.assertIn('@media (prefers-color-scheme: dark)', page)
 
     def test_html_has_status_rows(self):
         p = StatusProvider(self.cfg, self.db, None)

@@ -21,7 +21,9 @@ import os
 import re
 import time
 
-from app.db import COLLISION_ORPHAN_STATUS, delivery_profile, utcnow
+from app import urlkey
+from app.db import delivery_profile, utcnow
+from app.schema import COLLISION_ORPHAN_STATUS
 from app.logutil import get_logger, redact_exc, redact_url
 from app.parser import ChannelParser
 
@@ -112,7 +114,7 @@ class SeedProvider(object):
         out = []
 
         def add(url, name, key, origin, status, av):
-            host = self.parser.host(url)
+            host = urlkey.host(url)
             out.append({
                 'url': url, 'name': name, 'channel_key': key, 'origin': origin,
                 'status': status, 'av': av,
@@ -335,7 +337,7 @@ class RepoMinerProvider(object):
         # 2026-09-08 漏检复盘：清单内唯一引用 YueChan/Live 的 0610840119/iptv-api 当时被禁用
         known = {(r['repo'], r['branch'], r['path'])
                  for r in self.db.query('SELECT repo, branch, path FROM repos')}
-        existing_repos = {r['repo'] for r in self.db.query('SELECT repo FROM repos')}
+        existing_repos = {repo for repo, _, _ in known}
         cands = []
         for row in rows:
             text = self._fetch_readme(row['repo'], row['branch'])
@@ -441,7 +443,7 @@ class UrlListProvider(object):
                 'origin': origin,
                 'status': 'candidate',
                 'av': None,
-                'score': self.parser.host_score(self.parser.host(url)),
+                'score': self.parser.host_score(urlkey.host(url)),
             }
             kp = props.get(url) or {}
             if (kp.get('manifest_type') or '').strip().lower() == KP_MANIFEST_MPD:
@@ -521,7 +523,7 @@ class SourceDiscovery(object):
     # ---------- 规则 ----------
     def apply_rules(self, url):
         """死源规则判定：返回 (blocked, flaky)。"""
-        host = self.parser.host(url).lower()
+        host = urlkey.host(url).lower()
         rules = self.cfg.rules
         for pfx in rules.get('blacklist_host_prefixes') or []:
             if host.startswith(pfx):
@@ -553,11 +555,11 @@ class SourceDiscovery(object):
 
     # ---------- 入库 ----------
     def _signed_params(self, url):
-        """两级签名参数名单（全局 ∪ host 作用域），委托 ChannelParser（单一事实来源）。
+        """两级签名参数名单（全局 ∪ host 作用域），委托 app.urlkey（单一事实来源）。
 
         与 verifier 的签名判定共用同一函数，避免两处各写一套剥离名单（设计 §1.2）。
         """
-        return self.parser.resolve_signed_params(url, self.cfg.settings)
+        return urlkey.resolve_signed_params(url, self.cfg.settings)
 
     def ingest(self, entries, default_origin):
         """候选入库：url_key 去重 upsert（批量）；返回 (new, dup, blocked)。
@@ -644,13 +646,13 @@ class SourceDiscovery(object):
             is_blocked, is_flaky = self.apply_rules(url)
             if is_blocked:
                 blocked += 1
-            h = self.parser.url_hash(url)
-            uk = self.parser.url_key(url, self._signed_params(url))
+            h = urlkey.url_hash(url)
+            uk = urlkey.url_key(url, self._signed_params(url))
             if not rec['channel_key']:
                 rec['channel_key'] = self.parser.normalize_channel(rec['name'])
             score = rec['score']
             if score is None:
-                score = self.parser.host_score(self.parser.host(url))
+                score = self.parser.host_score(urlkey.host(url))
             score = float(score)
             if is_flaky:
                 score = min(score, 5.0)   # flaky 降权：验证排序靠后

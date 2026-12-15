@@ -21,12 +21,12 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import write_test_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.config import Config                                    # noqa: E402
-from app.db import (DDL_V9, FREEZE_FIELDS, FREEZE_REPORT_THRESHOLD_SECONDS,  # noqa: E402
-                    FREEZE_THRESHOLD_SECONDS, SCHEMA_VERSION, Database,
-                    _apply_ddl_v9, _column_exists, utcnow)
+from app.db import (FREEZE_FIELDS, FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS,
+                    Database, utcnow)  # noqa: E402
+from app.schema import DDL_V9, SCHEMA_VERSION, _apply_ddl_v9, _column_exists  # noqa: E402
 from app.hub import Hub                                          # noqa: E402
-from app.parser import ChannelParser                             # noqa: E402
 
 TOKEN = 'unit-test-token-0123456789abcdef'
 HLS_URL = 'http://120.196.235.42:9901/tsfile/live/1006_1.m3u8?key=fixture-auth-eec577e289ee'
@@ -53,9 +53,9 @@ def make_root():
 
 def add_source(db, url, channel_key):
     settings = {'signed_url_params': [], 'signed_url_params_by_host': {}}
-    uk = ChannelParser.url_key(url, ChannelParser.resolve_signed_params(url, settings))
+    uk = urlkey.url_key(url, urlkey.resolve_signed_params(url, settings))
     now = utcnow()
-    row = {'url': url, 'url_hash': ChannelParser.url_hash(url),
+    row = {'url': url, 'url_hash': urlkey.url_hash(url),
            'channel_name': channel_key, 'channel_key': channel_key, 'origin': 'test',
            'status': 'active', 'av': 'video', 'score': 10.0, 'first_seen': now,
            'last_seen': now, 'last_verified': now, 'profile': 'direct', 'url_key': uk,

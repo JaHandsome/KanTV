@@ -35,6 +35,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>iptv-nas 状态页</title>
 <style>
   body {{ font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif;
@@ -56,6 +57,22 @@ _PAGE_TMPL = """<!DOCTYPE html>
   .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%;
          margin-right: 8px; vertical-align: middle; }}
   h2 {{ font-size: 15px; margin: 18px 0 8px; }}
+  .alert {{ background: #fdecea; border-left: 4px solid #c62828; }}
+  .alert .v, .unhealthy {{ color: #c62828; }}
+  @media (max-width: 600px) {{
+    body {{ margin: 12px; }}
+    .card {{ min-width: 0; flex: 1 1 120px; }}
+    th, td {{ padding: 6px; overflow-wrap: anywhere; }}
+  }}
+  @media (prefers-color-scheme: dark) {{
+    body {{ background: #15171b; color: #f2f4f8; }}
+    .card, table {{ background: #20242b; }}
+    th {{ background: #2b3039; color: #f2f4f8; }}
+    th, td {{ border-color: #424854; }}
+    .sub, .card .k {{ color: #b6bfcc; }}
+    .alert {{ background: #401d24; }}
+    .alert .k, .alert .sub, .alert .v, .unhealthy {{ color: #ffb4ae; }}
+  }}
 </style>
 </head>
 <body>
@@ -88,6 +105,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
 <tr><td>blacklisted</td><td class="num">{n_blacklisted}</td></tr>
 <tr><td>unsupported</td><td class="num">{n_unsupported}</td></tr>
 <tr><td>drm</td><td class="num">{n_drm}</td></tr>
+<tr><td>collision-orphan</td><td class="num">{n_collision_orphan}</td></tr>
 <tr><td>other</td><td class="num">{n_other}</td></tr>
 </table>
 
@@ -128,11 +146,13 @@ class StatusProvider(object):
         """心跳判活上限：5 x probe 周期（僵尸模式检测阈值，与 analysis #9 一致）。"""
         if self.scheduler is not None:
             try:
-                return float(self.scheduler._period('probe')) * 5.0
+                with self.cfg.lock:
+                    return float(self.scheduler._period('probe')) * 5.0
             except Exception:  # noqa: BLE001 - 周期计算异常回退配置/默认值
                 pass
         try:
-            minutes = float(self.cfg.settings['schedule']['probe_minutes'])
+            with self.cfg.lock:
+                minutes = float(self.cfg.settings['schedule']['probe_minutes'])
         except (KeyError, TypeError, ValueError):
             minutes = 60.0
         return minutes * 60.0 * 5.0
@@ -229,7 +249,8 @@ class StatusProvider(object):
             "WHERE status='active' AND av LIKE 'video%%' AND channel_key != '' "
             "AND profile IN (%s) GROUP BY channel_key" % marks, DELIVERABLE_PROFILES)
         lines = {r['k']: int(r['c']) for r in rows}
-        ch = self.cfg.channels
+        with self.cfg.lock:
+            ch = self.cfg.channels
         groups = ch.get('channel_groups') or {}
         channels = []
         for key in ch.get('channels') or []:
@@ -309,7 +330,7 @@ class StatusProvider(object):
         alive = sched['alive']
         alive_s = {True: '正常', False: '失联(疑似僵尸模式)',
                    None: '未知'}[alive]
-        alive_style = '' if alive is True else ' style="color:#c62828"'
+        alive_style = '' if alive is True else ' class="unhealthy"'
         rate = snap['probe_alive_rate_24h']
         rate_s = '--' if rate is None else '%.1f%%' % (rate * 100)
         channel_rows = '\n'.join(
@@ -330,15 +351,15 @@ class StatusProvider(object):
         cards = []
         if n_null > 0:
             cards.append(
-                '<div class="card" style="background:#fdecea;border-left:4px solid #c62828">'
-                '<div class="k">数据不变量告警</div><div class="v" style="color:#c62828">'
+                '<div class="card alert">'
+                '<div class="k">数据不变量告警</div><div class="v">'
                 '%d 个 active+video 源 profile IS NULL</div>'
                 '<div class="sub" style="margin:6px 0 0">这些频道将从 live.txt 静默消失，'
                 '请检查 schema v3 迁移回填</div></div>' % n_null)
         if n_direct > 0:
             cards.append(
-                '<div class="card" style="background:#fdecea;border-left:4px solid #c62828">'
-                '<div class="k">数据不变量告警</div><div class="v" style="color:#c62828">'
+                '<div class="card alert">'
+                '<div class="k">数据不变量告警</div><div class="v">'
                 '%d 个 active+video 源 direct 但持有 DRM/非明文加密</div>'
                 '<div class="sub" style="margin:6px 0 0">这些 DRM 源会泄漏进 live.txt/live.m3u，'
                 '请检查 record() 是否按 db.delivery_profile 派生 profile</div></div>' % n_direct)
@@ -351,6 +372,7 @@ class StatusProvider(object):
             n_active=src['active'], n_candidate=src['candidate'],
             n_flaky=src['flaky'], n_dead=src['dead'],
             n_blacklisted=src.get('blacklisted', 0), n_unsupported=src.get('unsupported', 0),
+            n_collision_orphan=src.get('collision-orphan', 0),
             n_drm=src.get('drm', 0), n_other=src.get('other', 0),
             invariant_html=invariant_html,
             channel_rows=channel_rows, task_rows=task_rows)

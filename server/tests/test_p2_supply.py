@@ -14,12 +14,14 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import write_test_config, make_config  # noqa: E402
+from app import urlkey  # noqa: E402
 from app.config import Config            # noqa: E402
 from app.db import Database              # noqa: E402
 from app.discovery import RepoMinerProvider, RepoProvider, SourceDiscovery  # noqa: E402
@@ -92,7 +94,7 @@ class TestRenormalize(unittest.TestCase):
         self.db.execute(
             'INSERT INTO sources(url, url_hash, channel_name, channel_key, origin,'
             ' status, av, score, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)',
-            (url, self.parser.url_hash(url), name, '', 'test', 'candidate',
+            (url, urlkey.url_hash(url), name, '', 'test', 'candidate',
              None, 10.0, '2026-09-08T00:00:00Z', '2026-09-08T00:00:00Z'))
 
     def test_claim_and_skip(self):
@@ -249,7 +251,9 @@ class TestRepoMiner(unittest.TestCase):
 
     def test_collect_validates_and_limits(self):
         miner = RepoMinerProvider(self.cfg, self.db, self.net)
-        added = miner.collect()
+        with patch.object(self.db, 'query', wraps=self.db.query) as query:
+            added = miner.collect()
+        self.assertEqual(sum('FROM repos' in call.args[0] for call in query.call_args_list), 2)
         self.assertEqual(added, 1)   # newa 校验通过; newb 404 被拒
         rows = self.db.query("SELECT * FROM repos WHERE repo LIKE 'new%'")
         self.assertEqual(len(rows), 1)

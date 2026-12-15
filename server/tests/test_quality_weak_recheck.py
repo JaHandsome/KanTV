@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -110,6 +111,24 @@ class TestQualityWeakPriority(_Base):
         full = [q for q in calls if 'WHERE id IN' in q]
         self.assertEqual(len(full), 1)
         self.assertIn('SELECT *', full[0])
+
+    def test_clean_counts_batch_preserves_ties_window_failures_and_empty_keys(self):
+        self.cfg.settings['health']['throughput_window'] = 1
+        self.cfg.settings['limits']['max_lines_per_channel'] = 2
+        first = make_deliverable_line(self.db, 'first', 'A', 10, ratio=2.0)
+        insert_throughput(self.db, first, 0.1)
+        self.db.execute("UPDATE throughput_checks SET ts='same'")
+        failed = make_deliverable_line(self.db, 'failed', 'A', 10)
+        insert_throughput(self.db, failed, None, ok=0)
+        make_deliverable_line(self.db, 'third', 'A', 10)
+        make_deliverable_line(self.db, 'no-check', 'B', 2)
+        unknown = make_deliverable_line(self.db, 'null', 'B', 1)
+        insert_throughput(self.db, unknown, None)
+        missing = {str(i): 0 for i in range(510)}
+        with patch.object(self.db, 'query', wraps=self.db.query) as query:
+            counts = self.v._clean_line_counts(['', 'A', 'B', 'A', *missing])
+        self.assertEqual(counts, dict(missing, A=1, B=2))
+        self.assertEqual(query.call_count, 2)
 
     def test_quality_weak_beats_healthy(self):
         self._setup_quality_weak_vs_healthy()
@@ -239,7 +258,7 @@ class ProbeNet(object):
     def enc(url):
         return url
 
-    def fetch(self, url, ua=None, limit=393216, timeout=None):
+    def fetch(self, url, ua=None, limit=393216, timeout=None, budget_s=None):
         with self.lock:
             self.fetched.append((url, limit))
         raise OSError('no route: %s' % url)

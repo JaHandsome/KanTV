@@ -23,7 +23,8 @@ if ROOT not in sys.path:
 
 from app.builder import OutputBuilder                     # noqa: E402
 from offline_fixtures import make_config  # noqa: E402
-from app.db import SCHEMA_VERSION, Database, utcnow       # noqa: E402
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import SCHEMA_VERSION  # noqa: E402
 
 DRM_RE = re.compile(r'(?i)\.mpd|drm|clearkey|widevine|playready|#KODIPROP|\.mp4\?')
 TXT_LINE_RE = re.compile(r'^[^,]+,[^,]*$')

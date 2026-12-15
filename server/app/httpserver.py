@@ -144,10 +144,14 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                 try:
                     with open(fpath, 'rb') as f:
                         body = f.read()
+                except _TIMEOUT_EXCS:
+                    raise
                 except OSError:
                     self._send(404, 'text/plain; charset=utf-8', b'not ready')
                     return
                 self._send(200, ctype, body)
+            except _TIMEOUT_EXCS:
+                self._request_timeout()
             except Exception:  # noqa: BLE001 - 单请求异常不杀服务
                 log.error('HTTP 处理异常 %s\n%s',
                           redact_request_target(self.path or ''),
@@ -176,19 +180,12 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                     return
                 body = self._read_body()
                 if body is None:
-                    self._send(413, 'application/json; charset=utf-8',
-                               b'{"error":"payload too large"}')
                     return
                 code, headers, out = self._hub.feedback_response(
                     auth_header, body)
                 self._send(code, None, out, extra=headers)
             except _TIMEOUT_EXCS:
-                self.close_connection = True
-                try:
-                    self._send(408, 'application/json; charset=utf-8',
-                               b'{"error":"request timeout"}')
-                except OSError:
-                    pass
+                self._request_timeout()
             except Exception:  # noqa: BLE001
                 log.error('HTTP POST 处理异常 %s\n%s',
                           redact_request_target(self.path or ''),
@@ -198,20 +195,38 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                 except Exception:  # noqa: BLE001
                     pass
 
+        def _request_timeout(self):
+            self.close_connection = True
+            try:
+                self._send(408, 'application/json; charset=utf-8',
+                           b'{"error":"request timeout"}')
+            except OSError:
+                pass
+
         def _read_body(self):
-            """按 Content-Length 读 body；超过上限返回 None（不读满，防内存打满）。
+            """按 Content-Length 读取。错误时直接响应并返回 None。
 
             超限时仍把请求体**分块读掉并丢弃**（内存不保留，故不违背上限的初衷）：
             若留下未读数据就关闭连接，内核会发 RST，客户端反而收不到 413。
             超出硬上限（MAX_DRAIN_BYTES）则标记关闭连接、不再读。
             """
             from app.hub import MAX_DRAIN_BYTES, MAX_FEEDBACK_BYTES
+            raw = self.headers.get('Content-Length')
+            if raw is None:
+                self.close_connection = True
+                self._send(411, 'application/json; charset=utf-8', b'{"error":"length required"}')
+                return None
+            raw = raw.strip()
             try:
-                length = int(self.headers.get('Content-Length') or 0)
-            except (TypeError, ValueError):
-                return b''
-            if length <= 0:
-                return b''
+                if (not raw.isascii() or not raw.isdecimal()
+                        or self.headers.get('Transfer-Encoding') is not None
+                        or len(self.headers.get_all('Content-Length')) != 1):
+                    raise ValueError
+                length = int(raw)
+            except ValueError:
+                self.close_connection = True
+                self._send(400, 'application/json; charset=utf-8', b'{"error":"invalid length"}')
+                return None
             if length > MAX_FEEDBACK_BYTES:
                 if length <= MAX_DRAIN_BYTES:
                     remaining = length
@@ -222,6 +237,8 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                         remaining -= len(chunk)
                 else:
                     self.close_connection = True
+                self._send(413, 'application/json; charset=utf-8',
+                           b'{"error":"payload too large"}')
                 return None
             return self.rfile.read(length)
 

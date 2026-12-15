@@ -13,20 +13,28 @@ lineups 由每轮探活末尾重建，最长要等一个周期（默认 30min）
 """
 import sys
 
-sys.path.insert(0, '/app')
 
-from app.builder import OutputBuilder   # noqa: E402
-from app.config import Config           # noqa: E402
-from app.db import Database             # noqa: E402
-from app.health import HealthMonitor    # noqa: E402
-from app.net import NetClient           # noqa: E402
+def main():
+    sys.path.insert(0, '/app')
 
-cfg = Config('/app')
-db = Database(cfg.db_path)
-db.migrate(cfg.settings)                # 传 settings：v5 回填需 host 作用域签名参数名单
-net = NetClient(cfg)
+    from app.builder import OutputBuilder
+    from app.config import Config
+    from app.db import Database
+    from app.health import HealthMonitor
+    from app.net import NetClient
 
-HealthMonitor(cfg, db, net).rebuild_lineups()
-out = OutputBuilder(cfg, db).build()
-print('BUILD:', out)
-db.close()
+    cfg = Config('/app')
+    db = Database(cfg.db_path)
+    try:
+        db.migrate(cfg.settings)                # 传 settings：v5 回填需 host 作用域签名参数名单
+        net = NetClient(cfg)
+
+        HealthMonitor(cfg, db, net).rebuild_lineups()
+        out = OutputBuilder(cfg, db).build()
+        print('BUILD:', out)
+    finally:
+        db.close()
+
+
+if __name__ == '__main__':
+    main()

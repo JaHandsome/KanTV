@@ -652,7 +652,7 @@ class _RouteNet(object):
     def enc(url):
         return url
 
-    def fetch(self, url, ua=None, limit=393216, timeout=None):
+    def fetch(self, url, ua=None, limit=393216, timeout=None, budget_s=None):
         with self.lock:
             self.fetched.append(url)
         if url not in self.routes:
@@ -798,6 +798,64 @@ class TestBatchCircuitBreaker(unittest.TestCase):
         for sid in sids:
             self.assertEqual(self._source(sid)['fail_streak'], 1)
 
+    def test_exhausted_budget_never_counts_as_a_failed_source(self):
+        sid = _insert(self.db, 'expired')
+        self.cfg.settings['limits']['verify_budget_min'] = 0
+        with mock.patch.object(verifier_module, 'probe') as probe:
+            result = self._run({})
+        probe.assert_not_called()
+        self.assertTrue(result['timeout'])
+        self.assertEqual(self._verifications(), 0)
+        self.assertEqual(self._source(sid)['fail_streak'], 0)
+
+    def test_all_workers_stalled_stop_at_deadline_without_late_writes(self):
+        _insert(self.db, 'slow')
+        _insert(self.db, 'queued')
+        self.cfg.settings['limits']['verify_budget_min'] = 0.002
+        release = threading.Event()
+        done = threading.Event()
+
+        def stall(*args, **kwargs):
+            release.wait(3)
+            done.set()
+            return {'alive': False}
+
+        with mock.patch.object(verifier_module, 'probe', side_effect=stall) as probe:
+            try:
+                result = self._run({})
+                self.assertTrue(result['timeout'])
+                self.assertFalse(done.is_set())
+                self.assertFalse(result['circuit_open'])
+            finally:
+                release.set()
+            self.assertTrue(done.wait(1))
+            self.assertEqual(probe.call_count, 1)
+        self.assertEqual(self._verifications(), 0)
+
+    def test_worker_elapsed_and_nested_requests_use_remaining_budget(self):
+        _insert(self.db, 'sample')
+        self.cfg.settings['limits']['verify_budget_min'] = 0.1
+        net = mock.Mock(ua='test')
+        net.fetch_ex.return_value = (200, b'', '', 'sample')
+        main = threading.current_thread()
+        worker_times = iter([10.0, 10.25, 10.5, 10.75])
+
+        def probe(client, url, ua, **kwargs):
+            client.fetch_ex(url, ua, 1)
+            client.fetch(url, ua, 1)
+            return {'alive': False}
+
+        with (mock.patch.object(verifier_module, 'time') as clock,
+              mock.patch.object(verifier_module, 'probe', side_effect=probe)):
+            clock.monotonic.side_effect = lambda: (
+                10.0 if threading.current_thread() is main else next(worker_times))
+            result = Verifier(self.cfg, self.db, net).run()
+            clock.time.assert_not_called()
+        self.assertFalse(result['timeout'])
+        self.assertEqual(net.fetch_ex.call_args.kwargs['budget_s'], 5.75)
+        self.assertEqual(net.fetch.call_args.kwargs['budget_s'], 5.5)
+        self.assertEqual(self.db.query_one('SELECT duration_ms FROM verifications')['duration_ms'], 750)
+
     def test_wall_clock_jump_does_not_expire_verify_budget(self):
         """墙上时钟前跳不得提前用完验证预算；预算按单调钟走。"""
         urls = ['http://x/jump%d.m3u8' % i for i in range(4)]
@@ -834,7 +892,7 @@ class TestBatchCircuitBreaker(unittest.TestCase):
         def mono_time():
             if threading.current_thread() is main:
                 mono_calls[0] += 1
-                if mono_calls[0] >= 2:
+                if mono_calls[0] >= 3:  # 建立截止、提交后换算剩余预算、收齐第一条
                     return 1_120.0
             return 1_000.0
 
@@ -858,7 +916,7 @@ class TestBatchCircuitBreaker(unittest.TestCase):
         for u in urls:
             _insert(self.db, u)
         self.cfg.settings['limits']['verify_budget_min'] = 1
-        clock = _MainThreadClock(trigger_call=4)
+        clock = _MainThreadClock(trigger_call=5)  # 含提交后换算剩余预算的一次读钟
         with mock.patch.object(verifier_module, 'time', clock):
             res = self._run({u: URLError('dns') for u in urls})
         self.assertIs(res['timeout'], True)
@@ -977,6 +1035,18 @@ class TestRecordSixClass(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_guarded_record_release_rolls_back_with_batch(self):
+        sid = _insert(self.db, 'synthetic')
+        row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+        with self.assertRaisesRegex(RuntimeError, 'abort'):
+            with self.db.transaction() as conn:
+                self.v._guarded_record(conn, row, {'alive': False, 'why': 'offline'}, 5)
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM verifications').fetchone()[0], 1)
+                raise RuntimeError('abort')
+        self.assertFalse(self.db.query('SELECT 1 FROM verifications'))
+        self.assertIsNone(self.db.query_one('SELECT last_verified FROM sources')['last_verified'])
 
     def test_need_key_when_key_missing(self):
         sid = _insert(self.db, 'http://x/c.mpd', encryption='cenc', container='dash')

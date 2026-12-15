@@ -19,7 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.db import Database, utcnow, online_backup, _quick_check_ok  # noqa: E402
+from app.db import Database, utcnow  # noqa: E402
+from app.dbbackup import online_backup, _quick_check_ok  # noqa: E402
 
 MARKER = 'wal-only-marker-7f3a9c'
 

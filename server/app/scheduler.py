@@ -172,12 +172,14 @@ class Scheduler(threading.Thread):
             wall = time.time()
             last_cleanup = float(self.db.get_meta('last_cleanup', '0') or 0)
             if wall - last_cleanup > 86400:
-                self.db.cleanup(
-                    int(self.cfg.settings.get('retention_days', 90)),
-                    int(self.cfg.settings.get('dead_retention_days', 30)),
-                    int(self.cfg.settings.get('checks_retention_days', 7)),
-                    int(self.cfg.settings.get('orphan_retention_days', 30)))
-                self.db.set_meta('last_cleanup', str(int(wall)))
+                with self.cfg.lock:
+                    settings = self.cfg.settings
+                if self.db.cleanup(
+                        settings.get('retention_days', 90),
+                        settings.get('dead_retention_days', 30),
+                        settings.get('checks_retention_days', 7),
+                        settings.get('orphan_retention_days', 30)):
+                    self.db.set_meta('last_cleanup', str(int(wall)))
         except Exception as e:  # noqa: BLE001
             log.error('数据清理异常: %s', redact_exc(e))
 

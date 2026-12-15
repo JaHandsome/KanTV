@@ -91,10 +91,10 @@ class HealthMonitor(object):
         """
         h = self.cfg.settings['health']
         limit = int(h.get('probe_read_limit', 512))
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             st, data, ct = self.net.fetch(url, ua=ua, limit=limit)
-            latency = int((time.time() - t0) * 1000)
+            latency = int((time.monotonic() - t0) * 1000)
             if data.startswith(b'#EXTM3U') or data[:3] == b'FLV':
                 return True, latency, ''
             if st == 200 and len(data) > 0:
@@ -105,7 +105,7 @@ class HealthMonitor(object):
                 return True, latency, ''
             return False, latency, 'HTTP %d/空响应' % st
         except Exception as e:  # noqa: BLE001 - 探活异常=不存活, 带原因入历史表
-            latency = int((time.time() - t0) * 1000)
+            latency = int((time.monotonic() - t0) * 1000)
             reason = getattr(e, 'code', None)
             return False, latency, ('HTTP %s' % reason) if reason else type(e).__name__
 

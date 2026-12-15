@@ -7,6 +7,7 @@ import ssl
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,6 +92,25 @@ class TestHealth(unittest.TestCase):
             " av, score, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (url, url, key, key, 'test', status, av, score, now, now))
         return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
+
+    def test_probe_latency_uses_monotonic_clock_for_success_and_failure(self):
+        monitor = self._monitor(['ok'])
+        with patch('app.health.time') as clock:
+            clock.monotonic.side_effect = [1, 1.25, 2, 2.5]
+            self.assertEqual(monitor.probe_alive('ok')[:2], (True, 250))
+            self.assertEqual(monitor.probe_alive('failed')[:2], (False, 500))
+            clock.time.assert_not_called()
+
+    def test_guarded_release_rolls_back_with_round(self):
+        monitor = self._monitor([])
+        sid = self._add('synthetic')
+        with self.assertRaisesRegex(RuntimeError, 'abort'):
+            with self.db.transaction() as conn:
+                monitor._guarded(conn, monitor._insert_check, conn, sid, True, 1, '')
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM health_checks').fetchone()[0], 1)
+                raise RuntimeError('abort')
+        self.assertFalse(self.db.query('SELECT 1 FROM health_checks'))
 
     def _monitor(self, alive_urls, routes=None):
         return HealthMonitor(self.cfg, self.db, FakeNet(alive_urls, routes))

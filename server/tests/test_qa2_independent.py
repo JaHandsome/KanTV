@@ -35,7 +35,8 @@ from offline_fixtures import (DRM_PLAYLIST, KEY_B64 as K_B64, KID_B64,
                               KID_HEX, KID_UUID, LICENSE)
 from offline_fixtures import write_test_config, make_config  # noqa: E402
 from app.config import Config                                    # noqa: E402
-from app.db import SCHEMA_VERSION, Database, utcnow              # noqa: E402
+from app.db import Database, utcnow  # noqa: E402
+from app.schema import SCHEMA_VERSION  # noqa: E402
 from app.discovery import (RepoMinerProvider, SourceDiscovery,   # noqa: E402
                            UrlListProvider)
 from app.net import NetClient                                    # noqa: E402
@@ -481,8 +482,8 @@ class TestParseKodipropReturnType(unittest.TestCase):
 # =====================================================================
 class TestV5ToV6MigrationSynthetic(unittest.TestCase):
     def test_v5_to_v6_preserves_rows_indexes_drm_key_null(self):
-        from app.db import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, _apply_ddl_v5,
-                            _post_migrate_v5)
+        from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, _apply_ddl_v5,
+                                _post_migrate_v5)
         tmp = tempfile.mkdtemp(prefix='qa2-v56-')
         _copy_config(tmp)
         cfg = Config(tmp)

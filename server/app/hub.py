@@ -23,26 +23,20 @@
 
 本模块的"已知契约偏差"清单见 `docs/HUB_CONTRACT_CHANGELOG.md`（D1–D9）。
 """
+from collections import OrderedDict
 import datetime
 import hashlib
 import hmac
 import json
 import os
 
-from app import __version__, urlkey
-from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,  # noqa: F401
+from app import __version__, delivery, urlkey
+from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
                     FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS,
                     utcnow)
-# 投递路由叶子：route_of 与 route 常量从 `app.delivery` **原样迁移**后在此 import，
-# 继续暴露 `from app.hub import route_of` / `CAPS_ENUM` 等既有入口（向后兼容）。
-# 候选集取数（collect_deliverable_lines）与投影容错叶子（parse_clearkey /
-# deliverable_container）同在 `app.delivery`：builder 与 hub 只允许这一份实现。
-# 其中 route_of / ROUTE_ENUM / ROUTE_EXCLUDED 是兼容性 re-export（本模块内不直接引用）。
-from app.delivery import (CAPS_ENUM, ROUTE_ENUM, ROUTE_EXCLUDED,  # noqa: F401
-                          collect_deliverable_lines, deliverable_container,
-                          media3_deliverable_route, parse_clearkey, route_of)
+from app.delivery import (collect_deliverable_lines, deliverable_container,
+                          media3_deliverable_route, parse_clearkey)
 from app.logutil import get_logger, redact_url
-from app.parser import ChannelParser
 
 log = get_logger('hub')
 
@@ -100,7 +94,7 @@ def parse_caps(raw):
     out = set()
     for part in str(raw or '').split(','):
         p = part.strip().lower()
-        if p and p in CAPS_ENUM:
+        if p and p in delivery.CAPS_ENUM:
             out.add(p)
         elif p:
             log.info('hub: 忽略未知 caps %r（契约 §5.1 向前兼容）', p)
@@ -114,12 +108,15 @@ class Hub(object):
         self.cfg = cfg
         self.db = db
         self._t2s_cache = None
+        self._subscriptions = OrderedDict()
+        self._subscription_config = (None, None)
 
     # ================= ③ 能力与身份协商 =================
     def section(self):
         """settings.json 的 `hub` 段（热重载：每请求现读，不缓存）。"""
-        sec = self.cfg.settings.get('hub')
-        return sec if isinstance(sec, dict) else {}
+        with self.cfg.lock:
+            sec = self.cfg.settings.get('hub')
+            return sec if isinstance(sec, dict) else {}
 
     def enabled(self):
         return bool(self.section().get('enabled'))
@@ -141,7 +138,8 @@ class Hub(object):
 
     def channel_ids(self):
         """服务端权威 channel_id 集合（= channels.json 的 channels 目标键，简体）。"""
-        return [str(k) for k in (self.cfg.channels.get('channels') or [])]
+        with self.cfg.lock:
+            return [str(k) for k in (self.cfg.channels.get('channels') or [])]
 
     def alias_table(self):
         """别名表 name -> channel_id（契约 §1.1 的 1/2/3 步**预展开**）。
@@ -189,8 +187,10 @@ class Hub(object):
         （lineups 优先、sources 兜底、profile 过滤、`media3_deliverable_route`
         过滤、过滤后才截断 max_lines，见其 docstring）；本方法只做参数装配。
         """
-        max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
-        return collect_deliverable_lines(self.db, self.channel_ids(), max_lines)
+        with self.cfg.lock:
+            max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
+            channels = self.channel_ids()
+        return collect_deliverable_lines(self.db, channels, max_lines)
 
     def _route_entry(self, row):
         """line row -> 契约 §3 的 route dict；不可投递/无 URL 返回 None。
@@ -200,7 +200,7 @@ class Hub(object):
         `_line_rows` 已按同一函数过滤，此处复用同一判据（可重复调用）。
 
         ★ v1.1 §3 / §2.5：**`url_key` 必填且非空**。`sources.url_key` 可能为 NULL
-        （url_key 碰撞消解的落败行刻意置 NULL，见 `db.COLLISION_ORPHAN_STATUS`），
+        （url_key 碰撞消解的落败行刻意置 NULL，见 `schema.COLLISION_ORPHAN_STATUS`），
         故此处**现场补算**（与服务端权威实现同一函数，绝不另写一套算法）。
         客户端因此永远不会进入"本地兜底计算 url_key"的分支 —— 那条分支才是
         两端 url_key 分歧的来源（v1 的实际教训）。
@@ -217,8 +217,9 @@ class Hub(object):
         url_key = (row.get('url_key') or '').strip().lower()
         if len(url_key) != 40:
             # 缺列值 / 长度异常 -> 现场补算（v1.1 §3 的强保证）
-            url_key = ChannelParser.url_key(
-                url, ChannelParser.resolve_signed_params(url, self.cfg.settings))
+            with self.cfg.lock:
+                params = urlkey.resolve_signed_params(url, self.cfg.settings)
+            url_key = urlkey.url_key(url, params)
             log.info('hub: url_key 缺失或非法，已现场补算 channel=%s url_key=%s url=%s',
                      row.get('k'), url_key, redact_url(url))
         entry = {
@@ -246,7 +247,8 @@ class Hub(object):
         与 schema.ensure_url_keys_fresh 的 meta 锚点同算法同源）——名单变更即指纹变更，
         客户端据此可知服务端 url_key 语义已切换（陈旧 key 全表重算后投递）。
         """
-        st = self.cfg.settings
+        with self.cfg.lock:
+            st = self.cfg.settings
         out = []
         raw_global = st.get('signed_url_params')
         if isinstance(raw_global, (list, tuple)):
@@ -281,11 +283,13 @@ class Hub(object):
           "seq 未变时可返回 304"）。
         - 无任何产物（冷启动）-> seq=0 / epoch，保持确定性。
         """
+        with self.cfg.lock:
+            output_dir = self.cfg.output_dir
         seq = 0
         for name in _SEQ_ARTIFACTS:
             try:
                 seq = max(seq, int(os.path.getmtime(
-                    os.path.join(self.cfg.output_dir, name))))
+                    os.path.join(output_dir, name))))
             except OSError:
                 continue
         try:
@@ -315,64 +319,71 @@ class Hub(object):
         拒绝应用动作在客户端侧）。
         """
         with self.cfg.lock:
-            caps_set = caps if isinstance(caps, (set, frozenset)) else parse_caps(caps)
-            try:
-                req_schema = int(schema) if schema is not None else None
-            except (TypeError, ValueError):
-                req_schema = None
-            if req_schema is not None and req_schema != HUB_SCHEMA:
-                log.info('hub: 客户端声明 hub_schema=%s（服务端=%d）client=%s app=%s',
-                         req_schema, HUB_SCHEMA, _log_field(client), _log_field(app))
+            caps_set, _ = self._subscription_args(caps, schema, client, app)
+            return self._build_subscription(caps_set, *self._seq_and_generated_at())
 
-            ch = self.cfg.channels
-            groups_map = ch.get('channel_groups') or {}
-            epg_names = ch.get('epg_names') or {}
-            logo_tpl = ch.get('logo_template', '')
-            lines_by_key = self._line_rows()
+    @staticmethod
+    def _subscription_args(caps, schema, client, app):
+        caps_set = frozenset(caps if isinstance(caps, (set, frozenset)) else parse_caps(caps))
+        try:
+            req_schema = int(schema) if schema is not None else None
+        except (TypeError, ValueError):
+            req_schema = None
+        if req_schema is not None and req_schema != HUB_SCHEMA:
+            log.info('hub: 客户端声明 hub_schema=%s（服务端=%d）client=%s app=%s',
+                     req_schema, HUB_SCHEMA, _log_field(client), _log_field(app))
+        return caps_set, req_schema
 
-            channels = []
-            for key in self.channel_ids():
-                rows = lines_by_key.get(key) or []
-                entries = []
-                for row in rows:
-                    e = self._route_entry(row)
-                    if e is not None:
-                        entries.append(e)
-                # 契约 §3：routes 按 score 降序（score 相同则保持 lineups 的 rank 次序）
-                entries.sort(key=lambda e: -(e['score'] if e['score'] is not None else 0))
-                routes = [e for e in entries if e['route'] in caps_set]
-                if not rows:
-                    coverage = 'missing'
-                elif routes:
-                    coverage = 'ok' if len(routes) >= 2 else 'partial'
-                else:
-                    coverage = 'unsupported_for_client'
-                en = epg_names.get(key, key)
-                channels.append({
-                    'channel_id': key,
-                    'display': en,
-                    'group_id': groups_map.get(key) or '卫视',
-                    'logo': logo_tpl.format(name=en) if logo_tpl else '',
-                    'epg_id': en,
-                    'coverage': coverage,
-                    'routes': routes,
-                    # `fallback`（契约 §3）：服务端仅在已知官网地址时下发。
-                    # 本次不做 web_routes 配置化（P1），故**一律省略**该键
-                    # （契约 §3「否则省略」；见 HUB_CONTRACT_CHANGELOG D6）。
-                })
-            _seq, generated_at = self._seq_and_generated_at()
-            return {
-                'hub_schema': HUB_SCHEMA,
-                'seq': _seq,
-                'generated_at': generated_at,
-                'server': {'app': __version__, 'caps_supported': list(CAPS_ENUM)},
-                'groups': self._groups(),
-                # v1.1 §3 加法字段：供客户端实现**非枢纽来源**（如第三方 M3U）的本地 url_key。
-                # 枢纽链路上客户端仍必须使用服务端下发的 routes[].url_key（§2.5）。
-                'signed_params': self.signed_params(),
-                'channels': channels,
-                'aliases': self.aliases(),
-            }
+    def _build_subscription(self, caps_set, seq, generated_at):
+        """调用方持有 cfg.lock，确保整个载荷使用同一版配置。"""
+        ch = self.cfg.channels
+        groups_map = ch.get('channel_groups') or {}
+        epg_names = ch.get('epg_names') or {}
+        logo_tpl = ch.get('logo_template', '')
+        lines_by_key = self._line_rows()
+
+        channels = []
+        for key in self.channel_ids():
+            rows = lines_by_key.get(key) or []
+            entries = []
+            for row in rows:
+                e = self._route_entry(row)
+                if e is not None:
+                    entries.append(e)
+            # 契约 §3：routes 按 score 降序（score 相同则保持 lineups 的 rank 次序）
+            entries.sort(key=lambda e: -(e['score'] if e['score'] is not None else 0))
+            routes = [e for e in entries if e['route'] in caps_set]
+            if not rows:
+                coverage = 'missing'
+            elif routes:
+                coverage = 'ok' if len(routes) >= 2 else 'partial'
+            else:
+                coverage = 'unsupported_for_client'
+            en = epg_names.get(key, key)
+            channels.append({
+                'channel_id': key,
+                'display': en,
+                'group_id': groups_map.get(key) or '卫视',
+                'logo': logo_tpl.format(name=en) if logo_tpl else '',
+                'epg_id': en,
+                'coverage': coverage,
+                'routes': routes,
+                # `fallback`（契约 §3）：服务端仅在已知官网地址时下发。
+                # 本次不做 web_routes 配置化（P1），故**一律省略**该键
+                # （契约 §3「否则省略」；见 HUB_CONTRACT_CHANGELOG D6）。
+            })
+        return {
+            'hub_schema': HUB_SCHEMA,
+            'seq': seq,
+            'generated_at': generated_at,
+            'server': {'app': __version__, 'caps_supported': list(delivery.CAPS_ENUM)},
+            'groups': self._groups(),
+            # v1.1 §3 加法字段：供客户端实现**非枢纽来源**（如第三方 M3U）的本地 url_key。
+            # 枢纽链路上客户端仍必须使用服务端下发的 routes[].url_key（§2.5）。
+            'signed_params': self.signed_params(),
+            'channels': channels,
+            'aliases': self.aliases(),
+        }
 
     # ---------- 响应封装（供 httpserver 直接吐字节）----------
     @staticmethod
@@ -404,28 +415,55 @@ class Hub(object):
     def subscription_response(self, caps=None, client='', schema=None, app='',
                               device='', if_none_match=None):
         """-> (http_code, headers, body_bytes)。304 时 body 为空（契约 §6）。"""
-        payload = self.build_subscription(caps=caps, client=client, schema=schema,
-                                          app=app, device=device)
-        body = self.encode(payload)
-        etag = self.etag_of(body)
+        with self.cfg.lock:
+            caps_set, req_schema = self._subscription_args(caps, schema, client, app)
+            # 保留当前配置的强引用，防止热加载后旧对象释放、id 被复用。
+            settings, channels = self.cfg.settings, self.cfg.channels
+            previous = self._subscription_config
+            if settings is not previous[0] or channels is not previous[1]:
+                self._subscriptions.clear()
+                self._subscription_config = (settings, channels)
+
+            token = self.db.change_token()
+            seq, generated = self._seq_and_generated_at()
+            key = (seq, id(settings), id(channels), caps_set, req_schema, token)
+            cached = self._subscriptions.get(key)
+            if cached is None:
+                body = self.encode(self._build_subscription(caps_set, seq, generated))
+                etag = self.etag_of(body)
+            else:
+                body, etag = cached
+
+            if token != self.db.change_token():
+                # 连查 seq 与线路期间有提交，丢弃旧结果，按最新状态直接生成，不污染缓存。
+                seq, generated = self._seq_and_generated_at()
+                body = self.encode(self._build_subscription(caps_set, seq, generated))
+                etag = self.etag_of(body)
+            elif token is not None:
+                self._subscriptions[key] = (body, etag)
+                self._subscriptions.move_to_end(key)
+                if len(self._subscriptions) > 16:
+                    self._subscriptions.popitem(last=False)
         headers = {
             'Content-Type': 'application/json; charset=utf-8',
             'ETag': etag,
-            'X-Hub-Seq': str(payload['seq']),
+            'X-Hub-Seq': str(seq),
         }
         if self.etag_matches(if_none_match, etag):
             return 304, headers, b''
         return 200, headers, body
 
     # ================= ② 回流 =================
-    def _known_url_keys(self):
-        """服务端已持有（含历史）的全部 url_key —— 用于统计 `unknown_url_key`。
-
-        刻意取**全表**而非"当前投递集合"：客户端可能在上一轮拿到过某线路，
-        隔一轮源变 dead 也仍是"服务端给过的键"，不该被判未知。
-        """
-        rows = self.db.query('SELECT url_key FROM sources WHERE url_key IS NOT NULL')
-        return {r['url_key'] for r in rows if r['url_key']}
+    def _known_url_keys(self, incoming):
+        """仅按本批非空键查索引，历史 dead 源仍是已知键。"""
+        keys = list({key for key in incoming if key})
+        known = set()
+        for start in range(0, len(keys), 500):
+            batch = keys[start:start + 500]
+            marks = ','.join('?' * len(batch))
+            rows = self.db.query(f'SELECT url_key FROM sources WHERE url_key IN ({marks})', batch)
+            known.update(row['url_key'] for row in rows)
+        return known
 
     @staticmethod
     def _as_int(v):
@@ -546,13 +584,13 @@ class Hub(object):
         app = payload.get('app')
         session = payload.get('session')
         reported_at = now or utcnow()
-        known_keys = self._known_url_keys()
+        incoming = []
         with self.cfg.lock:
             known_ids = set(self.channel_ids())
             aliases = self.alias_table()
 
         rows = []
-        accepted = unknown_channel = unknown_url_key = rejected = 0
+        accepted = unknown_channel = rejected = 0
         # v9：冻结字段组的落库质量计数（违反不变式/缺项都只计数，绝不 4xx）
         freeze_ok = freeze_bad = freeze_partial = 0
         for item in results:
@@ -571,8 +609,7 @@ class Hub(object):
                 unknown_channel += 1
             uk = item.get('url_key')
             uk = str(uk).strip().lower() if uk is not None and str(uk).strip() else None
-            if uk is None or uk not in known_keys:
-                unknown_url_key += 1
+            incoming.append(uk)
             frz = self._freeze_contract(item)
             fv = frz['values']
             if frz['reported']:
@@ -633,31 +670,34 @@ class Hub(object):
             ))
             notice_accepted += 1
 
-        if rows or notice_rows:
-            with self.db.transaction() as conn:
-                if rows:
-                    conn.executemany(
-                        'INSERT INTO playback_reports(reported_at, client, app,'
-                        ' device_model, android_api, session, channel_id, url_key, route,'
-                        ' outcome, engine, first_frame_ms, stalls, stall_seconds,'
-                        ' play_seconds, fail_reason, observed_at,'
-                        ' active_seconds, freeze_seconds, freeze_segments,'
-                        ' freeze_longest_seconds, picture_progress_events,'
-                        ' freeze_long_segments, freeze_contract_ok, raw_json) '
-                        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
-                if notice_rows:
-                    conn.executemany(
-                        'INSERT INTO hub_notices(reported_at, client, app, session,'
-                        ' code, detail, raw_json) VALUES(?,?,?,?,?,?,?)', notice_rows)
+        known = self._known_url_keys(incoming)
+        unknown_url_key = sum(key not in known for key in incoming)
+        with self.db.transaction() as conn:
+            if rows:
+                conn.executemany(
+                    'INSERT INTO playback_reports(reported_at, client, app,'
+                    ' device_model, android_api, session, channel_id, url_key, route,'
+                    ' outcome, engine, first_frame_ms, stalls, stall_seconds,'
+                    ' play_seconds, fail_reason, observed_at,'
+                    ' active_seconds, freeze_seconds, freeze_segments,'
+                    ' freeze_longest_seconds, picture_progress_events,'
+                    ' freeze_long_segments, freeze_contract_ok, raw_json) '
+                    'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+            if notice_rows:
+                conn.executemany(
+                    'INSERT INTO hub_notices(reported_at, client, app, session,'
+                    ' code, detail, raw_json) VALUES(?,?,?,?,?,?,?)', notice_rows)
+            if not rows and not notice_rows:
+                # BEGIN 是延迟事务。空批次也先取得写锁，避免并发读后升级写锁失败。
+                conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '{}')",
+                             (HUB_SCHEMA_COUNTS_META,))
+            self._count_feedback_hub_schema(conn, payload)
         log.info('hub: 回流落库 accepted=%d unknown_channel=%d unknown_url_key=%d '
                  'rejected=%d notices=%d unknown_notice_code=%d notice_rejected=%d '
                  'truncated=%d freeze_ok=%d freeze_violation=%d freeze_partial=%d client=%s',
                  accepted, unknown_channel, unknown_url_key, rejected,
                  notice_accepted, unknown_notice_code, notice_rejected,
                  truncated, freeze_ok, freeze_bad, freeze_partial, _log_field(client))
-        # ARCH P2-7：请求里的 hub_schema 只计数（meta 累加，跨请求可诊断
-        # "多少回流来自旧 schema 客户端"）；**不校验、不拒绝**，旧客户端兼容红线。
-        self._count_feedback_hub_schema(payload)
         return {'accepted': accepted, 'unknown_channel': unknown_channel,
                 'unknown_url_key': unknown_url_key, 'rejected': rejected,
                 'notices': notice_accepted,
@@ -673,23 +713,22 @@ class Hub(object):
                 'freeze_violation': freeze_bad,
                 'freeze_partial': freeze_partial}
 
-    def _count_feedback_hub_schema(self, payload):
-        """ARCH P2-7：回流 payload 的 hub_schema 只计数（meta JSON 累加）。
-
-        键 = str(hub_schema)（契约 §4 请求体为整数）；未携带或非 int/str 值计入
-        'unset'，用于区分"旧客户端没传"与"声明了旧 schema"。计数失败只记日志、
-        绝不影响回流主路径（回流只记录，§4.1）。
-        """
-        raw = payload.get('hub_schema') if isinstance(payload, dict) else None
-        key = str(raw) if isinstance(raw, (int, str)) else 'unset'
+    @staticmethod
+    def _count_feedback_hub_schema(conn, payload):
+        """每个请求计一次，含空结果和纯 notices。与回流写入共享事务和连接锁。"""
+        raw = payload.get('hub_schema')
+        key = str(raw) if type(raw) in (int, str) else 'unset'
+        row = conn.execute('SELECT value FROM meta WHERE key=?', (HUB_SCHEMA_COUNTS_META,)).fetchone()
         try:
-            counts = json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META) or '{}')
-            if not isinstance(counts, dict):
-                counts = {}
-            counts[key] = int(counts.get(key) or 0) + 1
-            self.db.set_meta(HUB_SCHEMA_COUNTS_META, json.dumps(counts, sort_keys=True))
-        except Exception as e:  # noqa: BLE001 - 计数是观测性加法，不得让回流失败
-            log.warning('hub: hub_schema 计数失败（忽略，不影响回流）: %s', e)
+            counts = json.loads(row[0]) if row else {}
+        except ValueError:
+            counts = {}
+        if not isinstance(counts, dict):
+            counts = {}
+        value = counts.get(key)
+        counts[key] = (value if type(value) is int else 0) + 1
+        conn.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)',
+                     (HUB_SCHEMA_COUNTS_META, json.dumps(counts, sort_keys=True)))
 
     def feedback_authorized(self, auth_header):
         """读体前与服务层独立防御共用；每次读取当前热加载 token。"""
@@ -751,7 +790,8 @@ class Hub(object):
             "SUM(COALESCE(freeze_long_segments, 0)) AS frz_long_segments "
             'FROM playback_reports GROUP BY channel_id, url_key ORDER BY channel_id')
 
-        ch = self.cfg.channels
+        with self.cfg.lock:
+            ch = self.cfg.channels
         ids = {str(key) for key in ch.get('channels') or []}
         epg_names = ch.get('epg_names') or {}
         by_channel = {}

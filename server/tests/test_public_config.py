@@ -13,6 +13,26 @@ from tools.init_config import initialize
 
 
 class PublicConfigTests(unittest.TestCase):
+    def test_documented_playlist_formats_match_client_and_tvbox(self):
+        for path in ('README.md', 'docs/CONFIGURATION.md', 'server/deploy/README.md'):
+            with self.subTest(path=path):
+                doc = (SERVER.parent / path).read_text(encoding='utf-8')
+                self.assertTrue(any('KanTV' in line and ':8420/live.m3u' in line
+                                    for line in doc.splitlines()))
+                self.assertTrue(any('TVBox' in line and '/live.txt' in line
+                                    for line in doc.splitlines()))
+                self.assertTrue('#EXTM3U' in doc and 'M3U/TXT' not in doc)
+
+    def test_ci_runs_both_server_runtimes_and_diagnostic_suites(self):
+        workflow = (SERVER.parent / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        job = workflow.split('  server-offline:', 1)[1].split('  server-docker:', 1)[0]
+        self.assertIn('python3.12 server/tests/run_offline.py', job)
+        self.assertIn("python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'", job)
+        self.assertIn('python3.12 tools/native_trace_test.py', job)
+        self.assertIn('actions/setup-python@', job)
+        self.assertIn("python-version: '3.11'", job)
+        self.assertIn('python3 server/tests/run_offline.py', job.split("python-version: '3.11'")[1])
+
     def test_example_is_generated_from_safe_defaults(self):
         example = json.loads((SERVER / 'config/settings.example.json').read_text())
         self.assertEqual(DEFAULT_SETTINGS, example)

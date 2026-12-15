@@ -1,12 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 在线备份工具（纯标准库；供独立运维/QA 进程以只读源连接使用）。
-
-本模块从 app.db 原样搬出（纯搬移、零行为变更）：_readonly_uri / _quick_check_ok /
-_remove_quiet / online_backup。app.db 以 re-export 保持旧 import 路径可用
-（server/tests/test_db_backup.py from app.db import online_backup 等）。
-
-生产主进程零调用；行为与搬移前逐字一致。
-"""
+"""sqlite 在线备份工具（纯标准库；供独立运维/QA 进程以只读源连接使用）。"""
 import os
 import pathlib
 import sqlite3

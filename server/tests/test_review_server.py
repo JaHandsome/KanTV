@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import http.client
+import io
 from pathlib import Path
 import socket
 import socketserver
@@ -400,6 +401,45 @@ class TestThroughputEvidence(unittest.TestCase):
         result = HealthMonitor(cfg, None, Net()).probe_throughput({'container': 'hls', 'url': 'https://synthetic.invalid/a.m3u8'})
         self.assertEqual(result[0], 0)
         self.assertIsNone(result[1])
+
+
+class TestHandlerWithoutSocket(unittest.TestCase):
+    def handler(self):
+        cls = _make_handler('', hub_provider=mock.Mock())
+        handler = object.__new__(cls)
+        handler.headers = http.client.HTTPMessage()
+        handler.rfile = io.BytesIO(b'{}')
+        handler._send = mock.Mock()
+        handler.close_connection = False
+        return handler
+
+    def test_get_timeout_closes_without_500(self):
+        handler = self.handler()
+        handler.path = '/healthz'
+        handler._handle_healthz = mock.Mock(side_effect=TimeoutError)
+        with mock.patch('app.httpserver.log.error') as error:
+            handler.do_GET()
+        error.assert_not_called()
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(handler._send.call_args.args[0], 408)
+
+    def test_bad_post_framing_is_rejected_before_read(self):
+        for lengths, chunked, expected in [
+                (['abc'], False, 400), (['-1'], False, 400), (['+2'], False, 400),
+                (['1_2'], False, 400), (['2', '2'], False, 400), (['2'], True, 400),
+                ([], True, 411)]:
+            with self.subTest(lengths=lengths, chunked=chunked):
+                handler = self.handler()
+                handler.path = '/api/hub/v1/feedback'
+                for length in lengths:
+                    handler.headers['Content-Length'] = length
+                if chunked:
+                    handler.headers['Transfer-Encoding'] = 'chunked'
+                handler.do_POST()
+                self.assertEqual(handler._send.call_args.args[0], expected)
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(handler.rfile.tell(), 0)
+                handler._hub.feedback_response.assert_not_called()
 
 
 class TestInboundBoundary(unittest.TestCase):

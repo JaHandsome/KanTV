@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ChannelParser：M3U/TXT 双格式解析 + 频道名/URL 归一化。
+"""ChannelParser：M3U/TXT 双格式解析 + 频道名归一化。
 
 移植来源（架构红线：移植不重写）：
 - parse_m3u / host_score / WEISHI / key_of 的 CCTV 正则  -> revival_channels.py
@@ -8,12 +8,10 @@
 """
 import base64
 import binascii
-import hashlib
 import json
 import re
 from collections import namedtuple
 
-from app import urlkey
 
 # 一条候选源：name=仓库标注频道名, group=分组标注, url=播放地址, ua=EXTINF 里的 http-user-agent
 Entry = namedtuple('Entry', ['name', 'group', 'url', 'ua'])
@@ -22,7 +20,6 @@ Entry = namedtuple('Entry', ['name', 'group', 'url', 'ua'])
 _FW_DIGITS = str.maketrans('０１２３４５６７８９＋', '0123456789+')
 
 _CCTV_RE = re.compile(r'CCTV[-–—]?(\d{1,2})(\+?)')
-_HOST_RE = re.compile(r'https?://([^/]+)')
 _EXTINF_GROUP_RE = re.compile(r'group-title="([^"]*)"')
 _EXTINF_UA_RE = re.compile(r'http-user-agent="([^"]*)"')
 # 配置缺省时复用同一空对象，避免每次归一化都造一个新 list/dict 把缓存打穿。
@@ -316,39 +313,6 @@ class ChannelParser(object):
             return ''
         return self._match(conv)
 
-    # ---------- URL 归一化 ----------
-    @staticmethod
-    def normalize_url(url):
-        """URL 归一化：strip + 去 fragment + host/scheme 小写；不动 query（鉴权依赖）。
-
-        ARCHITECTURE §7.4 红线。实现已迁至 `app.urlkey`（契约冻结算法唯一事实来源）。
-        """
-        return urlkey.normalize_url(url)
-
-    @classmethod
-    def url_hash(cls, url):
-        """sha1(归一化 URL)，sources 表去重【字面】指纹（红线，语义永不变）。"""
-        return urlkey.url_hash(url)
-
-
-    # ---------- 时效签名剥离 = 物理源身份键 ----------
-    # 实现已迁至 `app.urlkey`（契约 §2 冻结算法的唯一事实来源）；以下为兼容委托。
-    @staticmethod
-    def resolve_signed_params(url, settings):
-        """合并全局与 host 作用域签名参数名单（契约 §2.2/§2.3，实现见 app.urlkey）。"""
-        return urlkey.resolve_signed_params(url, settings)
-
-    @staticmethod
-    def strip_signed_params(url, signed_params):
-        """剥离 query 中的时效签名参数（契约 §2 不变量见 app.urlkey）。"""
-        return urlkey.strip_signed_params(url, signed_params)
-
-    @classmethod
-    def url_key(cls, url, signed_params):
-        """物理源身份键：sha1(剥离签名后的归一化 URL)（实现见 app.urlkey）。"""
-        return urlkey.url_key(url, signed_params)
-
-
     # ---------- ClearKey kid 归一化 ----------
     @staticmethod
     def kid_hex(kid):
@@ -369,12 +333,6 @@ class ChannelParser(object):
         if len(hx) == 32:                         # 裸 hex
             return hx.lower()
         return ''
-
-    @staticmethod
-    def host(url):
-        """提取 URL 的 host（含端口），失败返回前 30 字符（实现见 app.urlkey）。"""
-        return urlkey.host(url)
-
 
     # ---------- host 评分 ----------
     @staticmethod

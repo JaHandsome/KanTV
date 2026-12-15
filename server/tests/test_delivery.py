@@ -28,8 +28,8 @@ from app.delivery import (MEDIA3_DELIVERABLE_ROUTES,         # noqa: E402
                           collect_deliverable_lines,
                           deliverable_container,
                           media3_deliverable_route,
-                          parse_clearkey)
-from app.hub import Hub, route_of                            # noqa: E402
+                          parse_clearkey, route_of)
+from app.hub import Hub  # noqa: E402
 from app.httpserver import _BoundedHTTPServer, _make_handler  # noqa: E402
 from app.verifier import Verifier                            # noqa: E402
 
@@ -219,10 +219,10 @@ class TestDeliveryIsolation(unittest.TestCase):
 
 
 class TestSharedDeliveryRoute(unittest.TestCase):
-    """共享路由叶子：`route_of` 向后兼容 + 主力 media3 可投递子集判据。"""
+    """共享路由叶子：`route_of` 路由映射 + 主力 media3 可投递子集判据。"""
 
-    def test_hub_route_of_backward_compatible(self):
-        """`from app.hub import route_of` 兼容；迁移不得改变 T3 映射（含 flv->flv）。"""
+    def test_route_of_delivery_mapping(self):
+        """验证 T3 映射（含 flv->flv）。"""
         self.assertEqual(route_of('flv', '', ''), 'flv')
         self.assertEqual(route_of('hls', '', ''), 'hls-ts')
         self.assertEqual(route_of('dash', 'cenc', 'widevine'), None)
