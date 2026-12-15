@@ -34,6 +34,8 @@ class PlaybackCoordinator(
      * 已接受的会话内切换线路时切分回流。首次起播和手动选线由调用方拿到 RouteSession 后开始。
      */
     private val onActiveSourceChanged: (PlaybackRequest) -> Unit = {},
+    /** 仅在失败后即将离开当前原生线路时结算，手动切线和原地重试不触发。 */
+    private val onNativeSourceFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
 ) {
     constructor(
         engine: PlaybackEngine,
@@ -74,9 +76,9 @@ class PlaybackCoordinator(
      * 返回 true 表示候选集合确有变化。
      */
     fun updateCandidates(requests: List<PlaybackRequest>): Boolean {
-        if (released || requests.isEmpty() || activeRouteSession?.route !is PlaybackRoute.Native ||
-            requests.any { it.channelId != activeChannelId }
-        ) return false
+        val session = activeRouteSession ?: return false
+        val currentNative = session.route as? PlaybackRoute.Native ?: return false
+        if (released || requests.isEmpty() || requests.any { it.channelId != activeChannelId }) return false
         // 目录还包括官网兜底，刷新也要经过与首次选择相同的路由隔离。
         val fresh = PlaybackRouteClassifier.classify(requests) as? PlaybackRoute.Native ?: return false
         val playing = activeRequests.getOrNull(activeSourceIndex) ?: return false
@@ -84,7 +86,10 @@ class PlaybackCoordinator(
             add(playing)
             fresh.requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
         }
-        if (merged.map { it.uri } == activeRequests.map { it.uri }) return false
+        if (fresh.fallbackOfficialWeb == currentNative.fallbackOfficialWeb &&
+            merged.map { it.uri } == activeRequests.map { it.uri }
+        ) return false
+        activeRouteSession = session.copy(route = fresh.copy(requests = merged))
         activeRequests = merged
         activeSourceIndex = 0
         return true
@@ -497,9 +502,7 @@ class PlaybackCoordinator(
             scheduleFirstFrameFallback()
             return
         }
-        if (switchToNextSource()) return
-        // 契约 §3：本频道的 routes 全部失败后，先尝试服务端 fallback / 本地官网内嵌目录。
-        if (activateHubFallback()) return
+        if (switchAfterFailure(kind)) return
         if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW && reserveRecoveryAttempt()) {
             onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
             engine?.recoverToLive(activeSessionId)
@@ -516,13 +519,21 @@ class PlaybackCoordinator(
         scheduleReopenOrFail(kind)
     }
 
+    private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
+        if (activeSourceIndex >= activeRequests.lastIndex) return activateHubFallback(failureKind)
+        activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
+        switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
+        return true
+    }
+
     /**
      * 契约 §3 的兜底接管。成功时把路线换成官网内嵌（WebView 容器），并抑制通用失败界面。
      * 只在 Native 路线、且所有线路都已尝试过之后调用。
      */
-    private fun activateHubFallback(): Boolean {
+    private fun activateHubFallback(failureKind: PlaybackErrorKind): Boolean {
         val nativeRoute = activeRouteSession?.route as? PlaybackRoute.Native ?: return false
         val route = hubFallbackRoute(nativeRoute.channelId) ?: nativeRoute.fallbackOfficialWeb ?: return false
+        activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
         scheduler.cancelAll()
         recoveryGeneration++
         terminalFailure = false
@@ -608,13 +619,7 @@ class PlaybackCoordinator(
             scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
             return
         }
-        if (activeSourceIndex < activeRequests.lastIndex) {
-            switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
-            return
-        }
-        // Last configured candidate: fall through to the existing recovery ladder, which may still
-        // reopen the same candidate or hand over to the hub/official-web fallback.
-        if (activateHubFallback()) return
+        if (switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK)) return
         scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
     }
 

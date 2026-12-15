@@ -121,12 +121,13 @@ class HubSubscriptionCoordinator(
      * 无待应用内容时返回 null。
      */
     suspend fun applyDeferredIfAny(
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long? = null,
         playbackActive: () -> Boolean = { false },
     ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
         store.mutate {
             if (playbackActive()) return@mutate null
-            applyDeferredUnlocked(nowMs)
+            val effectiveNow = nowMs ?: System.currentTimeMillis()
+            applyDeferredUnlocked(effectiveNow)
         }
     }
 

@@ -7,6 +7,16 @@ import com.kantv.app.catalog.FeedbackOutcome
 import com.kantv.app.catalog.FakeSharedPreferences
 import com.kantv.app.catalog.HubClientIdentity
 import com.kantv.app.catalog.HubNotice
+import com.kantv.app.playback.FakeEngine
+import com.kantv.app.playback.FakeScheduler
+import com.kantv.app.playback.PlaybackCoordinator
+import com.kantv.app.playback.PlaybackDiagnostics
+import com.kantv.app.playback.PlaybackErrorKind
+import com.kantv.app.playback.PlaybackEvent
+import com.kantv.app.playback.PlaybackRequest
+import com.kantv.app.playback.PlaybackUiState
+import com.kantv.app.playback.RouteSession
+import com.kantv.app.recordNativeFailure
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -23,6 +33,49 @@ class PlaybackFeedbackTest {
     private val urlKey = "0123456789abcdef0123456789abcdef01234567"
 
     // ---------- 采集 ----------
+
+    @Test fun webFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
+        val engine = FakeEngine()
+        val collector = PlaybackFeedbackCollector(nowMs = { 1_000L })
+        val records = mutableListOf<PlaybackFeedbackResult>()
+        val key = session()
+        val channel = requireNotNull(key.channelId)
+        val native = PlaybackRequest(channel, "https://example.invalid/live", hubUrlKey = urlKey, hubRoute = key.route)
+        val page = PlaybackRequest(channel, "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        lateinit var web: RouteSession
+        fun finish() {
+            collector.finish()?.let(records::add)
+        }
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L },
+            onStateChanged = { if (it == PlaybackUiState.Idle) finish() },
+            onFirstFrame = { collector.onFirstFrame() },
+            onNativeSourceFailed = { request, kind ->
+                assertEquals(native, request)
+                collector.recordNativeFailure(kind)
+                finish()
+            },
+            onOfficialWeb = { session, _ ->
+                assertEquals(FeedbackFailReason.HTTP_403, records.single().failReason)
+                finish()
+                web = session
+            },
+        )
+        coordinator.select(listOf(native, page))
+        collector.begin(key)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertTrue(coordinator.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
+        collector.onFirstFrame()
+        coordinator.stop()
+
+        val result = records.single()
+        assertEquals(urlKey, result.urlKey)
+        assertEquals(FeedbackEngine.MEDIA3, result.engine)
+        assertEquals(FeedbackOutcome.FAIL, result.outcome)
+        assertEquals(FeedbackFailReason.HTTP_403, result.failReason)
+        assertNull(result.firstFrameMs)
+    }
 
     @Test fun `attributed session with a first frame is reported as ok`() {
         val collector = PlaybackFeedbackCollector(nowMs = { 0L }, zoneOffsetMinutes = { 480 })

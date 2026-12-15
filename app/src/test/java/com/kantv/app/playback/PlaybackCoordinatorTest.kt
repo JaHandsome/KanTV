@@ -1,5 +1,6 @@
 package com.kantv.app.playback
 
+import com.kantv.app.selectCatalogSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7,6 +8,119 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    @Test fun midPlaybackFailureIsSettledBeforeStartingTheNextSource() {
+        val engine = FakeEngine()
+        val first = request("one").copy(hubUrlKey = "a".repeat(40), hubRoute = "hls-ts")
+        val second = request("one", "backup").copy(hubUrlKey = "b".repeat(40), hubRoute = "hls-ts")
+        val events = mutableListOf<String>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = { events += "frame" },
+            onNativeSourceFailed = { source, kind ->
+                assertEquals(first, source)
+                assertEquals(PlaybackErrorKind.AUTHORIZATION, kind)
+                assertEquals(listOf(first), engine.playedRequests)
+                events += "failed"
+            },
+            onActiveSourceChanged = { source ->
+                assertEquals(second, source)
+                events += "switched"
+            },
+        )
+        coordinator.select(listOf(first, second))
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertEquals(listOf("frame", "failed", "switched"), events)
+        assertEquals(listOf(first, second), engine.playedRequests)
+    }
+
+    @Test fun manualSwitchAndRetryWithoutLeavingTheSourceDoNotReportNativeFailure() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val failures = mutableListOf<PlaybackRequest>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onNativeSourceFailed = { source, _ -> failures += source },
+        )
+        coordinator.select(listOf(request("one"), request("one", "backup")))
+        assertTrue(coordinator.switchToNextSource())
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 503))
+        scheduler.runNext()
+        assertEquals(1, engine.reopenCount)
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test fun exhaustedRebufferBudgetSettlesEachSourceBeforeSwitchAndWebFallback() {
+        val engine = FakeEngine()
+        val first = request("one")
+        val second = request("one", "backup")
+        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        val failed = mutableListOf<PlaybackRequest>()
+        var now = 0L
+        var launches = 0
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            policy = RecoveryPolicy(maxAutomaticReopens = 0),
+            elapsedRealtimeMs = { now }, onStateChanged = {}, onFirstFrame = {},
+            onNativeSourceFailed = { source, kind ->
+                assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, kind)
+                failed += source
+            },
+            onActiveSourceChanged = { assertEquals(listOf(first), failed) },
+            onOfficialWeb = { _, _ ->
+                assertEquals(listOf(first, second), failed)
+                launches++
+            },
+        )
+        coordinator.select(listOf(first, second, page))
+        repeat(2) {
+            engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+            now += 20_000L
+            engine.emit(PlaybackEvent.Loading(engine.lastSession))
+            now += 26_000L
+            engine.emit(PlaybackEvent.Ready(engine.lastSession))
+        }
+        assertEquals(listOf(first, second), engine.playedRequests)
+        assertEquals(1, launches)
+    }
+
+    @Test fun staleManualIndexFallsBackToTheWholeCurrentList() {
+        val engine = FakeEngine()
+        val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())
+        val requests = listOf(request("one"), request("one", "backup"))
+        fun select(index: Int, sources: List<PlaybackRequest> = requests) =
+            coordinator.selectCatalogSource(coordinator.beginSelection("one"), sources, index)!!.route
+
+        assertEquals(requests, (select(requests.size) as PlaybackRoute.Native).requests)
+        assertEquals(requests, (select(-1) as PlaybackRoute.Native).requests)
+        assertEquals(listOf(requests.last()), (select(1) as PlaybackRoute.Native).requests)
+        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        assertTrue(select(1, listOf(page)) is PlaybackRoute.OfficialWeb)
+        assertTrue(select(0, emptyList()) is PlaybackRoute.Blocked)
+    }
+
+    @Test fun refreshingOnlyTheOfficialFallbackKeepsNativePlaybackAndUsesTheNewPage() {
+        val engine = FakeEngine()
+        val launches = mutableListOf<PlaybackRoute.OfficialWeb>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onOfficialWeb = { _, route -> launches += route },
+        )
+        val native = request("one")
+        val old = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        val fresh = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv2")
+        coordinator.select(listOf(native, old))
+        val session = engine.lastSession
+        assertTrue(coordinator.updateCandidates(listOf(native, fresh)))
+        assertFalse(coordinator.updateCandidates(listOf(native, fresh)))
+        assertEquals(listOf(native), engine.playedRequests)
+        assertTrue(coordinator.acceptsNativeDiagnostics(session))
+        engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertEquals(PlaybackRouteClassifier.classify(listOf(fresh)), launches.single())
+    }
+
     @Test fun onlyCurrentUnstartedSelectionCanBeResumed() {
         val engine = FakeEngine()
         val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())

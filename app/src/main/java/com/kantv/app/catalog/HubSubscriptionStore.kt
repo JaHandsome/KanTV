@@ -295,7 +295,8 @@ class HubSubscriptionStore(
         preserveFreshness: Boolean = false,
     ): HubSubscriptionState {
         val previous = state()
-        if (nowMs < previous.lastAttemptAtMs) return previous
+        // 补应用使用锁内已接受的正文。后续拉取的尝试时间不能阻止它与目录同步生效。
+        if (!preserveFreshness && nowMs < previous.lastAttemptAtMs) return previous
         val resolvedEtag = etag ?: previous.etag
         val updated = previous.copy(
             etag = resolvedEtag,

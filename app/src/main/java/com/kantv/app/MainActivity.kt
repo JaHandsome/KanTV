@@ -28,6 +28,7 @@ import com.kantv.app.catalog.CatalogRepository
 import com.kantv.app.catalog.OfficialWebsiteCatalog
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelAliasStore
+import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.catalog.HubSubscriptionClient
 import com.kantv.app.catalog.HubSubscriptionCoordinator
@@ -46,6 +47,7 @@ import com.kantv.app.ui.TvDirectionalKeyGate
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.diagnostics.NativeDiagnosticsSampler
 import com.kantv.app.diagnostics.HubFeedbackQueues
+import com.kantv.app.diagnostics.PlaybackFeedbackCollector
 import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.playback.MainThreadRetryScheduler
 import com.kantv.app.playback.Media3PlaybackEngine
@@ -55,6 +57,7 @@ import com.kantv.app.playback.PictureMode
 import com.kantv.app.playback.PlaybackEngineFactory
 import com.kantv.app.playback.PlaybackKernel
 import com.kantv.app.playback.PlaybackCoordinator
+import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackRoute
 import com.kantv.app.playback.PlaybackRouteIntent
 import com.kantv.app.playback.RouteSelectionToken
@@ -74,6 +77,30 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+
+/** 选源菜单打开后目录可能已更新，失效的索引按当前完整列表重新选路。 */
+internal fun PlaybackCoordinator.selectCatalogSource(
+    selection: RouteSelectionToken,
+    requests: List<PlaybackRequest>,
+    sourceIndex: Int?,
+): RouteSession? {
+    val manual = sourceIndex?.let(requests::getOrNull)
+    return if (manual != null) selectManualSource(selection, manual) else selectRequests(selection, requests)
+}
+
+private fun failReasonFor(kind: PlaybackErrorKind): FeedbackFailReason = when (kind) {
+    PlaybackErrorKind.UNSUPPORTED_FORMAT, PlaybackErrorKind.DECODER -> FeedbackFailReason.DECODE_ERROR
+    PlaybackErrorKind.AUTHORIZATION -> FeedbackFailReason.HTTP_403
+    PlaybackErrorKind.OFFLINE, PlaybackErrorKind.TEMPORARY_NETWORK -> FeedbackFailReason.NETWORK
+    PlaybackErrorKind.BEHIND_LIVE_WINDOW -> FeedbackFailReason.TIMEOUT
+    PlaybackErrorKind.UNKNOWN -> FeedbackFailReason.UNKNOWN
+}
+
+internal fun PlaybackFeedbackCollector.recordNativeFailure(kind: PlaybackErrorKind) {
+    onStallEnded()
+    onWatchingStopped()
+    onFailure(failReasonFor(kind))
+}
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
@@ -163,7 +190,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hubStore: com.kantv.app.catalog.HubSubscriptionStore
     private lateinit var hubRoutes: com.kantv.app.catalog.HubRouteRegistry
     private lateinit var hubAliasCache: com.kantv.app.catalog.ChannelAliasCache
-    private val feedbackCollector = com.kantv.app.diagnostics.PlaybackFeedbackCollector()
+    private val feedbackCollector = PlaybackFeedbackCollector()
     /** 当前回流附着对应的线路摘要；换线时用于判断是否需要切分记录。 */
     private var activeFeedbackUrlKey: String? = null
     /** 播放中刷新后备候选的节流闸门，见 [refreshPlaybackCandidates]。 */
@@ -332,6 +359,12 @@ class MainActivity : AppCompatActivity() {
                 if (request.hubUrlKey != activeFeedbackUrlKey) {
                     finishHubFeedback()
                     activeChannel?.let { beginHubFeedback(it, request) }
+                }
+            },
+            onNativeSourceFailed = { request, kind ->
+                if (request.hubUrlKey != null && request.hubUrlKey == activeFeedbackUrlKey) {
+                    feedbackCollector.recordNativeFailure(kind)
+                    finishHubFeedback()
                 }
             },
         )
@@ -625,9 +658,7 @@ class MainActivity : AppCompatActivity() {
             }
             is PlaybackUiState.Failed -> {
                 PlaybackActivityFlag.release(nativePlaybackOwner)
-                feedbackCollector.onStallEnded()
-                feedbackCollector.onWatchingStopped()
-                feedbackCollector.onFailure(failReasonFor(state))
+                feedbackCollector.recordNativeFailure(state.kind)
                 finishHubFeedback()
                 applyDeferredHubSubscription()
             }
@@ -699,7 +730,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 开始一条枢纽线路的回流采集；非枢纽线路不采集（无法归因，也不上报）。 */
-    private fun beginHubFeedback(channel: ChannelEntity, request: com.kantv.app.playback.PlaybackRequest) {
+    private fun beginHubFeedback(channel: ChannelEntity, request: PlaybackRequest) {
         val route = request.hubRoute ?: return
         val urlKey = request.hubUrlKey ?: return
         activeFeedbackUrlKey = urlKey
@@ -718,22 +749,11 @@ class MainActivity : AppCompatActivity() {
 
     /** 结束采集并入队；失败立即上报、成功延迟聚合（不占前台）。 */
     private fun finishHubFeedback() {
-        val result = feedbackCollector.finish() ?: return
         activeFeedbackUrlKey = null
+        val result = feedbackCollector.finish() ?: return
         HubFeedbackQueues.get(this).results.enqueue(result)
         com.kantv.app.diagnostics.HubFeedbackUploadWorker.schedule(this)
     }
-
-    private fun failReasonFor(state: PlaybackUiState.Failed): com.kantv.app.catalog.FeedbackFailReason =
-        when (state.kind) {
-            PlaybackErrorKind.UNSUPPORTED_FORMAT, PlaybackErrorKind.DECODER ->
-                com.kantv.app.catalog.FeedbackFailReason.DECODE_ERROR
-            PlaybackErrorKind.AUTHORIZATION -> com.kantv.app.catalog.FeedbackFailReason.HTTP_403
-            PlaybackErrorKind.OFFLINE, PlaybackErrorKind.TEMPORARY_NETWORK ->
-                com.kantv.app.catalog.FeedbackFailReason.NETWORK
-            PlaybackErrorKind.BEHIND_LIVE_WINDOW -> com.kantv.app.catalog.FeedbackFailReason.TIMEOUT
-            else -> com.kantv.app.catalog.FeedbackFailReason.UNKNOWN
-        }
 
     private suspend fun restoreLastChannel() = restoreChannel(preferences.lastChannelId())
 
@@ -847,12 +867,8 @@ class MainActivity : AppCompatActivity() {
                 pendingPlayOnStart = PendingPlay(selection, channel, sourceIndex)
                 return@launch
             }
-            val selected = requests.getOrNull(sourceIndex ?: 0)
-            val routeSession = if (sourceIndex != null && selected != null) {
-                coordinator.selectManualSource(selection, selected)
-            } else {
-                coordinator.selectRequests(selection, if (selected == null) emptyList() else requests)
-            } ?: return@launch
+            val routeSession = coordinator.selectCatalogSource(selection, requests, sourceIndex) ?: return@launch
+            val selected = sourceIndex?.let(requests::getOrNull) ?: requests.firstOrNull()
             val started = (routeSession.route as? PlaybackRoute.Native)?.requests?.firstOrNull() ?: selected
             if (started != null && started.hubUrlKey != activeFeedbackUrlKey) {
                 beginHubFeedback(channel, started)
@@ -866,6 +882,7 @@ class MainActivity : AppCompatActivity() {
     private fun launchOfficialWeb(session: RouteSession, route: PlaybackRoute.OfficialWeb) {
         android.util.Log.i("KanTvRoute", "launchOfficialWeb provider=${route.page.provider}")
         PlaybackActivityFlag.release(nativePlaybackOwner)
+        finishHubFeedback()
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         playerView.visibility = View.GONE
         if (screen != Screen.FULLSCREEN) {

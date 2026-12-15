@@ -2,6 +2,7 @@ package com.kantv.app.catalog
 
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.SourceQuality
+import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -64,6 +65,34 @@ class CatalogSourceOrderingTest {
         assertEquals(expected, combinePlaybackRequests(hub, stored, localPage))
         assertEquals(expected, combinePlaybackRequests(hub, custom, localPage))
         assertEquals(listOf(localPage), combinePlaybackRequests(emptyList(), emptyList(), localPage))
+    }
+
+    @Test fun blockedPagesAreLastEvenWhenTheyUseAnOfficialPlayer() {
+        val official = requireNotNull(SupportedWebLivePage.from("https://www.yangshipin.cn/tv/home#kantv-cctv1"))
+        val resolved = official.copy(officialPlayer = false)
+        val blocked = official.copy(playbackBlockedMessage = "Unavailable")
+        val blockedResolved = resolved.copy(playbackBlockedMessage = "Unavailable")
+        assertEquals(
+            listOf(2, 1, 0, 2, 0),
+            listOf(blocked, official, null, blockedResolved, resolved).map(CatalogSourceOrdering::sourceTier),
+        )
+    }
+
+    @Test fun canonicalOfficialPagePreservesHubMetadataAndDistinctNativeHeaders() {
+        val hub = request("https://www.yangshipin.cn/tv/home#kantv-cctv1").copy(
+            hubRoute = "web-embed", hubUrlKey = "a".repeat(40),
+        )
+        val canonical = request(requireNotNull(SupportedWebLivePage.from(hub.uri)).url)
+        assertNotEquals(hub.uri, canonical.uri)
+        val native = request("https://example.invalid/live")
+        val other = native.copy(requestHeaders = mapOf("X-Fixture" to "other"))
+        assertEquals(
+            listOf(native, other, hub),
+            combinePlaybackRequests(listOf(hub), listOf(canonical, native, other), canonical),
+        )
+        val variant = request(hub.uri)
+        assertEquals(listOf(variant), combinePlaybackRequests(emptyList(), listOf(variant), canonical))
+        assertEquals(listOf(hub), combinePlaybackRequests(listOf(hub, canonical), emptyList(), null))
     }
 
     @Test

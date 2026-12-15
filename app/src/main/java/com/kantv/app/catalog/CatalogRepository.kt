@@ -513,12 +513,16 @@ internal fun combinePlaybackRequests(
 ): List<PlaybackRequest> {
     val hubUris = hubRequests.mapTo(hashSetOf()) { it.uri }
     val remaining = storedRequests.filterNot { it.uri in hubUris }
-    val fallback = fallbackRequest?.takeUnless { page ->
-        page.uri in hubUris || remaining.any { it.uri == page.uri }
+    // 官网页按目录规范地址去重，保留靠前的 Hub 归因。原生线路同 URL 可能使用不同请求头。
+    val seen = hashSetOf<String>()
+    val candidates = (hubRequests.sortedByDescending { it.quality } + remaining).filter { request ->
+        val page = SupportedWebLivePage.from(request.uri)
+        seen.add(page?.url ?: request.uri) || page?.officialPlayer != true
     }
-    return CatalogSourceOrdering.nativeFirstOfficialWebFallback(
-        hubRequests.sortedByDescending { it.quality } + remaining + listOfNotNull(fallback),
-    )
+    val fallback = fallbackRequest?.takeUnless {
+        (SupportedWebLivePage.from(it.uri)?.url ?: it.uri) in seen
+    }
+    return CatalogSourceOrdering.nativeFirstOfficialWebFallback(candidates + listOfNotNull(fallback))
 }
 
 internal fun retainInstallableOfficialSources(

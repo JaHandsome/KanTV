@@ -595,6 +595,36 @@ class HubRefreshPolicyTest {
         assertFalse(store.state().hasPendingApply)
     }
 
+    @Test fun earlierPromotionTimeCannotLeaveRegistryBehindTheCatalog() = runBlocking {
+        val v2 = PAYLOAD.replace("token=B", "token=C").replace("\"seq\": 42", "\"seq\": 43")
+        val transport = FakeTransport(
+            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = v2.toByteArray()),
+        )
+        val store = HubSubscriptionStore()
+        val registry = HubRouteRegistry(store)
+        val sink = RecordingSink()
+        val coordinator = coordinator(transport, sink, store)
+        coordinator.refresh(force = true, nowMs = 1_000L)
+        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
+        assertEquals(42L, registry.subscription()?.seq)
+        assertEquals(v2, store.state().pendingPayload)
+
+        store.recordAttempt(4_000L)
+        assertTrue(coordinator.applyDeferredIfAny(nowMs = 3_000L) is HubRefreshOutcome.Applied)
+        assertEquals(listOf(42L, 43L), sink.applied.map { it.seq })
+        assertEquals(v2, store.appliedPayload())
+        assertEquals(sink.applied.last(), registry.subscription())
+        val promoted = store.state()
+        assertNull(promoted.pendingPayload)
+        assertEquals("\"v2\"", promoted.lastAppliedEtag)
+        assertEquals(43L, promoted.lastAppliedSeq)
+        assertEquals(4_000L, promoted.lastAttemptAtMs)
+        assertEquals(2_000L, promoted.lastSuccessAtMs)
+        assertNull(coordinator.applyDeferredIfAny(nowMs = 4_100L))
+        assertEquals(promoted, store.recordSuccess(PAYLOAD, "\"v1\"", 42L, 3_500L, applied = true))
+    }
+
     @Test fun `deferred apply does not restart the payload freshness clock`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
         val transport = FakeTransport(
