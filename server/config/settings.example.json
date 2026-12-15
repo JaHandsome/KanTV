@@ -44,7 +44,7 @@
     "throughput_extra_candidates": 2,
     "throughput_segments": 2,
     "throughput_seg_timeout_s": 15,
-    "throughput_max_bytes": 8388608,
+    "throughput_max_bytes": 33554432,
     "throughput_window": 3,
     "throughput_realtime_ratio": 0.75
   },

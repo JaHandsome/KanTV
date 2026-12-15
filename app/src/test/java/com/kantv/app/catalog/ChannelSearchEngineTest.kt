@@ -1,5 +1,7 @@
 package com.kantv.app.catalog
 
+import java.io.File
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -41,6 +43,30 @@ class ChannelSearchEngineTest {
 
     private fun names(query: String, preset: ChannelSearchPreset = ChannelSearchPreset.ALL) =
         ChannelSearchEngine.search(channels, query, preset).map { it.item.channel.name }
+
+    @Test fun targetChannelsAndTraditionalAliasesMatchByInitials() {
+        assertEquals("BTWS", PinyinInitials.of("兵团卫视"))
+        assertEquals("TYXX", PinyinInitials.of("体育休闲"))
+        assertEquals("WLYL", PinyinInitials.of("緯來育樂"))
+        assertEquals("WXXWT", PinyinInitials.of("無綫新聞台"))
+        val channel = item("体育频道", aliases = listOf("緯來體育"))
+        assertEquals(SearchMatchReason.ALIAS, ChannelSearchEngine.search(listOf(channel), "WLTY").single().reason)
+    }
+
+    @Test fun everyBuiltInChannelAndAliasHasInitialsForAllHanCharacters() {
+        val file = listOf(File("../server/config/channels.json"), File("server/config/channels.json")).first(File::isFile)
+        val config = JSONObject(file.readText())
+        val channels = config.getJSONArray("channels")
+        val aliases = config.getJSONObject("aliases")
+        val aliasKeys = aliases.keys().asSequence().toList()
+        val names = List(channels.length()) { channels.getString(it) } +
+            aliasKeys + aliasKeys.map { aliases.getString(it) }
+        val missing = names.joinToString("").toSet().filter { char ->
+            Character.UnicodeScript.of(char.code) == Character.UnicodeScript.HAN &&
+                PinyinInitials.of(char.toString()).singleOrNull() !in 'A'..'Z'
+        }
+        assertTrue("缺少首字母 $missing", missing.isEmpty())
+    }
 
     @Test fun emptyQueryReturnsTheDirectoryInOrderWithoutMergingOrDroppingAnyRow() {
         val rows = listOf(item("同名", id = "two"), item("同名", id = "one"))

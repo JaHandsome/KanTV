@@ -12,7 +12,7 @@ from app.bitstream import parse_ts, quality_label_for
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.delivery import active_routes, pending_channels
 
-from app.config import DEFAULT_RULES, DEFAULT_SETTINGS
+from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, utcnow
 from app.throughput import (THROUGHPUT_REALTIME_RATIO,
                             is_transport_reason, throughput_factor, throughput_window_factor)
@@ -463,24 +463,16 @@ def _is_signed_url(url, params):
 
 
 def _resolve_aes(net, base, ua, key, media_sequence, seg_index, probe_bytes):
-    """解析 AES-128 密钥并构造 sniff_segment 的 aes 参数。
-
-    返回 (aes_arg|None, key_present: bool, err: str|None)。密钥经 net.fetch 获取
-    （红线①）；相对 URI 用 urljoin(媒体清单 URL, uri)。密钥不可达 / 长度 != 16 ->
-    返回 err（上层判 abnormal，不惩罚源）。
-    """
+    """保留密钥请求的异常类型和 HTTP 状态，缺失或长度错误不重试。"""
     if not key or not key.get('uri'):
-        return None, False, 'key_unreachable'
+        return None
     uri = key['uri']
     kurl = urljoin(base, net.enc(uri) if not uri.startswith('http') else uri)
-    try:
-        _st, kdata, _ct = net.fetch(kurl, ua=ua, limit=64)
-    except Exception:  # noqa: BLE001 - 密钥不可达不抛异常，交上层判 abnormal
-        return None, False, 'key_unreachable'
+    _, kdata, _ = net.fetch(kurl, ua=ua, limit=64)
     if len(kdata) != 16:
-        return None, False, 'key_unreachable'
+        return None
     iv = _derive_hls_iv(media_sequence, seg_index, _parse_hls_iv(key.get('iv')))
-    return {'key': bytes(kdata), 'iv': iv, 'max_bytes': int(probe_bytes)}, True, None
+    return {'key': bytes(kdata), 'iv': iv, 'max_bytes': int(probe_bytes)}
 
 
 def ts_judge(data):
@@ -698,6 +690,10 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             audio = _hls_samples(net, base, body, ua, deadline, aes_probe_bytes, None)
         except Exception as exc:
             audio = _fail_result(exc)
+        if audio.get('verdict_reason') in ('init_undetermined', 'key_unreachable'):
+            # Keep the video route identity but use the actual audio fetch failure for retry.
+            return dict(out, alive=False, verdict_reason=audio['verdict_reason'],
+                        why=audio.get('why'), code=audio.get('code'))
         if (audio.get('has_audio') and not audio.get('verdict_reason')
                 and audio.get('encryption') in ('', out.get('encryption'))):
             out.update(has_audio=True, audio_codec=audio.get('audio_codec'))
@@ -739,17 +735,17 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
         return {'alive': False, 'why': '媒体列表无分片'}
     out = dict(alive=True, container='hls', kid='', **_hls_key_facts(kv['keys'][-1]))
     durations, target_ms, _ = parse_media_playlist(text)
-    size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
+    size = throughput_max_bytes(settings)
     probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
     init = None
     mapm = re.search(r'#EXT-X-MAP:.*?URI="([^"]+)"', text)
     if mapm:
         try:
             _, init, _, _ = _fetch_ex(net, urljoin(cur, net.enc(mapm[1])), ua, 524288)
-            if capture is not None:
-                capture.append(init)
-        except Exception:
-            return dict(out, alive=False, verdict_reason='init_undetermined')
+        except Exception as exc:
+            return dict(out, **_fail_result(exc), verdict_reason='init_undetermined')
+        if capture is not None:
+            capture.append(init)
     samples = []
     infos = []
     failure = None
@@ -760,28 +756,32 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
         enc = facts['encryption']
         aes = None
         if enc == 'aes128':
-            aes, facts['key_present'], error = _resolve_aes(
-                net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
-            if error:
-                return dict(facts, alive=False, why=error, verdict_reason=error,
-                            kid='', container='hls')
+            try:
+                aes = _resolve_aes(net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
+            except Exception as exc:
+                return dict(out, **facts, **_fail_result(exc), verdict_reason='key_unreachable')
+            if not aes:
+                return dict(out, **facts, alive=False, why='key_unreachable', verdict_reason='key_unreachable')
+            facts['key_present'] = True
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
             data, elapsed, first, final = _sample(net, uri, ua, size, deadline)
             duration = durations[idx] if durations[idx] is not None else target_ms
             measurement = _measurement(idx, uri, data, duration, elapsed, first, final)
+            captured = data if capture is not None else None
             if aes:
-                cipher = data
-                if len(data) % 16:
-                    raise ValueError('unaligned')
-                data = _aes_cbc_decrypt(data, aes['key'], aes['iv'], max_bytes=aes['max_bytes'])
+                try:
+                    if capture is not None:
+                        captured = _aes_cbc_decrypt(data, aes['key'], aes['iv'])
+                    data = _aes_cbc_decrypt(data, aes['key'], aes['iv'], max_bytes=aes['max_bytes'])
+                except ValueError as exc:
+                    failure = dict(_fail_result(exc), verdict_reason='aes_undecryptable')
+                    continue
             if capture is not None:
-                capture.append(_aes_cbc_decrypt(cipher, aes['key'], aes['iv']) if aes else data)
+                capture.append(captured)
             info = _inspect(data, init)
         except Exception as exc:
             failure = _fail_result(exc)
-            if aes and isinstance(exc, ValueError):
-                failure['verdict_reason'] = 'aes_undecryptable'
             continue
         out.update(facts)
         samples.append(measurement)
@@ -791,7 +791,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     if not samples and failure:
         return dict(out, **failure)
     if not infos:
-        reason = 'aes_undecryptable' if out['encryption'] == 'aes128' else 'audio_only'
+        reason = 'encrypted_unverified' if out['encryption'] == 'aes128' else 'audio_only'
         out.update(av='未判定', has_video=False, verdict_reason=reason)
     else:
         # Use actual tracks, including evidence of regression in any sampled segment.
@@ -911,12 +911,18 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
                declared_width=video['width'], declared_height=video['height'],
                av='未判定(init段未判定)', note='MPD:dynamic')
     settings = _settings_from_net(net)
-    size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
+    size = throughput_max_bytes(settings)
     for track, kind in ((video, 'video'), (audio, 'audio')):
         if not track or not track['init']:
             continue
         try:
             _, init, _, _ = _fetch_ex(net, track['init'], ua, 524288)
+        except Exception as exc:
+            # MPD 存活与初始化片可达性分开记录。
+            out = {**_fail_result(exc), **out, 'verdict_reason': 'init_undetermined'}
+            _mark_quality(out, settings.get('quality'))
+            return out
+        try:
             info = bitstream.inspect_mp4(init)
             if not info or not info['has_' + kind]:
                 continue
@@ -1258,8 +1264,10 @@ class Verifier(object):
         retry_key = f'verify_fail_streak:{sid}'
         if verdict != 'ok' and _src('status') == 'active':
             why = (result.get('why') or '').rsplit(':', 1)[-1]
-            if verdict_reason == 'incomplete_samples' or (verdict == 'fail' and (
-                    is_transport_reason(why) or retryable_status(result.get('code')))):
+            fetch_failure = verdict == 'fail' or verdict_reason in ('init_undetermined', 'key_unreachable')
+            code = result.get('code')
+            transient = retryable_status(code) if code is not None else is_transport_reason(why)
+            if verdict_reason == 'incomplete_samples' or (fetch_failure and transient):
                 # Playlist liveness resets sources.fail_streak independently of media quality.
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1

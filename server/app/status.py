@@ -263,7 +263,8 @@ class StatusProvider(object):
             return (row['quality_label'] == '4K',
                     (row['width'] or 0) * (row['height'] or 0))
 
-        for row in active_routes(self.db, ch.get('channels'), window):
+        targets = [k for k in (ch.get('channels') or []) if k]
+        for row in active_routes(self.db, targets, window):
             if row['quality_tier'] in ('slow', 'pending', 'rejected') or max(row['ratios'], default=0) >= limit:
                 continue
             key = row['channel_key']
@@ -284,7 +285,7 @@ class StatusProvider(object):
             stats['qualified'] += int(item['source_id'] in qualified)
         groups = ch.get('channel_groups') or {}
         channels = []
-        for key in ch.get('channels') or []:
+        for key in targets:
             n = lines.get(key, 0)
             color = _COLOR_OK if n >= 2 else (_COLOR_WARN if n == 1 else _COLOR_BAD)
             channels.append({'name': key, 'group': groups.get(key) or '卫视',

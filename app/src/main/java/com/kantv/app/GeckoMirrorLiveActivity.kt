@@ -1784,7 +1784,6 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
 
     /** 打开搜索面板：锁住底层 GeckoView/镜像层焦点，杜绝按键穿透到网页。 */
     private fun showBrowseSearch(fromGroups: Boolean = false, restoreChannelId: String? = null) {
-        menu?.dismiss()
         searchFromGroups = fromGroups
         clearBrowseOverlay()
         setUnderlyingSurfacesFocusable(false)
@@ -1887,6 +1886,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
 
     /** 整层清场：断开垂直焦点链、作废未完成的 EPG 填充，网页与播放器子 View 不受影响。 */
     private fun clearBrowseOverlay() {
+        menu?.dismiss()
         // 搜索面板必须先收场：从搜索页进"查看节目单"等页面时不得残留 searchPanel 状态截断按键。
         if (::searchPanel.isInitialized) searchPanel.hide()
         if (!::browsePanel.isInitialized) return
@@ -1989,7 +1989,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             listOf(
                 PlaybackMenuAction("看这个频道") { browsePlay(channel, null) },
                 PlaybackMenuAction("查看节目单") { showBrowseGuide(channel) },
-                PlaybackMenuAction("选择播放来源") { showChannelSources(channel) },
+                PlaybackMenuAction("选择播放来源", opensSubmenu = true) { showChannelSources(channel) },
             ),
         )
     }
@@ -1997,9 +1997,11 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     /** 来源选择：B 套独立 SOURCES 页并入 A 套底部菜单浮层，与 MainActivity 同一份标签口径。 */
     private fun showChannelSources(channel: ChannelEntity) {
         val generation = browseLoadGeneration
+        val menuGeneration = menu?.generation
         val origin = browseScreen
         lifecycleScope.launch {
             val requests = withContext(Dispatchers.IO) { browseRepository.playbackRequests(channel.id) }
+            if (menuGeneration != menu?.generation) return@launch
             if (destroyed || isFinishing || stopped || !browseShowing || requests.isEmpty() ||
                 generation != browseLoadGeneration || origin != browseScreen
             ) return@launch
@@ -2017,8 +2019,8 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     private fun showMainMenu() {
         menu?.show("看电视", actions = listOf(
             PlaybackMenuAction("继续看电视") {},
-            PlaybackMenuAction("频道与节目表", ::showChannelBrowser),
-            PlaybackMenuAction("搜索频道", ::openChannelSearch),
+            PlaybackMenuAction("频道与节目表", action = ::showChannelBrowser),
+            PlaybackMenuAction("搜索频道", action = ::openChannelSearch),
             PlaybackMenuAction("设置") {
                 setResult(RESULT_OK, routeResultIntent().putExtra("destination", "settings"))
                 finish()
@@ -2037,8 +2039,8 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             "官网直播 · 与媒体播放器使用相同的底部控制浮窗",
             listOf(
                 PlaybackMenuAction("画质 · $quality") {},
-                PlaybackMenuAction("重新连接", ::reload),
-                PlaybackMenuAction("频道与节目表", ::showChannelBrowser),
+                PlaybackMenuAction("重新连接", action = ::reload),
+                PlaybackMenuAction("频道与节目表", action = ::showChannelBrowser),
                 PlaybackMenuAction("设置") {
                     setResult(RESULT_OK, routeResultIntent().putExtra("destination", "settings"))
                     finish()
@@ -2069,8 +2071,6 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                menu?.dismiss()
-                if (::searchPanel.isInitialized) searchPanel.hide()
                 dismissChannelBrowse()
                 showMainMenu()
             }

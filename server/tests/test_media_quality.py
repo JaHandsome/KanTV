@@ -5,8 +5,10 @@ import socket
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from app import bitstream, schema
+from app.builder import OutputBuilder
 from app.db import Database, iso_plus_hours, utcnow
 from app.discovery import RepoMinerProvider, SourceDiscovery
 from app.health import HealthMonitor
@@ -51,7 +53,10 @@ class FakeNet:
 
     def fetch(self, url, ua=None, limit=None, **kwargs):
         self.calls.append(url)
-        return 200, self.data[url.rsplit('/', 1)[-1]][:limit], ''
+        data = self.data[url.rsplit('/', 1)[-1]]
+        if isinstance(data, Exception):
+            raise data
+        return 200, data[:limit], ''
 
 
 class TestBitstream(unittest.TestCase):
@@ -141,6 +146,138 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(net.calls, [ROOT+s for s in ('master', 'uhd', 'a', 'b', 'c')])
         self.assertEqual(self.health.probe_throughput(self.source())[0], 1)
         self.assertEqual(self.health.net.calls, [ROOT+s for s in ('master', 'uhd', 'b', 'c')])
+
+    def test_large_segments_use_same_default_for_verification_and_throughput(self):
+        net = self.health.net
+        net.data['uhd'] = MEDIA.replace(b'EXTINF:1,', b'EXTINF:10,')
+        for key in 'abc':
+            net.data[key] += bytes(8 * 1024 * 1024)
+        result = probe_m3u8(net, ROOT+'uhd', None)
+        self.assertEqual(result.get('sample_count'), 3)
+        self.assertEqual(result['bitrate_kbps'], len(net.data['a']) * 8 // 10000)
+        self.assertEqual(classify_verdict(result, {})[0], 'ok')
+        row = self.source()
+        self.assertEqual(self.cfg.settings['health'].pop('throughput_max_bytes'), 32 * 1024 * 1024)
+        self.assertEqual(self.health.probe_throughput(row)[0], 1)
+
+    def test_aes_only_decrypt_errors_are_undecryptable(self):
+        net = FakeNet()
+        net.data['uhd'] = b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n#EXTINF:1,\na\n'
+        net.data['key'] = bytes(16)
+        net.cfg = self.cfg
+        self.cfg.settings['health']['throughput_max_bytes'] = 32
+        for body, why, reason in ((bytes(48), 'NetBodyLimitError', None), (b'', 'ValueError', None),
+                                  (bytes(17), 'ValueError', 'aes_undecryptable')):
+            with self.subTest(size=len(body)):
+                net.data['a'] = body
+                result = probe_m3u8(net, ROOT+'uhd', None)
+                self.assertEqual(result['why'], why)
+                self.assertEqual(result.get('verdict_reason'), reason)
+        net.data['a'] = bytes(16)
+        with patch('app.verifier._inspect', side_effect=ValueError):
+            result = probe_m3u8(net, ROOT+'uhd', None)
+            self.assertEqual(result['why'], 'ValueError')
+            self.assertNotIn('verdict_reason', result)
+
+    def check_dependency_failure(self, route, failure, retry):
+        net = FakeNet(audio=route != 'fmp4_audio')
+        if route == 'dash':
+            name = 'live.mpd'
+            net.data[name] = b"""<MPD type="dynamic"><Period><AdaptationSet contentType="video">
+                <SegmentTemplate initialization="dep"/><Representation id="v"/>
+                </AdaptationSet></Period></MPD>"""
+            facts = dict(container='dash', encryption='cenc', drm='clearkey', key_present=True)
+        elif route == 'fmp4_audio':
+            name = 'audio-master.m3u8'
+            net.data[name] = MASTER.replace(b'FRAME-RATE=50', b'AUDIO="main",FRAME-RATE=50') + (
+                b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",URI="audio"\n')
+            net.data['audio'] = MEDIA.replace(b'#EXTM3U\n', b'#EXTM3U\n#EXT-X-MAP:URI="dep"\n')
+            facts = {}
+        else:
+            name = route + '.m3u8'
+            tag = b'#EXT-X-MAP:' if route == 'fmp4' else b'#EXT-X-KEY:METHOD=AES-128,'
+            net.data[name] = MEDIA.replace(b'#EXTM3U\n', b'#EXTM3U\n' + tag + b'URI="dep"\n')
+            facts = {} if route == 'fmp4' else dict(encryption='aes128', key_present=True)
+        net.data['dep'] = failure
+        row = self.activate(ROOT+name, **facts)
+        self.health.rebuild_lineups()
+        sid = row['id']
+        key = f'verify_fail_streak:{sid}'
+        lineup = 'SELECT 1 FROM lineups WHERE source_id=?'
+        self.assertTrue(self.db.query(lineup, (sid,)))
+        for attempt in range(2 if retry else 1):
+            result = probe(net, row['url'])
+            reason = 'key_unreachable' if route == 'aes' else 'init_undetermined'
+            self.assertEqual(result.get('verdict_reason'), reason)
+            self.assertEqual(self.verifier.record(row, result, 1), 'abnormal')
+            row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+            if retry and not attempt:
+                self.assertEqual(row['status'], 'active')
+                self.assertIsNone(row['media_verified_at'])
+                self.assertEqual(self.db.get_meta(key), '1')
+                self.assertTrue(self.db.query(lineup, (sid,)))
+                self.assertIn(sid, [r['id'] for r in self.verifier._active_reverify()])
+        self.assertEqual(row['status'], 'candidate')
+        self.assertIsNone(self.db.get_meta(key))
+        self.assertFalse(self.db.query(lineup, (sid,)))
+
+    def test_active_init_and_key_transport_failures_get_one_retry(self):
+        for route in ('fmp4', 'fmp4_audio', 'dash', 'aes'):
+            for error in (TimeoutError(), HTTPError(ROOT, 503, 'busy', {}, None)):
+                with self.subTest(route=route, error=error):
+                    self.check_dependency_failure(route, error, retry=True)
+
+    def test_active_permanent_init_and_key_failures_demote_immediately(self):
+        for route in ('fmp4', 'fmp4_audio', 'dash', 'aes'):
+            for code in (403, 404):
+                with self.subTest(route=route, code=code):
+                    self.check_dependency_failure(route, HTTPError(ROOT, code, 'missing', {}, None), retry=False)
+        self.check_dependency_failure('aes', bytes(15), retry=False)
+
+    def test_flv_media_rate_quality_and_direct_only_delivery(self):
+        def tag(kind, ms, body):
+            ts = ms.to_bytes(4, 'big')
+            return (bytes([kind]) + len(body).to_bytes(3, 'big') + ts[1:] + ts[:1] + bytes(3)
+                    + body + (11 + len(body)).to_bytes(4, 'big'))
+
+        config = b'\1\x42\0\x2a\xff\xe1' + len(avc()).to_bytes(2, 'big') + avc()
+        header = (b'FLV\1\5\0\0\0\11' + bytes(4) + tag(9, 0, b'\x17' + bytes(4) + config)
+                  + tag(8, 0, b'\xaf\0') + tag(18, 0, bytes(60000)))
+        start = (1 << 24) - 50
+        net = FakeNet()
+        url = ROOT+'live.flv'
+        row = self.source(url)
+        for span, expected in ((0, None), (1000, 80), (100, 800)):
+            with self.subTest(span=span):
+                net.data['live.flv'] = (header + tag(9, start, b'\x17\1' + bytes(8998))
+                                        + tag(8, start, b'\xaf\1' + bytes(998))
+                                        + tag(9, start+span, b'\x27\1' + bytes(9000))
+                                        + tag(8, start+span, b'\xaf\1' + bytes(998))
+                                        + tag(9, start+2000, bytes(50000))[:-20])
+                result = probe(net, url)
+                self.assertEqual(result.get('bitrate_kbps'), expected)
+                if span != 100:
+                    self.assertEqual(classify_verdict(result, {})[2], 'low_bitrate')
+        self.assertEqual(self.verifier.record(row, result, 1), 'ok')
+        self.assertEqual(self.db.query_one('SELECT bitrate_kbps FROM sources')['bitrate_kbps'], 800)
+        builder = OutputBuilder(self.cfg, self.db)
+        items = builder._collect_items()
+        self.assertIn(url, builder.render_txt(items))
+        self.assertIn(url, builder.render_m3u(items))
+        self.assertFalse(builder._collect_media3_items())
+        self.assertFalse(Hub(self.cfg, self.db).build_subscription('flv')['channels'][0].get('routes'))
+
+    def test_empty_channel_keys_do_not_count_or_participate_in_rebuild(self):
+        row = self.activate()
+        self.cfg.channels['channels'] = ['', 'CCTV1']
+        self.db.execute('INSERT INTO lineups(channel_key,source_id,rank,updated_at) VALUES (?,?,0,?)',
+                        ('', row['id'], utcnow()))
+        self.health.rebuild_lineups()
+        self.assertTrue(self.db.query("SELECT 1 FROM lineups WHERE channel_key=''"))
+        self.assertEqual([r['id'] for r in self.health._throughput_targets()], [row['id']])
+        coverage = StatusProvider(self.cfg, self.db).api_status()['coverage']
+        self.assertEqual(coverage['total'], 1)
+        self.assertEqual([r['name'] for r in coverage['channels']], ['CCTV1'])
 
     def test_health_encodes_relative_variant_and_segment_paths(self):
         net = self.health.net
@@ -426,8 +563,6 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(safe, dict(probe_calls=[dict(status=200)]))
 
     def test_two_of_three_is_valid_for_verifier_but_not_audit(self):
-        from urllib.error import HTTPError
-
         class MissingSegment(FakeNet):
             def fetch(self, url, *args, **kwargs):
                 if url == ROOT+'b':

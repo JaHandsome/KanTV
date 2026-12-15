@@ -12,21 +12,80 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.appcompat.app.AppCompatActivity
 
-internal data class PlaybackMenuAction(val label: String, val action: () -> Unit)
+internal data class PlaybackMenuAction(
+    val label: String,
+    val opensSubmenu: Boolean = false,
+    val action: () -> Unit,
+)
 internal enum class PlaybackMenuPlacement { CENTER, BOTTOM }
+
+/** 菜单替换沿用首次打开时的焦点。只有用户取消才回焦。 */
+internal class PlaybackMenuState<T : Any>(
+    private val remove: (T) -> Unit,
+    private val restore: (T) -> Unit,
+) {
+    var root: T? = null
+        private set
+    private var previousFocus: T? = null
+    var generation = 0L
+        private set
+
+    fun show(container: T, focused: T?) {
+        val old = root
+        if (old == null) previousFocus = focused else remove(old)
+        root = container
+        generation++
+    }
+
+    fun dismiss() {
+        val old = root ?: return
+        root = null
+        previousFocus = null
+        generation++
+        remove(old)
+    }
+
+    fun select(item: PlaybackMenuAction) {
+        // 来源异步加载期间保留操作菜单，取消仍能回到原频道。
+        if (!item.opensSubmenu) dismiss()
+        item.action()
+    }
+
+    fun handleKey(keyCode: Int, move: (Int) -> Unit): Boolean {
+        if (root == null) return false
+        when (keyCode) {
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_LEFT -> {
+                val anchor = previousFocus
+                dismiss()
+                anchor?.let(restore)
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_TAB -> Unit
+            KeyEvent.KEYCODE_DPAD_UP -> move(-1)
+            KeyEvent.KEYCODE_DPAD_DOWN -> move(1)
+            else -> return false
+        }
+        return true
+    }
+}
 
 /**
  * 通用操作菜单浮层（客户端重构 2-4 起为唯一实现，原网页宿主副本已删除）。
  *
  * A 套（MainActivity 操作面板/来源选择）与 Gecko 网页宿主共用这一份实现；
- * 只创建 View-tree 浮层，从不创建 Dialog 窗口。视觉与键行为与原实现逐字一致。
+ * 只创建 View-tree 浮层，从不创建 Dialog 窗口。
  */
 internal class PlaybackMenuOverlay(
     private val activity: AppCompatActivity,
     private val host: FrameLayout,
 ) {
-    private var root: View? = null
-    val isShowing: Boolean get() = root?.isAttachedToWindow == true
+    private val state = PlaybackMenuState<View>(
+        remove = { if (it.parent === host) host.removeView(it) },
+        restore = {
+            if (it.isAttachedToWindow && it.isShown && it.isEnabled && it.isFocusable) it.requestFocus()
+        },
+    )
+    val generation: Long get() = state.generation
+    val isShowing: Boolean get() = state.root?.isAttachedToWindow == true
 
     fun show(
         heading: String,
@@ -34,12 +93,11 @@ internal class PlaybackMenuOverlay(
         actions: List<PlaybackMenuAction>,
         placement: PlaybackMenuPlacement = PlaybackMenuPlacement.CENTER,
     ) {
-        dismiss()
         val container = FrameLayout(activity).apply {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-        root = container
+        state.show(container, activity.currentFocus)
         val panel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(20), dp(24), dp(20))
@@ -50,8 +108,7 @@ internal class PlaybackMenuOverlay(
         val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val buttons = actions.map { item ->
             button(item.label) {
-                dismiss()
-                item.action()
+                if (state.root === container) state.select(item)
             }.also(rows::addView)
         }
         panel.addView(ScrollView(activity).apply { addView(rows) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -64,35 +121,29 @@ internal class PlaybackMenuOverlay(
             if (bottom) bottomMargin = dp(16)
         })
         host.addView(container, FrameLayout.LayoutParams(-1, -1))
-        panel.post { buttons.firstOrNull()?.requestFocus() }
+        panel.post {
+            if (state.root === container && isShowing) buttons.firstOrNull()?.requestFocus()
+        }
     }
 
-    fun dismiss() {
-        root?.let { if (it.parent === host) host.removeView(it) }
-        root = null
-    }
+    fun dismiss() = state.dismiss()
 
     fun handleKey(event: KeyEvent): Boolean {
         if (!isShowing || event.action != KeyEvent.ACTION_DOWN) return false
-        return when (event.keyCode) {
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_LEFT -> { dismiss(); true }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                val buttons = mutableListOf<Button>()
-                fun collect(view: View) {
-                    if (view is Button && view.isEnabled) buttons += view
-                    if (view is android.view.ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
-                }
-                root?.let(::collect)
-                val current = buttons.indexOf(activity.currentFocus)
-                val next = buttons.getOrNull(if (current < 0) 0 else current + if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)
-                next?.let {
-                    it.requestFocus()
-                    it.requestRectangleOnScreen(android.graphics.Rect(0, 0, it.width, it.height), false)
-                }
-                true
-            }
-            else -> false
+        return state.handleKey(event.keyCode, ::moveFocus)
+    }
+
+    private fun moveFocus(delta: Int) {
+        val buttons = mutableListOf<Button>()
+        fun collect(view: View) {
+            if (view is Button && view.isEnabled) buttons += view
+            if (view is android.view.ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
         }
+        state.root?.let(::collect)
+        val current = buttons.indexOf(activity.currentFocus)
+        val next = buttons.getOrNull(if (current < 0) 0 else current + delta) ?: return
+        next.requestFocus()
+        next.requestRectangleOnScreen(android.graphics.Rect(0, 0, next.width, next.height), false)
     }
 
     private fun button(label: String, action: () -> Unit) = Button(activity).apply {

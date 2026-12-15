@@ -22,6 +22,9 @@ class PublicConfigTests(unittest.TestCase):
                 self.assertTrue(any('TVBox' in line and '/live.txt' in line
                                     for line in doc.splitlines()))
                 self.assertTrue('#EXTM3U' in doc and 'M3U/TXT' not in doc)
+        official = (SERVER.parent / 'docs/OFFICIAL_WEBSITES.md').read_text(encoding='utf-8')
+        self.assertIn('M3U', official)
+        self.assertNotIn('M3U/TXT', official)
 
     def test_ci_runs_both_server_runtimes_and_diagnostic_suites(self):
         workflow = (SERVER.parent / '.github/workflows/ci.yml').read_text(encoding='utf-8')

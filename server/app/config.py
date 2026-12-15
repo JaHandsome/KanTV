@@ -64,7 +64,7 @@ DEFAULT_SETTINGS = {
         'throughput_extra_candidates': 2,  # 每频道探测 lineups 名额(3)+2 个候补
         'throughput_segments': 2,          # 每次探测取末尾 N 个分片计时
         'throughput_seg_timeout_s': 15,    # 单分片下载超时
-        'throughput_max_bytes': 8388608,   # 单分片下载上限(8MB, 覆盖 8s 高分片)
+        'throughput_max_bytes': 33554432,  # 单分片下载上限（32 MiB，覆盖 10 秒约 25 Mbps）
         'throughput_window': 3,            # 折算看最近 3 次检查
         # 窗口内 ratio>=该值(下载慢于实时)即按该样本折算, 不再取中位:
         # 一次实测"下不满"就足以判该源不能实时直播, 不允许被好样本稀释
@@ -168,6 +168,11 @@ _DOMAINS = (
     ('repos', 'repos.json', DEFAULT_REPOS),
     ('url_lists', 'url_lists.json', DEFAULT_URL_LISTS),
 )
+
+
+def throughput_max_bytes(settings):
+    default = DEFAULT_SETTINGS['health']['throughput_max_bytes']
+    return int(settings.get('health', {}).get('throughput_max_bytes', default))
 
 
 _PRIVATE_SOURCE_NETS = tuple(ipaddress.ip_network(value) for value in (

@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 
+from app.config import throughput_max_bytes
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
 from app.delivery import active_routes, media3_deliverable_route, pending_channels
 from app.manifests import best_variant, dash_track, parse_media_playlist
@@ -196,7 +197,7 @@ class HealthMonitor(object):
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
-        max_bytes = int(h.get('throughput_max_bytes', 8388608))
+        max_bytes = throughput_max_bytes(self.cfg.settings)
         ua = self.net.ua
 
         url = row['url']
@@ -278,7 +279,7 @@ class HealthMonitor(object):
         extra = int(h.get('throughput_extra_candidates', 2))
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         limit = max_lines + extra
-        channels = self.cfg.channels.get('channels') or []
+        channels = [k for k in (self.cfg.channels.get('channels') or []) if k]
         if not channels or limit <= 0:
             return []
         grouped = {}
@@ -294,7 +295,7 @@ class HealthMonitor(object):
     def _run_throughput_round(self, rnd):
         """一轮吞吐探测：选目标 -> 并发计时 -> 落 throughput_checks -> 折算 score。
 
-        带宽预算 = 每 2 探活轮一次 x 每频道 5 源 x 2 分片 x 8MB；探测异常只记
+        带宽预算 = 每 2 探活轮一次 x 每频道 5 源 x 2 分片 x 单分片下载上限；探测异常只记
         日志不杀整轮（调度 tick 粒度兜底）。返回单行汇总用的 dict。
         """
         targets = self._throughput_targets()
@@ -386,7 +387,7 @@ class HealthMonitor(object):
         """One smooth route per landing host before filling remaining slots."""
         now = utcnow()
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
-        channels = self.cfg.channels.get('channels') or []
+        channels = [k for k in (self.cfg.channels.get('channels') or []) if k]
         window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
         grouped, overflow, hosts, slow = {}, {}, {}, []
         preserve = pending_channels(self.db, channels)

@@ -600,14 +600,15 @@ class ChannelSearchPanel(
         statusText?.text = searchStatusText(query, preset, hits.size)
         val rows = resultColumn ?: return
         val focusedChannelId = if (resetScroll) null else (activity.currentFocus?.tag as? ChannelSearchHit)?.item?.channel?.id
+        // 别名和节目单可能在操作菜单打开后到达。按频道复用按钮，保留菜单的回焦目标。
+        val previous = resultButtons.associateByTo(mutableMapOf()) { (it.tag as ChannelSearchHit).item.channel.id }
         rows.removeAllViews()
         if (resetScroll) resultScroll?.scrollTo(0, 0)
         val current = host.currentChannel()
         resultButtons = hits.map { hit ->
             val row = searchResultRowText(hit, hit.item.channel.id == current?.id)
-            resultButton(row) { host.play(hit.item.channel) }.apply {
+            resultButton(previous.remove(hit.item.channel.id), row) { host.play(hit.item.channel) }.apply {
                 tag = hit
-                id = View.generateViewId()
             }.also { button -> rows.addView(button) }
         }
         // 结果行上下键显式绑定：首行/末行不会逃逸回左侧键盘。
@@ -633,8 +634,20 @@ class ChannelSearchPanel(
     private fun resultButtonFor(channelId: String): Button? =
         resultButtons.firstOrNull { (it.tag as ChannelSearchHit).item.channel.id == channelId }
 
-    private fun resultButton(row: SearchRowText, action: () -> Unit): Button = Button(activity).apply {
-        text = rowText(row, focused = false)
+    private fun resultButton(previous: Button?, row: SearchRowText, action: () -> Unit): Button {
+        val button = previous ?: newResultButton()
+        button.text = rowText(row, focused = false)
+        button.setOnClickListener { action() }
+        button.setOnFocusChangeListener { view, focused ->
+            button.text = rowText(row, focused)
+            button.setTextColor(searchRowColors(focused, row.highlight).title)
+            view.animate().scaleX(if (focused) 1.015f else 1f).scaleY(if (focused) 1.015f else 1f).setDuration(90).start()
+        }
+        return button
+    }
+
+    private fun newResultButton() = Button(activity).apply {
+        id = View.generateViewId()
         textSize = 22f
         isAllCaps = false
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -646,14 +659,6 @@ class ChannelSearchPanel(
         background = android.graphics.drawable.StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), ui.rounded(0xFF54B7F8.toInt(), 12))
             addState(intArrayOf(), ui.rounded(0x99252B34.toInt(), 12))
-        }
-        setOnClickListener { action() }
-        setOnFocusChangeListener { view, focused ->
-            val button = view as Button
-            // 获焦时按蓝底重建文字颜色，避免浅黄/浅灰副标题压在亮蓝上。
-            button.text = rowText(row, focused)
-            button.setTextColor(searchRowColors(focused, row.highlight).title)
-            view.animate().scaleX(if (focused) 1.015f else 1f).scaleY(if (focused) 1.015f else 1f).setDuration(90).start()
         }
         layoutParams = LinearLayout.LayoutParams(matchSize, ui.dp(92)).apply { setMargins(0, ui.dp(5), 0, ui.dp(5)) }
     }

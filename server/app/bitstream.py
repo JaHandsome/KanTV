@@ -455,6 +455,8 @@ def inspect_flv(data):
     if not isinstance(data, (bytes, bytearray)) or data[:3] != b'FLV':
         return None
     video = audio = dims = None
+    first_ms = last_ms = None
+    payload_bytes = last_bytes = 0
     try:
         pos = _uint(data, 5, 4) + 4
         while pos + 11 <= len(data):
@@ -462,18 +464,35 @@ def inspect_flv(data):
             if pos + 11 + size > len(data):
                 break
             payload = data[pos + 11:pos + 11 + size]
+            media = False
             if payload and kind == 9:
                 code = payload[0] & 15
                 video = {7: 'H.264', 12: 'H.265'}.get(code, 'unknown')
+                media = code not in (7, 12) or payload[1] == 1
                 if code in (7, 12) and payload[1] == 0:
                     dims = _config(payload[5:], code == 12) or dims
             elif payload and kind == 8:
                 audio = {10: 'AAC', 2: 'MP3'}.get(payload[0] >> 4, 'unknown')
+                media = audio != 'AAC' or payload[1:2] == b'\x01'
+            if media:
+                # FLV DTS is in milliseconds, with the high byte after the low 24 bits.
+                # Count only [first, last) since the last frame's duration is unknown.
+                ms = _uint(data, pos + 4, 3) | (data[pos + 7] << 24)
+                if first_ms is None or ms < first_ms:
+                    first_ms = ms
+                if last_ms is None or ms > last_ms:
+                    last_ms, last_bytes = ms, 0
+                if ms == last_ms:
+                    last_bytes += size
+                payload_bytes += size
             pos += 15 + size
     except _ERRORS:
         return None
     if audio or video:
-        return _info(video, audio, dims)
+        result = _info(video, audio, dims)
+        if first_ms is not None and last_ms > first_ms:
+            result['bitrate_kbps'] = (payload_bytes - last_bytes) * 8 // (last_ms - first_ms)
+        return result
 
 
 def fragment_info(data, init):

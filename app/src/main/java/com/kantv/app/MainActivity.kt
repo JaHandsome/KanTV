@@ -1141,10 +1141,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChannelSources(channel: ChannelEntity) {
+        val menuGeneration = sourceMenu?.generation
         val origin = screen
         scope.launch {
             val requests = withContext(Dispatchers.IO) { repository.playbackRequests(channel.id) }
             // CONTROLS：观看中从播放控制面板进入换源。
+            if (menuGeneration != sourceMenu?.generation) return@launch
             if (isFinishing || !activityStarted || origin != screen ||
                 screen !in setOf(Screen.CHANNELS, Screen.GUIDE, Screen.CONTROLS, Screen.SEARCH) ||
                 requests.isEmpty()
@@ -1168,7 +1170,7 @@ class MainActivity : AppCompatActivity() {
             listOf(
                 PlaybackMenuAction("看这个频道") { play(channel) },
                 PlaybackMenuAction("查看节目单") { showChannelGuide(channel) },
-                PlaybackMenuAction("选择播放来源") { showChannelSources(channel) },
+                PlaybackMenuAction("选择播放来源", opensSubmenu = true) { showChannelSources(channel) },
             ),
         )
     }
@@ -1428,6 +1430,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearOverlay() {
+        sourceMenu?.dismiss()
         status.visibility = View.GONE
         if (::searchPanel.isInitialized) searchPanel.hide()
         if (::browsePanel.isInitialized) browsePanel.onHidden()
