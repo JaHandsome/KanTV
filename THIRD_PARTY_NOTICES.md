@@ -8,7 +8,7 @@
 | AndroidX / Media3 | Gradle 依赖与 `app/src/main/assets/licenses/AndroidX-Media3-Apache-2.0.txt` |
 | Media3 FFmpeg 集成与 FFmpeg | `app/src/main/assets/licenses/media3-ffmpeg-notice.txt` 与 `FFmpeg-LGPL-2.1.txt`；本地 AAR 为独立第三方构建产物 |
 | GeckoView 146.0.20251217121356 / geckoview-exoplayer2 | MPL-2.0；POM 和内置 buildconfig 均对应 Mozilla revision `86bb7f6af6312ba3c0161085f854bcdff68f1a91`，完整源码为官方 Firefox 146.0.1 源包；APK 内保留完整 Gecko 第三方告知和 MPL 原文。 |
-| Kotlin、协程和其他 Android 库 | 精确解析版本与制品/POM hash 见 `third_party/apk-runtime/runtime-components.json`（103 Maven + 1 本地 AAR）；原始告知随 APK assets 保留。DataStore 外部 protobuf 4.28.2 为 BSD-3-Clause；Gecko 传递的四个 Google Play services 组件声明 Android SDK License，不能概括为 Apache。 |
+| Kotlin、协程和其他 Android 库 | 精确解析版本与制品/POM hash 见 `third_party/apk-runtime/runtime-components.json`（78 Maven + 1 本地 AAR）；原始告知随 APK assets 保留。Gecko 传递的四个 Google Play services 组件声明 Android SDK License，不能概括为 Apache。 |
 | Floating UI core 1.7.3 / DOM 1.7.4 | 原型页面外部运行时引用；MIT，完整文本见 `third_party/floating-ui/LICENSE`。不随 Android APK 打包。 |
 | Lucide 1.17.0 | 原型页面外部运行时引用；完整告知见 `third_party/lucide/LICENSE`，包含 Lucide 的 ISC、Feather 派生图标清单和 Cole Bemis 的 MIT 告知，不能只归为 ISC。不随 Android APK 打包。 |
 
@@ -20,6 +20,6 @@
 
 当前仓库直接携带的二进制为上述 Wrapper JAR 与 FFmpeg AAR，没有随仓库分发 GeckoView 或其他 Maven 依赖的二进制，也没有图片、字体二进制资源。FFmpeg 对应材料中的上游完整源码归档保留各自原版许可。
 
-APK 运行时材料已按实际 `releaseRuntimeClasspath` 整理，包含原始制品告知、精确 POM、完整 NDK r28c libc++ 告知、补充 BSD/MPL/Google SDK 许可、Gecko 对应完整源码入口和 FFmpeg 重链接后的 APK 重组合/签名说明，见 [APK 分发材料](tools/apk_distribution/README.md)。每个 APK 发行仍须绑定其精确应用源码快照、r2 包、APK 与材料 hash，并通过轻量运行时完整性门禁；本次材料准备不代表已公开 APK 或完成设备播放验收。
+APK 运行时材料已按实际 `releaseRuntimeClasspath` 整理，包含原始制品告知、精确 POM、完整 NDK r28c libc++ 告知、补充 MPL/Google SDK 许可、Gecko 对应完整源码入口和 FFmpeg 重链接后的 APK 重组合/签名说明，见 [APK 分发材料](tools/apk_distribution/README.md)。每个 APK 发行仍须绑定其精确应用源码快照、r2 包、APK 与材料 hash，并通过轻量运行时完整性门禁；本次材料准备不代表已公开 APK 或完成设备播放验收。
 
 现有许可文本和告知予以保留；项目 MIT 不对第三方组件重新授权。

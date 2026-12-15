@@ -16,8 +16,8 @@ class AppPreferences internal constructor(
     private val legacyFile: () -> File,
 ) {
     constructor(context: Context) : this(
-        { context.getSharedPreferences("viewing_state", Context.MODE_PRIVATE) },
-        { File(context.filesDir, "datastore/viewing_state.preferences_pb") },
+        context.applicationContext.let { app -> { app.getSharedPreferences("viewing_state", Context.MODE_PRIVATE) } },
+        context.applicationContext.let { app -> { File(app.filesDir, "datastore/viewing_state.preferences_pb") } },
     )
 
     suspend fun lastChannelId(): String? = withContext(Dispatchers.IO) {

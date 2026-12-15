@@ -61,6 +61,18 @@ class PublicTreeTests(unittest.TestCase):
         self.assertIn((1, 'personal-path'), violations('server/app/config.py', line))
         self.assertIn((1, 'secret-format'), violations('server/app/config.py', line))
 
+    def test_ci_workflow_only_references_tracked_repo_paths(self):
+        import re
+        root = Path(__file__).resolve().parent.parent
+        workflow = (root / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        tracked = set(
+            subprocess.check_output(['git', 'ls-files'], cwd=root, text=True).splitlines()
+        )
+        referenced = re.findall(r'\b(?:tools|server)/[A-Za-z0-9_./-]+\.(?:py|gradle|cjs|sh)\b', workflow)
+        self.assertTrue(referenced)
+        missing = [p for p in referenced if p not in tracked]
+        self.assertEqual([], missing, f'CI references untracked/ignored paths: {missing}')
+
 
 if __name__ == '__main__':
     unittest.main()

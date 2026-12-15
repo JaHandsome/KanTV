@@ -237,11 +237,13 @@ class ChannelBrowsePanel(
         if (!focusLayoutListenerArmed) {
             focusLayoutListenerArmed = true
             list.doOnNextLayout {
+                if (channelList !== list) return@doOnNextLayout
                 focusLayoutListenerArmed = false
-                if (channelList !== list || pendingChannelPosition == null) return@doOnNextLayout
+                if (pendingChannelPosition == null || list.height <= 0) return@doOnNextLayout
                 list.post {
                     if (channelList !== list) return@post
                     val latest = pendingChannelPosition ?: return@post
+                    if (list.height <= 0) return@post
                     val item = list.findViewHolderForAdapterPosition(latest)?.itemView
                     if (item == null) {
                         focusChannel(list, latest)

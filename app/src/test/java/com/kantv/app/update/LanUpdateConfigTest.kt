@@ -16,6 +16,7 @@ class LanUpdateConfigTest {
             val defaults = LanUpdateConfig.bundledDefaults(url, key)
             assertNull(LanUpdateConfig.read(defaults, 2) { error("read stale pairing") })
             assertEquals("未配置 Home NAS 更新服务", LanUpdateStatusStore.text(defaults) { error("read stale status") })
+            LanUpdateStatusStore.record(defaults, "attempted", 123L) { error("write stale status") }
             assertFalse(LanUpdateConfig.shouldReapplyBundledDefaults(true, 1, 2, endpoint, token, url, key))
         }
     }

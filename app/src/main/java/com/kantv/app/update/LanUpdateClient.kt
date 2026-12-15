@@ -108,8 +108,17 @@ object LanUpdateStatusStore {
     internal fun text(defaults: LanUpdateConfiguration?, stored: () -> String?): String =
         if (defaults == null) UNCONFIGURED else stored() ?: UNCONFIGURED
 
-    fun record(context: Context, status: String, checkedAtMs: Long = 0L) {
-        LanUpdateConfig.preferences(context).edit {
+    fun record(context: Context, status: String, checkedAtMs: Long = 0L) =
+        record(LanUpdateConfig.bundledDefaults(), status, checkedAtMs) { LanUpdateConfig.preferences(context) }
+
+    internal fun record(
+        defaults: LanUpdateConfiguration?,
+        status: String,
+        checkedAtMs: Long = 0L,
+        preferences: () -> SharedPreferences,
+    ) {
+        if (defaults == null) return
+        preferences().edit {
             putString("status", status)
             if (checkedAtMs > 0) putLong("last_check_at_ms", checkedAtMs)
         }
