@@ -2,6 +2,7 @@ package com.kantv.app.catalog
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /** 解析失败的原因。只保留固定枚举，避免把服务端原文写进日志。 */
 enum class HubParseReason {
@@ -152,6 +153,18 @@ object HubSubscriptionParser {
                         quality = row.optString("quality").trim().ifEmpty { null },
                         score = row.optInt("score", 0),
                         verifiedAt = row.optString("verified_at").trim().ifEmpty { null },
+                        media = row.optJSONObject("media")?.let { media ->
+                            HubRouteMedia(
+                                width = media.optPositiveInt("width"),
+                                height = media.optPositiveInt("height"),
+                                fps = media.optPositiveInt("fps"),
+                                bitrateKbps = media.optPositiveInt("bitrate_kbps"),
+                                videoCodec = media.opt("video_codec") as? String,
+                                hasAudio = media.opt("has_audio") as? Boolean,
+                                label = media.opt("label") as? String,
+                                verifiedAt = media.opt("verified_at") as? String,
+                            )
+                        },
                     ),
                 )
             }
@@ -160,6 +173,13 @@ object HubSubscriptionParser {
         return routes.withIndex()
             .sortedWith(compareByDescending<IndexedValue<HubRoute>> { it.value.score }.thenBy { it.index })
             .map { it.value }
+    }
+
+    private fun JSONObject.optPositiveInt(key: String): Int? {
+        val number = opt(key) as? Number ?: return null
+        val value = number.toDouble()
+        if (!value.isFinite() || value <= 0.0 || value > Int.MAX_VALUE) return null
+        return value.roundToInt().takeIf { it > 0 }
     }
 
     private fun JSONArray?.stringList(): List<String> {

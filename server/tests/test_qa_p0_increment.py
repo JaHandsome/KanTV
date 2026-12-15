@@ -39,14 +39,7 @@ class FakeNet(object):
         return st, body[:limit], ct
 
 
-def _make_ts():
-    pat = bytearray(b'\xff' * 188)
-    pat[0:4] = b'\x47\x00\x00\x50'; pat[4] = 0; pat[5] = 0
-    pat[6] = 1; pat[7] = 0xE0; pat[8] = 0x50
-    pmt = bytearray(b'\xff' * 188)
-    pmt[0:4] = b'\x47\x00\x50\x50'; pmt[4] = 0; pmt[5] = 2
-    pmt[17] = 0x1B; pmt[18] = 0xE1
-    return bytes(pat) + bytes(pmt) + (b'\x00\x00\x01\xe0' + b'\xaa' * 20) * 45
+from docker_private_sources_fixture import make_ts_video as _make_ts
 
 
 def _ossl_encrypt(plain, key, iv):

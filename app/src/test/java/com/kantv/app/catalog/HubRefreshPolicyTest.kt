@@ -1,12 +1,16 @@
 package com.kantv.app.catalog
 
+import androidx.core.content.edit
 import com.kantv.app.data.ImportSummary
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * 契约 §6 的刷新语义，以及枢纽通道的端到端决策链。
@@ -15,6 +19,8 @@ import org.junit.Test
  * schema 过高拒绝 / 304 不重建。
  */
 class HubRefreshPolicyTest {
+    @get:Rule val folder = TemporaryFolder()
+
     private val client = HubClientIdentity(client = "kantv", app = "0.1.8", device = "tcl-q10m-pro")
 
     // ---------- 纯策略 ----------
@@ -30,7 +36,7 @@ class HubRefreshPolicyTest {
         val pending = HubSubscriptionState(
             etag = "\"v2\"",
             seq = 42L,
-            payload = "{}",
+            pendingPayload = "{}",
             lastAppliedSeq = 42L,
             lastAppliedEtag = "\"v1\"",
             lastSuccessAtMs = 1_000L,
@@ -38,12 +44,12 @@ class HubRefreshPolicyTest {
         assertTrue(pending.hasPendingApply)
         assertTrue(HubRefreshPolicy.shouldApplyPending(pending, playbackActive = false))
         assertFalse(HubRefreshPolicy.shouldApplyPending(pending, playbackActive = true))
-        val applied = pending.copy(lastAppliedEtag = "\"v2\"")
+        val applied = pending.copy(appliedPayload = pending.pendingPayload, pendingPayload = null, lastAppliedEtag = "\"v2\"")
         assertFalse(HubRefreshPolicy.shouldApplyPending(applied, playbackActive = false))
     }
 
     @Test fun `refresh is hourly once attempted`() {
-        val attempted = HubSubscriptionState(lastAttemptAtMs = 10_000L, lastSuccessAtMs = 10_000L, payload = "{}")
+        val attempted = HubSubscriptionState(lastAttemptAtMs = 10_000L, lastSuccessAtMs = 10_000L, appliedPayload = "{}")
         assertFalse(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L + HubRefreshPolicy.REFRESH_INTERVAL_MS - 1))
         assertTrue(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L + HubRefreshPolicy.REFRESH_INTERVAL_MS))
         assertTrue(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L, force = true))
@@ -103,13 +109,13 @@ class HubRefreshPolicyTest {
         assertTrue(HubRefreshPolicy.shouldSeedBundledFallback(HubSubscriptionState(), hasChannels = false))
         assertFalse(
             HubRefreshPolicy.shouldSeedBundledFallback(
-                HubSubscriptionState(lastSuccessAtMs = 1L, payload = "{}"),
+                HubSubscriptionState(lastSuccessAtMs = 1L, appliedPayload = "{}"),
                 hasChannels = false,
             ),
         )
         assertEquals(
             HubCatalogSource.HUB_CACHE,
-            HubRefreshPolicy.catalogSource(HubSubscriptionState(lastSuccessAtMs = 1L, payload = "{}"), hasChannels = true),
+            HubRefreshPolicy.catalogSource(HubSubscriptionState(lastSuccessAtMs = 1L, appliedPayload = "{}"), hasChannels = true),
         )
         assertEquals(
             HubCatalogSource.BUNDLED_FALLBACK,
@@ -127,7 +133,7 @@ class HubRefreshPolicyTest {
         store.recordAttempt(2_000L)
         store.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 2_000L)
         val state = store.state()
-        assertEquals(PAYLOAD, state.payload)
+        assertEquals(PAYLOAD, state.appliedPayload)
         assertEquals(7L, state.seq)
         assertEquals(1_000L, state.lastSuccessAtMs)
         assertTrue(state.hasSuccessfulSubscription)
@@ -166,7 +172,7 @@ class HubRefreshPolicyTest {
         val outcome = coordinator(transport, sink, store).refresh(force = true, nowMs = 2_000L)
         assertEquals(HubRefreshOutcome.Failed(HubSubscriptionStatus.http(503)), outcome)
         assertTrue(sink.applied.isEmpty())
-        assertNull(store.state().payload)
+        assertNull(store.state().appliedPayload)
         assertEquals(HubSubscriptionStatus.http(503), store.state().status)
     }
 
@@ -198,7 +204,7 @@ class HubRefreshPolicyTest {
         assertEquals(2 * HubRefreshPolicy.REFRESH_INTERVAL_MS, HubRefreshPolicy.MAX_PAYLOAD_AGE_MS)
         val state = HubSubscriptionState(
             etag = "\"v1\"",
-            payload = "{}",
+            appliedPayload = "{}",
             lastAttemptAtMs = 10_000L,
             lastSuccessAtMs = 10_000L,
         )
@@ -268,7 +274,8 @@ class HubRefreshPolicyTest {
         assertTrue(sink.applied.isEmpty())
         // 别名表也不得在播放中改写
         assertTrue(aliasCache.current().isEmpty)
-        assertNull(store.state().payload)
+        assertNull(store.state().appliedPayload)
+        assertNotNull(store.state().pendingPayload)
         assertEquals(PAYLOAD, store.state().pendingPayload)
         assertTrue(store.state().hasSuccessfulSubscription)
         assertNull(coordinator.applyDeferredIfAny(nowMs = 5_500L, playbackActive = { true }))
@@ -278,7 +285,7 @@ class HubRefreshPolicyTest {
         val applied = coordinator.applyDeferredIfAny(nowMs = 6_000L)
         assertTrue(applied is HubRefreshOutcome.Applied)
         assertNull(store.state().pendingPayload)
-        assertEquals(PAYLOAD, store.state().payload)
+        assertEquals(PAYLOAD, store.state().appliedPayload)
         assertEquals(1, sink.applied.size)
         assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliasCache.current()))
     }
@@ -306,7 +313,7 @@ class HubRefreshPolicyTest {
         val before = store.state()
         assertNull(coordinator.applyDeferredIfAny(nowMs = 2_500L, playbackActive = { true }))
         assertEquals(before, store.state())
-        assertEquals(PAYLOAD, before.payload)
+        assertEquals(PAYLOAD, before.appliedPayload)
         assertEquals(updated, before.pendingPayload)
         assertEquals(1, sink.applied.size)
         assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliases.current()))
@@ -315,7 +322,7 @@ class HubRefreshPolicyTest {
 
         val applied = coordinator.applyDeferredIfAny(nowMs = 3_000L, playbackActive = { false })
         assertTrue(applied is HubRefreshOutcome.Applied)
-        assertEquals(updated, store.state().payload)
+        assertEquals(updated, store.state().appliedPayload)
         assertNull(store.state().pendingPayload)
         assertEquals("\"v2\"", store.state().lastAppliedEtag)
         assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("新别名", aliases.current()))
@@ -325,10 +332,21 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun legacyDeferredBodyIsPromotedOnceWithoutFetching() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        prefs.edit(commit = true) {
+            putString("status", HubSubscriptionStatus.SUCCESS)
+            putLong("seq", 42L)
+            putLong("last_applied_seq", 41L)
+            putLong("last_success_at_ms", 1_000L)
+            putString("payload", PAYLOAD)
+        }
+        val file = folder.root.resolve("subscription.json")
+        val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, file))
         val old = HubSubscriptionState(
-            seq = 42L, lastAppliedSeq = 41L, payload = PAYLOAD, lastSuccessAtMs = 1_000L,
+            seq = 42L, lastAppliedSeq = 41L, pendingPayload = PAYLOAD, lastSuccessAtMs = 1_000L,
+            status = HubSubscriptionStatus.SUCCESS,
         )
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence(old))
+        assertNull(HubRouteRegistry(store).subscription())
         val sink = RecordingSink()
         val transport = FakeTransport()
         val coordinator = coordinator(transport, sink, store)
@@ -339,6 +357,8 @@ class HubRefreshPolicyTest {
         assertEquals(42L, sink.applied.single().seq)
         assertEquals(42L, store.state().lastAppliedSeq)
         assertEquals(1_000L, store.state().lastSuccessAtMs)
+        assertEquals(PAYLOAD, store.appliedPayload())
+        assertNull(store.state().pendingPayload)
         assertNull(coordinator.applyDeferredIfAny(3_000L))
         assertEquals(0, transport.calls)
     }

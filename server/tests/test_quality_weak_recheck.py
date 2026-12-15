@@ -22,6 +22,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import write_test_config  # noqa: E402
+from offline_fixtures import HD_MEDIA
 from app.config import Config                     # noqa: E402
 from app.db import Database, iso_plus_hours, utcnow  # noqa: E402
 from app.verifier import Verifier                 # noqa: E402
@@ -235,7 +236,7 @@ class TestBlacklistRecheck(_Base):
         insert_source(self.db, self.STALE, key='K1', status='blacklisted',
                       score=70, last_verified=iso_plus_hours(-24 * 30))
         row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
-        verdict = self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)',
+        verdict = self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
                                       'container': 'hls', 'encryption': '',
                                       'drm': '', 'key_present': False}, 50)
         self.assertEqual(verdict, 'ok')

@@ -12,12 +12,16 @@
 """
 import html
 import json
+import re
 import time
+from collections import Counter
 
 from app import __version__
-from app.db import DELIVERABLE_PROFILES, iso_plus_hours, utcnow
+from app.db import iso_plus_hours, utcnow
+from app.delivery import active_routes
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
+from app.throughput import THROUGHPUT_REALTIME_RATIO
 
 log = get_logger('status')
 
@@ -53,6 +57,8 @@ _PAGE_TMPL = """<!DOCTYPE html>
   th, td {{ border-bottom: 1px solid #eee; padding: 6px 10px;
            font-size: 13px; text-align: left; }}
   th {{ background: #fafafa; color: #555; }}
+  .scroll {{ overflow-x: auto; }}
+  .scroll table {{ min-width: 560px; }}
   .num {{ text-align: right; }}
   .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%;
          margin-right: 8px; vertical-align: middle; }}
@@ -81,6 +87,9 @@ _PAGE_TMPL = """<!DOCTYPE html>
 {invariant_html}
 
 <div class="cards">
+  <div class="card"><div class="k">4K 频道</div><div class="v">{uhd}/{total}</div></div>
+  <div class="card"><div class="k">1080p 及以上</div><div class="v">{full_hd}/{total}</div></div>
+  <div class="card"><div class="k">画质合格频道</div><div class="v">{qualified}/{total}</div></div>
   <div class="card"><div class="k">调度心跳</div><div class="v">{scheduler_alive}</div></div>
   <div class="card"><div class="k">最近 tick</div><div class="v">{tick}</div></div>
   <div class="card"><div class="k">最近构建</div><div class="v">{build}</div></div>
@@ -90,9 +99,14 @@ _PAGE_TMPL = """<!DOCTYPE html>
 </div>
 
 <h2>频道覆盖矩阵（绿 ≥2 线路 ｜ 黄 1 线路 ｜ 红 缺失）</h2>
-<table>
-<tr><th>频道</th><th>分组</th><th class="num">有效线路</th></tr>
+<div class="scroll"><table>
+<tr><th>频道</th><th>分组</th><th>有效线路</th><th>最高分辨率</th><th>fps</th><th>kbps</th><th>最慢下载比</th></tr>
 {channel_rows}
+</table></div>
+
+<h2>仓库产出</h2>
+<table><tr><th>来源</th><th>合格线路</th><th>发现线路</th></tr>
+{repo_rows}
 </table>
 
 <h2>源状态分布</h2>
@@ -238,29 +252,51 @@ class StatusProvider(object):
                 'active_video_direct_with_drm': n_direct}
 
     def _coverage(self):
-        """每频道有效线路数（active 且 av=video 且 profile ∈ DELIVERABLE_PROFILES）+ 色标。
-
-        P0 R3：加 profile 过滤（引用常量集，不内联字符串）——否则 need-key/
-        unsupported-drm 源被算作有效线路，频道呈现"有线路但播不了"的假绿。
-        """
-        marks = ','.join('?' * len(DELIVERABLE_PROFILES))
-        rows = self.db.query(
-            "SELECT channel_key AS k, COUNT(*) AS c FROM sources "
-            "WHERE status='active' AND av LIKE 'video%%' AND channel_key != '' "
-            "AND profile IN (%s) GROUP BY channel_key" % marks, DELIVERABLE_PROFILES)
-        lines = {r['k']: int(r['c']) for r in rows}
         with self.cfg.lock:
             ch = self.cfg.channels
+            window = self.cfg.settings['health'].get('throughput_window', 3)
+            limit = min(THROUGHPUT_REALTIME_RATIO, self.cfg.settings.get(
+                'quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO))
+        lines, best, qualified = {}, {}, set()
+
+        def resolution(row):
+            return (row['quality_label'] == '4K',
+                    (row['width'] or 0) * (row['height'] or 0))
+
+        for row in active_routes(self.db, ch.get('channels'), window):
+            if row['quality_tier'] in ('slow', 'pending', 'rejected') or max(row['ratios'], default=0) >= limit:
+                continue
+            key = row['channel_key']
+            lines[key] = lines.get(key, 0) + 1
+            if row['quality_tier'] != 'qualified':
+                continue
+            qualified.add(row['id'])
+            if key not in best or resolution(row) > resolution(best[key]):
+                best[key] = {k: row[k] for k in ('width', 'height', 'fps', 'bitrate_kbps', 'quality_label')}
+                best[key]['ratio'] = max(row['ratios'], default=None)
+        repos = {}
+        for item in self.db.query('SELECT origin,source_id FROM source_origins'):
+            origin = item['origin']
+            if not re.fullmatch(r'(?:jsdelivr|ghproxy):[\w.-]+/[\w.-]+@[\w.-]+|urllist:[\w.-]+', origin):
+                continue
+            stats = repos.setdefault(origin, {'origin': origin, 'total': 0, 'qualified': 0})
+            stats['total'] += 1
+            stats['qualified'] += int(item['source_id'] in qualified)
         groups = ch.get('channel_groups') or {}
         channels = []
         for key in ch.get('channels') or []:
             n = lines.get(key, 0)
             color = _COLOR_OK if n >= 2 else (_COLOR_WARN if n == 1 else _COLOR_BAD)
             channels.append({'name': key, 'group': groups.get(key) or '卫视',
-                             'lines': n, 'color': color})
+                             'lines': n, 'color': color, **best.get(key, {})})
         ok_n = sum(1 for c in channels if c['color'] == _COLOR_OK)
         warn_n = sum(1 for c in channels if c['color'] == _COLOR_WARN)
-        return {'total': len(channels), 'ok': ok_n, 'partial': warn_n,
+        labels = Counter(b['quality_label'] for b in best.values())
+        return {'4K': labels['4K'],
+                '1080p_plus': labels['4K'] + labels['1080p'],
+                'qualified': len(best),
+                'repositories': sorted(repos.values(), key=lambda r: (-r['qualified'], r['origin'])),
+                'total': len(channels), 'ok': ok_n, 'partial': warn_n,
                 'missing': len(channels) - ok_n - warn_n, 'channels': channels}
 
     def _url_key_rebuild(self):
@@ -333,11 +369,18 @@ class StatusProvider(object):
         alive_style = '' if alive is True else ' class="unhealthy"'
         rate = snap['probe_alive_rate_24h']
         rate_s = '--' if rate is None else '%.1f%%' % (rate * 100)
-        channel_rows = '\n'.join(
-            '<tr><td><span class="dot" style="background:%s"></span>%s</td>'
-            '<td>%s</td><td class="num">%d</td></tr>'
-            % (_COLOR_CSS[c['color']], esc(c['name']), esc(c['group']), c['lines'])
-            for c in cov['channels'])
+        channel_rows = []
+        for c in cov['channels']:
+            size = f"{c['width']}×{c['height']}" if c.get('width') and c.get('height') else '—'
+            ratio = '—' if c.get('ratio') is None else "%.2f" % c['ratio']
+            channel_rows.append(
+                '<tr><td><span class="dot" style="background:%s"></span>%s</td>'
+                '<td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'
+                % (_COLOR_CSS[c['color']], esc(c['name']), esc(c['group']), c['lines'],
+                   size, c.get('fps') or '—', c.get('bitrate_kbps') or '—', ratio))
+        repo_rows = ''.join('<tr><td>%s</td><td>%d</td><td>%d</td></tr>' %
+                            (esc(r['origin']), r['qualified'], r['total'])
+                            for r in cov['repositories'])
         task_rows = '\n'.join(
             '<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'
             % (esc(t.get('ts', '')), esc(t.get('task', '')),
@@ -375,4 +418,5 @@ class StatusProvider(object):
             n_collision_orphan=src.get('collision-orphan', 0),
             n_drm=src.get('drm', 0), n_other=src.get('other', 0),
             invariant_html=invariant_html,
-            channel_rows=channel_rows, task_rows=task_rows)
+            uhd=cov['4K'], full_hd=cov['1080p_plus'], qualified=cov['qualified'], repo_rows=repo_rows,
+            channel_rows=''.join(channel_rows), task_rows=task_rows)

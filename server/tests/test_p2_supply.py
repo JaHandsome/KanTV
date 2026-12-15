@@ -50,8 +50,8 @@ class TestAliasExpansion(unittest.TestCase):
             'TVB新闻': '无线新闻',
             'cctv5+': 'CCTV5+',
             'cctv13': 'CCTV13',
-            'TBVJ2': 'J2',
-            'TVBJ2': 'J2',
+            'TBVJ2': '',
+            'TVBJ2': '',
             '广东体育频道': '广东体育',
             '珠江台': '广东珠江',
         }
@@ -72,7 +72,7 @@ class TestAliasExpansion(unittest.TestCase):
 
     def test_longtail_still_unmatched(self):
         """白名单外长尾频道不得被误认领（守卫过度匹配）。"""
-        for name in ('CHC家庭影院', '猫和老鼠', '山西卫视', '五星体育'):
+        for name in ('CHC家庭影院', '猫和老鼠', 'J2', '五星体育'):
             self.assertEqual(self.parser.normalize_channel(name), '', name)
 
 

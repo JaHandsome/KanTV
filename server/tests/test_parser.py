@@ -118,7 +118,7 @@ class TestQualitySuffixCleaning(unittest.TestCase):
         self.assertEqual(self.p.normalize_channel('明珠台[1920*1080]'), 'TVB明珠台')
         self.assertEqual(self.p.normalize_channel('东森电影[1920*1080]'), '东森电影')
         self.assertEqual(self.p.normalize_channel('无线新闻[1920*1080]'), '无线新闻')
-        self.assertEqual(self.p.normalize_channel('J2[1920*1080]'), 'J2')
+        self.assertEqual(self.p.normalize_channel('J2[1920*1080]'), '')
 
     def test_paren_and_tail(self):
         self.assertEqual(self.p.normalize_channel('凤凰中文 (720p)'), '凤凰中文台')

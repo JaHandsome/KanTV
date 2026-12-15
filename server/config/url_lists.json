@@ -34,7 +34,7 @@
       "id": "hk-iptv-auto",
       "name": "sammy0101/hk-iptv-auto 香港专项（每日 ffprobe 真机验证）",
       "url": "https://cdn.jsdelivr.net/gh/sammy0101/hk-iptv-auto@main/hk_live.m3u",
-      "enabled": true,
+      "enabled": false,
       "format": "auto",
       "user_agent": null,
       "refresh_minutes": 360,

@@ -32,7 +32,7 @@ class HubSubscriptionStoreTest {
     @Test fun unchangedPayloadIsRestoredIfMissingAndNullDeletesIt() {
         val payload = File(temporaryFolder.root, "subscription.json")
         val persistence = SharedPreferencesHubSubscriptionPersistence(FakeSharedPreferences(), payload)
-        val state = HubSubscriptionState(payload = LEGACY_PAYLOAD)
+        val state = HubSubscriptionState(appliedPayload = LEGACY_PAYLOAD)
         persistence.write(state)
         assertTrue(payload.delete())
         persistence.write(state)
@@ -40,7 +40,7 @@ class HubSubscriptionStoreTest {
         payload.writeText("{}")
         persistence.write(state)
         assertEquals(LEGACY_PAYLOAD, payload.readText())
-        persistence.write(state.copy(payload = null))
+        persistence.write(state.copy(appliedPayload = null))
         assertFalse(payload.exists())
     }
 
@@ -53,11 +53,13 @@ class HubSubscriptionStoreTest {
         val payload = File(temporaryFolder.root, "subscription.json")
         val blocked = temporaryFolder.newFolder("subscription.json.tmp")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payload))
-        assertEquals(LEGACY_PAYLOAD, store.state().payload)
+        assertEquals(LEGACY_PAYLOAD, store.state().appliedPayload)
+        assertEquals(LEGACY_PAYLOAD, prefs.getString("payload", null))
+        store.recordAttempt(25L)
         assertEquals(LEGACY_PAYLOAD, prefs.getString("payload", null))
         assertFalse(payload.exists())
         assertTrue(blocked.delete())
-        assertEquals(LEGACY_PAYLOAD, store.state().payload)
+        assertEquals(LEGACY_PAYLOAD, store.state().appliedPayload)
         assertEquals(LEGACY_PAYLOAD, payload.readText())
         assertFalse(prefs.contains("payload"))
     }
@@ -70,6 +72,12 @@ class HubSubscriptionStoreTest {
         temporaryFolder.newFolder("subscription.json.tmp")
         assertThrows(java.io.IOException::class.java) {
             store.recordSuccess("{}", "new", 10L, 200L, applied = true)
+        }
+        assertEquals(previous, store.state())
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+        temporaryFolder.newFolder("hub_subscription_pending_payload.json.tmp")
+        assertThrows(java.io.IOException::class.java) {
+            store.recordSuccess("{}", "new", 10L, 200L, applied = false)
         }
         assertEquals(previous, store.state())
         assertEquals(LEGACY_PAYLOAD, payload.readText())
@@ -122,7 +130,7 @@ class HubSubscriptionStoreTest {
         store.recordSuccess(LEGACY_PAYLOAD, "v1", 9L, 100L, applied = true)
         val deferred = store.recordSuccess("{}", "v1", 9L, 200L, applied = false)
         assertTrue(deferred.hasPendingApply)
-        assertEquals(LEGACY_PAYLOAD, deferred.payload)
+        assertEquals(LEGACY_PAYLOAD, deferred.appliedPayload)
         assertEquals("{}", deferred.pendingPayload)
     }
 
@@ -131,7 +139,7 @@ class HubSubscriptionStoreTest {
         val payload = temporaryFolder.newFolder("subscription.json")
         val persistence = SharedPreferencesHubSubscriptionPersistence(prefs, payload)
         assertThrows(java.io.IOException::class.java) {
-            persistence.write(HubSubscriptionState(seq = 1L, payload = "{}"))
+            persistence.write(HubSubscriptionState(seq = 1L, appliedPayload = "{}"))
         }
         assertTrue(payload.isDirectory)
         assertTrue(prefs.all.isEmpty())
@@ -153,7 +161,7 @@ class HubSubscriptionStoreTest {
 
         val state = SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile).read()!!
 
-        assertEquals(LEGACY_PAYLOAD, state.payload)
+        assertEquals(LEGACY_PAYLOAD, state.appliedPayload)
         assertEquals("\"v24\"", state.etag)
         assertEquals(9L, state.seq)
         assertTrue(state.hasSuccessfulSubscription)
@@ -195,7 +203,7 @@ class HubSubscriptionStoreTest {
 
         val state = SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile).read()!!
 
-        assertEquals("""{"hub_schema":1,"seq":10}""", state.payload)
+        assertEquals("""{"hub_schema":1,"seq":10}""", state.appliedPayload)
         assertEquals("""{"hub_schema":1,"seq":10}""", payloadFile.readText(Charsets.UTF_8))
         assertFalse(prefs.contains("payload"))
     }
@@ -207,7 +215,7 @@ class HubSubscriptionStoreTest {
         val writer = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
 
         reader.recordSuccess(LEGACY_PAYLOAD, "\"v24\"", seq = 9L, nowMs = 1_000L, applied = true)
-        assertEquals(LEGACY_PAYLOAD, reader.state().payload)
+        assertEquals(LEGACY_PAYLOAD, reader.state().appliedPayload)
 
         val refreshedPayload = """
             {"hub_schema":1,"seq":10,"generated_at":"2026-08-01T01:00:00+08:00","channels":[]}
@@ -215,7 +223,7 @@ class HubSubscriptionStoreTest {
         writer.recordSuccess(refreshedPayload, "\"v25\"", seq = 10L, nowMs = 2_000L, applied = true)
 
         val reread = reader.state()
-        assertEquals("reader must observe the payload written by the writer instance", refreshedPayload, reread.payload)
+        assertEquals("reader must observe the payload written by the writer instance", refreshedPayload, reread.appliedPayload)
         assertEquals(10L, reread.seq)
         assertEquals(refreshedPayload, payloadFile.readText(Charsets.UTF_8))
     }

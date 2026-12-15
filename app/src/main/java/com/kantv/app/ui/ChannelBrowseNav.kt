@@ -19,7 +19,7 @@ object ChannelBrowseNav {
     const val LONG_PRESS_REPEAT_COUNT = 4
 
     /** 浏览相关页（与 MainActivity.Screen 中的浏览页一一对应）。 */
-    enum class Page { GROUPS, CHANNELS, GUIDE }
+    enum class Page { GROUPS, CHANNELS, GUIDE, SEARCH }
 
     /** 方向键/返回键的语义化输入。 */
     enum class Key { UP, DOWN, LEFT, RIGHT, BACK }
@@ -34,6 +34,7 @@ object ChannelBrowseNav {
         PLAY,
         SHOW_ACTIONS,
         OPEN_FOCUSED_GROUP,
+        OPEN_SEARCH,
         RETREAT,
         DISMISS,
         CONSUME,
@@ -41,7 +42,7 @@ object ChannelBrowseNav {
     }
 
     /** 页回退链的落点。 */
-    enum class Retreat { BROWSE_GROUPS, BROWSE_CHANNELS, DISMISS }
+    enum class Retreat { BROWSE_GROUPS, BROWSE_CHANNELS, DISMISS, LEAVE_SEARCH }
 
     /** 打开浏览的落点：当前频道存在 → 其所在组的 CHANNELS；否则 → GROUPS。 */
     sealed interface Landing {
@@ -70,25 +71,30 @@ object ChannelBrowseNav {
         repeatCount: Int = 0,
         focusIsChannel: Boolean = false,
         focusIsGroup: Boolean = false,
+        focusIsSearch: Boolean = false,
     ): Decision = when (key) {
         Key.UP, Key.DOWN ->
-            if (page == Page.GUIDE) Decision.PASS_THROUGH else Decision.MOVE_FOCUS
+            if (page == Page.GUIDE || page == Page.SEARCH) Decision.PASS_THROUGH else Decision.MOVE_FOCUS
         Key.RIGHT -> when (page) {
             Page.CHANNELS -> when {
                 !focusIsChannel -> Decision.CONSUME
                 isLongPress(repeatCount) -> Decision.SHOW_ACTIONS
                 else -> Decision.PLAY
             }
-            Page.GROUPS -> if (focusIsGroup) Decision.OPEN_FOCUSED_GROUP else Decision.CONSUME
-            Page.GUIDE -> Decision.PASS_THROUGH
+            Page.GROUPS -> when {
+                focusIsSearch -> Decision.OPEN_SEARCH
+                focusIsGroup -> Decision.OPEN_FOCUSED_GROUP
+                else -> Decision.CONSUME
+            }
+            Page.GUIDE, Page.SEARCH -> Decision.PASS_THROUGH
         }
         Key.LEFT -> when (page) {
             Page.CHANNELS -> Decision.RETREAT
             Page.GROUPS -> Decision.DISMISS
-            Page.GUIDE -> Decision.PASS_THROUGH
+            Page.GUIDE, Page.SEARCH -> Decision.PASS_THROUGH
         }
         Key.BACK -> when (page) {
-            Page.CHANNELS, Page.GUIDE -> Decision.RETREAT
+            Page.CHANNELS, Page.GUIDE, Page.SEARCH -> Decision.RETREAT
             Page.GROUPS -> Decision.DISMISS
         }
     }
@@ -98,6 +104,8 @@ object ChannelBrowseNav {
         Page.GROUPS -> Retreat.DISMISS
         Page.CHANNELS -> Retreat.BROWSE_GROUPS
         Page.GUIDE -> Retreat.BROWSE_CHANNELS
+        // 搜索页由宿主决定回到哪个来源页（GROUPS 或全屏）。
+        Page.SEARCH -> Retreat.LEAVE_SEARCH
     }
 
     /** 打开浏览落点：有当前频道进其组的 CHANNELS，否则从 GROUPS 开始。 */

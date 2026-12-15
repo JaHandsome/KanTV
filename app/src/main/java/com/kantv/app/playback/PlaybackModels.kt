@@ -13,6 +13,18 @@ data class DrmRequest(
     val keyResponseJson: String,
 )
 
+enum class RouteSourceKind {
+    OFFICIAL_WEB, HUB, M3U;
+
+    companion object {
+        fun forSource(uri: String, fromHub: Boolean): RouteSourceKind = when {
+            SupportedWebLivePage.from(uri) != null || uri in OfficialWebChannelCatalog.retiredOfficialUrls -> OFFICIAL_WEB
+            fromHub -> HUB
+            else -> M3U
+        }
+    }
+}
+
 data class PlaybackRequest(
     val channelId: String,
     val uri: String,
@@ -32,6 +44,8 @@ data class PlaybackRequest(
      * 字段不参与任何重排。
      */
     val quality: Int = SourceQuality.NONE,
+    val mediaLabel: String? = null,
+    val routeSourceKind: RouteSourceKind = RouteSourceKind.forSource(uri, fromHub = hubRoute != null),
 )
 
 data class PlaybackCompatibility(

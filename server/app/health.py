@@ -1,76 +1,31 @@
-# -*- coding: utf-8 -*-
-"""HealthMonitor：源健康监控与容灾（P0-3）。
-
-- 轻量探活：首字节探测（limit=512, timeout=8s），#EXTM3U/FLV 头或 HTTP 200 有 body 即存活；
-- 状态机（ARCHITECTURE §7.3）：
-    active --连续2次失败--> flaky --累计3次失败--> dead（下线，移出线路）
-    flaky/dead --连续2次成功--> active（自动回归）
-  每次跃迁写 health_events；每次探测写 health_checks；
-- dead 源每 N 轮（默认 4x30min）低频复探，恢复通道保留；
-- rebuild_lineups：每频道取 active 且 av=video 按 score DESC 的 top max_lines 写 lineups。
-- v10（分片吞吐纳入线路评分）：每 8 个探活轮对每频道 lineups 名额 + 候补的 hls 源
-  做分片计时探测（下载耗时/分片时长 = ratio，>1 即"分片下不满"），
-  按最近 window 次把吞吐折算进 sources.score 本身：窗口内出现过 ratio>=1 的样本
-  即按该样本折算，否则取中位（见 throughput.throughput_window_factor）
-  （hub payload 与 App 选线都按 score 降序，必须落到 score 上才会生效）。
-"""
+"""Tiered liveness probes and throughput-aware Media3 lineup selection."""
+import hashlib
+import xml.etree.ElementTree as ET
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 
-from app.db import utcnow
-from app.logutil import get_logger, redact_exc, redact_url
+from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
+from app.delivery import active_routes, media3_deliverable_route, pending_channels
+from app.manifests import best_variant, dash_track, parse_media_playlist
+from app.urlkey import host
+from app.logutil import get_logger, redact_exc
 from app.net import NetBodyLimitError
-from app.throughput import (THROUGHPUT_FAIL_RATIO, THROUGHPUT_REALTIME_RATIO,
+from app.throughput import (THROUGHPUT_REALTIME_RATIO,
                             is_transport_reason, throughput_window_factor)
 
 log = get_logger('health')
 
 
-def _fetch_playlist(net, url, ua):
+def _fetch_playlist(net, url, ua, limit=393216):
     """沿用 NetClient 最终 URL；兼容仅实现 fetch 的离线桩。"""
     fetch_ex = getattr(net, 'fetch_ex', None)
     if fetch_ex is not None:
-        status, body, ct, final = fetch_ex(url, ua=ua, limit=393216)
+        status, body, ct, final = fetch_ex(url, ua=ua, limit=limit)
         return status, body, ct, final or url
-    status, body, ct = net.fetch(url, ua=ua, limit=393216)
+    status, body, ct = net.fetch(url, ua=ua, limit=limit)
     return status, body, ct, url
-
-
-def _parse_media_playlist(text):
-    """解析媒体清单：返回 (extinf_ms 列表, target_ms, 分片 URI 列表)。
-
-    仅取 #EXTINF 与其后第一条非注释行（分片 URI）；EXTINF 缺失的分片
-    对应位置为 None（由调用方用 TARGETDURATION 兜底）。解析写法参考
-    verifier.probe_m3u8（相对 URI 用 urljoin 于调用方解析），但本函数只
-    解析不计时不判分 —— 吞吐判定是 health 域自己的语义。
-    """
-    extinf_ms = []
-    target_ms = None
-    uris = []
-    pending = None          # 已读到 EXTINF、待挂到下一个 URI
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith('#EXT-X-TARGETDURATION'):
-            try:
-                target_ms = int(round(float(line.split(':', 1)[1]) * 1000))
-            except (IndexError, ValueError):
-                target_ms = None
-        elif line.startswith('#EXTINF'):
-            try:
-                pending = int(round(float(line.split(':', 1)[1].split(',', 1)[0]) * 1000))
-            except (IndexError, ValueError):
-                pending = None
-        elif line.startswith('#'):
-            continue
-        else:
-            uris.append(line)
-            extinf_ms.append(pending)
-            pending = None
-    return extinf_ms, target_ms, uris
 
 
 class HealthMonitor(object):
@@ -93,9 +48,24 @@ class HealthMonitor(object):
         limit = int(h.get('probe_read_limit', 512))
         t0 = time.monotonic()
         try:
-            st, data, ct = self.net.fetch(url, ua=ua, limit=limit)
+            st, data, ct, cur = _fetch_playlist(self.net, url, ua, limit)
+            if data.startswith(b'#EXTM3U'):
+                for depth in range(4):
+                    if len(data) >= limit and limit < 393216:
+                        st, data, ct, cur = _fetch_playlist(self.net, cur, ua)
+                    text = data.decode('utf-8', 'ignore')
+                    if not text.startswith('#EXTM3U') or '#EXT-X-ENDLIST' in text:
+                        return False, int((time.monotonic() - t0) * 1000), '非直播'
+                    if '#EXT-X-STREAM-INF' not in text:
+                        valid = bool(parse_media_playlist(text)[2])
+                        return valid, int((time.monotonic() - t0) * 1000), '' if valid else '无分片'
+                    selected = best_variant(text)
+                    if not selected or depth == 3:
+                        return False, int((time.monotonic() - t0) * 1000), '无可用变体'
+                    limit = 393216
+                    st, data, ct, cur = _fetch_playlist(self.net, urljoin(cur, selected['uri']), ua)
             latency = int((time.monotonic() - t0) * 1000)
-            if data.startswith(b'#EXTM3U') or data[:3] == b'FLV':
+            if data[:3] == b'FLV':
                 return True, latency, ''
             if st == 200 and len(data) > 0:
                 head = data[:512].lower()
@@ -140,15 +110,15 @@ class HealthMonitor(object):
             fail_streak = 0
             if status in ('flaky', 'dead') and ok_streak >= recover_at:
                 conn.execute(
-                    "UPDATE sources SET status='active', ok_streak=?, fail_streak=0 WHERE id=?",
+                    "UPDATE sources SET status='active', dead_since=NULL, dead_backoff_until=NULL, ok_streak=?, fail_streak=0 WHERE id=?",
                     (ok_streak, sid))
                 conn.execute(
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'online', '连续%d次探活恢复' % ok_streak))
-                log.info('源 #%s %s -> active (%s)', sid, status, redact_url(source['url']))
+                log.info('源 #%s %s -> active', sid, status)
             else:
                 conn.execute(
-                    'UPDATE sources SET ok_streak=?, fail_streak=0 WHERE id=?', (ok_streak, sid))
+                    'UPDATE sources SET ok_streak=?, fail_streak=0, dead_backoff_until=NULL WHERE id=?', (ok_streak, sid))
         else:
             fail_streak += 1
             ok_streak = 0
@@ -159,15 +129,21 @@ class HealthMonitor(object):
                 conn.execute(
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'flaky', '连续%d次探活失败' % fail_streak))
-                log.info('源 #%s active -> flaky (%s)', sid, redact_url(source['url']))
-            elif fail_streak >= dead_at and status != 'dead':
+                log.info('源 #%s active -> flaky', sid)
+            elif status == 'dead':
+                hours = 24 if fail_streak <= dead_at + 1 else 72
+                conn.execute('UPDATE sources SET fail_streak=?, ok_streak=0, '
+                             'dead_since=COALESCE(dead_since,?), dead_backoff_until=? WHERE id=?',
+                             (fail_streak, now, iso_plus_hours(hours), sid))
+            elif fail_streak >= dead_at:
                 conn.execute(
-                    "UPDATE sources SET status='dead', fail_streak=?, ok_streak=0 WHERE id=?",
-                    (fail_streak, sid))
+                    "UPDATE sources SET status='dead', fail_streak=?, ok_streak=0, "
+                    "dead_since=?, dead_backoff_until=? WHERE id=?",
+                    (fail_streak, now, iso_plus_hours(6), sid))
                 conn.execute(
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'offline', '连续%d次探活失败' % fail_streak))
-                log.info('源 #%s %s -> dead, 下线 (%s)', sid, status, redact_url(source['url']))
+                log.info('源 #%s %s -> dead, 下线', sid, status)
             else:
                 conn.execute(
                     'UPDATE sources SET fail_streak=?, ok_streak=0 WHERE id=?', (fail_streak, sid))
@@ -213,58 +189,40 @@ class HealthMonitor(object):
 
     # ---------- 分片吞吐探测（v10） ----------
     def probe_throughput(self, row):
-        """分片计时探测：返回 (ok, ratio, seg_duration_ms, download_ms, reason)。
-
-        ratio = 各被测分片 download_ms/EXTINF_ms 的中位（>1 即"分片下不满，直播
-        必然累积卡顿"）；EXTINF 缺失用 #EXT-X-TARGETDURATION 兜底；全部失败
-        ok=0、ratio=None。master 清单跟随第一个变体（最多 2 层，urljoin 相对
-        解析）；AES 加密分片不解密，只计时下载量。
-        仅探测 container=='hls' 的源，其余返回 ok=0、reason='skip-non-hls'
-        （不写库，由调用方在 SQL 层过滤，这里只做防御）。
-        """
+        """Time complete HLS or DASH segments, retaining the worst ratio."""
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
         max_bytes = int(h.get('throughput_max_bytes', 8388608))
         ua = self.net.ua
 
-        if (row.get('container') or '') != 'hls':
-            return 0, None, None, None, 'skip-non-hls'
         url = row['url']
-
-        # master 跟随：取每层首个变体（与 verifier 同写法，最多 2 层）
+        container = row.get('container') or infer_container_from_url(url)
+        target_ms = None
         try:
-            _st, pl, _ct, cur = _fetch_playlist(self.net, url, ua)
-            for _depth in range(2):
-                if b'#EXT-X-STREAM-INF' not in pl:
-                    break
-                lines = [l.strip() for l in pl.decode('utf-8', 'ignore').splitlines()
-                         if l.strip()]
-                sel_uri = None
-                for i, l in enumerate(lines):
-                    if not l.startswith('#EXT-X-STREAM-INF'):
-                        continue
-                    for x in lines[i + 1:]:
-                        if x.startswith('#EXT-X-STREAM-INF'):
-                            break
-                        if not x.startswith('#'):
-                            sel_uri = x
-                            break
-                    if sel_uri:
+            if container == 'dash':
+                _, pl, _, cur = _fetch_playlist(self.net, url, ua, 4 << 20)
+                track = dash_track(ET.fromstring(pl), cur, count=n_segs)
+                picked = track['segments'] if track else []
+            elif container in ('hls', 'm3u8', 'ts'):
+                _, pl, _, cur = _fetch_playlist(self.net, url, ua)
+                for _ in range(3):
+                    if b'#EXT-X-STREAM-INF' not in pl:
                         break
-                if not sel_uri:
-                    return 0, None, None, None, 'master无变体'
-                cur = urljoin(cur, sel_uri)
-                _st, pl, _ct, cur = _fetch_playlist(self.net, cur, ua)
-        except Exception as e:  # noqa: BLE001 - 清单拉取失败=探测失败
-            return 0, None, None, None, type(e).__name__
-
-        extinf_ms, target_ms, uris = _parse_media_playlist(pl.decode('utf-8', 'ignore'))
-        if not uris:
+                    selected = best_variant(pl.decode('utf-8', 'ignore'))
+                    if not selected:
+                        return 0, None, None, None, 'master无变体'
+                    _, pl, _, cur = _fetch_playlist(self.net, urljoin(cur, selected['uri']), ua)
+                if not pl.startswith(b'#EXTM3U') or b'#EXT-X-ENDLIST' in pl or b'#EXT-X-STREAM-INF' in pl:
+                    return 0, None, None, None, '非直播'
+                extinf_ms, target_ms, uris = parse_media_playlist(pl.decode('utf-8', 'ignore'))
+                picked = list(zip(uris, extinf_ms))[-n_segs:]
+            else:
+                return 0, None, None, None, 'skip-non-hls'
+        except Exception as exc:
+            return 0, None, None, None, type(exc).__name__
+        if not picked:
             return 0, None, None, None, '媒体列表无分片'
-
-        # 取末尾 N 个分片（直播窗口末尾 = 最新分片，与播放器实际消费位置一致）
-        picked = list(zip(uris, extinf_ms))[-n_segs:]
         ratios = []
         durations = []
         download_total = 0
@@ -294,7 +252,7 @@ class HealthMonitor(object):
                     last_err = '空分片'
                     continue
                 ok = 1
-                if dur_ms:
+                if dur_ms and dur_ms > 0:
                     ratios.append(float(dl_ms) / float(dur_ms))
                     durations.append(dur_ms)
                 last_err = ''
@@ -304,57 +262,41 @@ class HealthMonitor(object):
                 continue
         if not ok:
             return 0, None, None, download_total, last_err or '全部分片失败'
-        ratio = statistics.median(ratios) if ratios else None
+        if len(ratios) != len(picked):
+            return 0, None, None, download_total, last_err or '不完整分片'
+        ratio = max(ratios)
         seg_duration = int(statistics.median(durations)) if durations else target_ms
         return 1, ratio, seg_duration, download_total, ''
 
     def _throughput_targets(self):
-        """每频道取 active+video+hls 按 score DESC 前 (lineups 名额+候补) 名的探测目标。
-
-        一次取回再按频道截断。返回顺序跟 channels 清单（重复键只留第一次），
-        与逐频道 LIMIT 后按清单拼接一致。limit<=0 不取目标。
-        探测只用 id/url/container，不读 drm_key 等其余列。
-        """
+        """Include the actual lineup first, then the highest scoring alternates."""
         h = self.cfg.settings['health']
         extra = int(h.get('throughput_extra_candidates', 2))
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         limit = max_lines + extra
         channels = self.cfg.channels.get('channels') or []
+        if not channels or limit <= 0:
+            return []
         grouped = {}
-        if channels and limit > 0:
-            unique = list(dict.fromkeys(channels))
-            marks = ','.join('?' * len(unique))
-            rows = self.db.query(
-                'SELECT id, channel_key, url, container FROM sources '
-                'WHERE channel_key IN (%s) '
-                "AND status='active' AND av LIKE 'video%%' AND container='hls' "
-                'ORDER BY channel_key, score DESC, id ASC' % marks,
-                tuple(unique))
-            for r in rows:
-                bucket = grouped.setdefault(r['channel_key'], [])
-                if len(bucket) < limit:
-                    bucket.append(r)
+        for row in active_routes(self.db, channels):
+            grouped.setdefault(row['channel_key'], []).append(row)
         targets = []
-        seen = set()
-        for key in channels:
-            for r in grouped.get(key, ()):
-                if r['id'] in seen:
-                    continue
-                seen.add(r['id'])
-                targets.append(r)
+        for key in dict.fromkeys(channels):
+            rows = grouped.get(key, [])
+            rows.sort(key=lambda r: r['rank'] is None)
+            targets.extend(rows[:limit])
         return targets
 
     def _run_throughput_round(self, rnd):
         """一轮吞吐探测：选目标 -> 并发计时 -> 落 throughput_checks -> 折算 score。
 
-        带宽预算 = 每 8 探活轮一次 x 每频道 5 源 x 2 分片 x 8MB；探测异常只记
+        带宽预算 = 每 2 探活轮一次 x 每频道 5 源 x 2 分片 x 8MB；探测异常只记
         日志不杀整轮（调度 tick 粒度兜底）。返回单行汇总用的 dict。
         """
         targets = self._throughput_targets()
         if not targets:
             return {'probed': 0}
         concurrency = int(self.cfg.settings['limits']['net_concurrency'])
-        ua = self.net.ua
         ok_count = 0
         fail_count = 0
         results = []
@@ -394,7 +336,7 @@ class HealthMonitor(object):
         对每个有吞吐记录的源：取最近 window 次检查，ok=0 的失败检查按 2.0 罚分
         计入（"下不动"按比"下得慢"更重处理，与全部失败 ratio=NULL 的入库语义
         区分开 —— NULL 不入窗口，由调用方显式给罚分值）；窗口 ratio 序列 ->
-        throughput_window_factor 折算 -> 新 score = round(base_score x factor, 1)。
+        throughput_window_factor 折算 -> 新 score = round(base_score x factor)。
         base_score 是 v10 迁移时从 score 快照的"纯净基线"（防复利漂移），
         为 NULL（迁移后新入库源）时用当前 score 并顺手回填。
         只在 score 实际变化时 UPDATE，避免每轮无意义写放大。
@@ -406,67 +348,71 @@ class HealthMonitor(object):
         window = max(1, int(h.get('throughput_window', 3)))
         realtime = float(h.get('throughput_realtime_ratio',
                                THROUGHPUT_REALTIME_RATIO))
-        rows = self.db.query(
-            'SELECT s.id AS id, s.score AS score, s.base_score AS base_score '
-            'FROM sources s WHERE EXISTS (SELECT 1 FROM throughput_checks t '
-            'WHERE t.source_id = s.id)')
-        updated = 0
-        for r in rows:
-            checks = self.db.query(
-                'SELECT ok, ratio FROM throughput_checks WHERE source_id=? '
-                'ORDER BY ts DESC, id DESC LIMIT ?', (r['id'], window))
-            if not checks:
-                continue
-            ratios = []
-            for c in checks:
-                if c['ok']:
-                    if c['ratio'] is not None:
-                        ratios.append(float(c['ratio']))
-                else:
-                    ratios.append(THROUGHPUT_FAIL_RATIO)
+        updates = []
+        for r in active_routes(self.db, window=window):
+            ratios = r['ratios']
             if not ratios:
                 continue
             factor = throughput_window_factor(ratios, realtime)
             base = r['base_score']
             if base is None:
                 base = r['score']
-            new_score = round(float(base) * factor, 1)
-            if abs(new_score - float(r['score'])) < 1e-9 and r['base_score'] is not None:
+            new_score = max(0, min(1000, round(float(base) * factor)))
+            tier = r['quality_tier']
+            if tier not in ('pending', 'rejected'):
+                if max(ratios) >= self._ratio_limit():
+                    tier = 'slow'
+                elif tier == 'slow':
+                    tier = 'qualified'
+            if new_score == r['score'] and r['base_score'] is not None and tier == r['quality_tier']:
                 continue
-            self.db.execute(
-                'UPDATE sources SET score=?, base_score=? WHERE id=?',
-                (new_score, base, r['id']))
-            updated += 1
-        if updated:
-            log.info('吞吐折算完成: %d/%d 源 score 更新', updated, len(rows))
-        return updated
-
+            updates.append((new_score, base, tier, r['id']))
+        if updates:
+            self.db.executemany('UPDATE sources SET score=?, base_score=?, quality_tier=? WHERE id=?',
+                                updates)
+            log.info('吞吐折算完成: %d 源 score 更新', len(updates))
+        return len(updates)
 
     # ---------- 线路重排 ----------
+    def _ratio_limit(self):
+        return min(THROUGHPUT_REALTIME_RATIO, float(self.cfg.settings.get(
+            'quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)))
+
     def rebuild_lineups(self):
-        """每频道取 active+video 按 score DESC 的 top max_lines 写 lineups（DELETE+INSERT）。"""
+        """One smooth route per landing host before filling remaining slots."""
         now = utcnow()
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         channels = self.cfg.channels.get('channels') or []
-        grouped = {}
-        if channels and max_lines > 0:
-            unique = list(dict.fromkeys(channels))
-            marks = ','.join('?' * len(unique))
-            rows = self.db.query(
-                'SELECT id, channel_key FROM sources WHERE channel_key IN (%s) '
-                "AND status='active' AND av LIKE 'video%%' "
-                'ORDER BY channel_key, score DESC, id ASC' % marks,
-                tuple(unique))
-            for row in rows:
-                bucket = grouped.setdefault(row['channel_key'], [])
-                if len(bucket) < max_lines:
-                    bucket.append(row)
+        window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
+        grouped, overflow, hosts, slow = {}, {}, {}, []
+        preserve = pending_channels(self.db)
+        for row in active_routes(self.db, channels, window):
+            if row['quality_tier'] in ('rejected', 'pending', 'slow'):
+                continue
+            if max(row['ratios'], default=0) >= self._ratio_limit():
+                slow.append((row['id'],))
+                continue
+            key = row['channel_key']
+            if row['quality_tier'] == 'qualified':
+                preserve.discard(key)
+            landing = row['landing'] or hashlib.sha256(host(row['url']).lower().encode()).hexdigest()
+            seen = hosts.setdefault(key, set())
+            bucket = overflow if landing in seen else grouped
+            bucket.setdefault(key, []).append(row)
+            seen.add(landing)
+        for key, rows in grouped.items():
+            grouped[key] = (rows + overflow.get(key, []))[:max(0, max_lines)]
         if not channels:
             return
         # 候选已在事务外读完。全部频道的 DELETE/INSERT 共用一次提交，
         # 失败则整表重排回滚，已提交的探活结果不受影响。
         with self.db.transaction() as conn:
+            # Keep the sources fallback from re-inserting a slow last route.
+            if slow:
+                conn.executemany("UPDATE sources SET quality_tier='slow' WHERE id=?", slow)
             for key in channels:
+                if key in preserve:
+                    continue  # Keep historical ranks for the next recheck. Pending rows stay hidden.
                 cands = grouped.get(key) or []
                 conn.execute('DELETE FROM lineups WHERE channel_key=?', (key,))
                 if cands:
@@ -477,18 +423,36 @@ class HealthMonitor(object):
 
     # 探活只读这些列。整行里的 drm_key / 媒体快照不参与存活判定，
     # 每轮带上只会把内联密钥放进并发任务。
-    _PROBE_COLUMNS = 'id, url, status, fail_streak, ok_streak'
-
-    def _probe_targets(self, statuses):
+    def _probe_targets(self, statuses, rnd):
         marks = ','.join('?' * len(statuses))
-        return self.db.query(
-            'SELECT ' + self._PROBE_COLUMNS + ' FROM sources WHERE status IN (%s) '
-            "AND channel_key != ''" % marks,
-            tuple(statuses))
+        rows = self.db.query(f"""
+            SELECT id,url,status,fail_streak,ok_streak,channel_key,dead_backoff_until,
+                   container,encryption,drm,av,profile,
+                   EXISTS(SELECT 1 FROM lineups WHERE channel_key=s.channel_key
+                          AND source_id=s.id) AS main
+            FROM sources s WHERE status IN ({marks}) AND channel_key!=''
+            ORDER BY channel_key,score DESC,id ASC""", tuple(statuses))
+        now = utcnow()
+        counts, targets = {}, []
+        for row in rows:
+            if row['status'] == 'dead' and (row['dead_backoff_until'] or '') > now:
+                continue
+            if row['status'] == 'active' and not row['main']:
+                key = row['channel_key']
+                eligible = ((row['av'] or '').startswith('video') and
+                            row['profile'] in DELIVERABLE_PROFILES and
+                            media3_deliverable_route(row['container'], row['encryption'],
+                                                     row['drm'], row['url']))
+                if eligible:
+                    counts[key] = counts.get(key, 0) + 1
+                if (not eligible or counts[key] > 5) and row['id'] % 4 != rnd % 4:
+                    continue
+            targets.append(row)
+        return targets
 
     # ---------- 主流程 ----------
     def run(self):
-        """一轮探活：active/flaky 全量 + dead 低频复探 -> 状态机 -> 线路重排。"""
+        """一轮探活：主备每轮、尾源轮转 + dead 低频复探 -> 状态机 -> 线路重排。"""
         h = self.cfg.settings['health']
         every = max(1, int(h.get('dead_probe_every_rounds', 4)))
         rnd = int(self.db.get_meta('probe_round', '0') or 0) + 1
@@ -498,9 +462,9 @@ class HealthMonitor(object):
         if include_dead:
             # P0 修复：channel_key != '' 与 verifier 对齐——非目标频道的源
             # 永远进不了 lineups（builder 只按 channels 清单取），探活它们纯浪费预算
-            targets = self._probe_targets(('active', 'flaky', 'dead'))
+            targets = self._probe_targets(('active', 'flaky', 'dead'), rnd)
         else:
-            targets = self._probe_targets(('active', 'flaky'))
+            targets = self._probe_targets(('active', 'flaky'), rnd)
         if not targets:
             log.info('探活轮 %d: 无目标源', rnd)
             self.rebuild_lineups()
@@ -566,7 +530,7 @@ class HealthMonitor(object):
         # v10 吞吐探测：熔断轮不跑（网络整体不可达时测出来的吞吐无意义）；
         # 正常轮按 every_rounds 节流，在 rebuild_lineups 之前完成 score 折算
         h = self.cfg.settings['health']
-        tp_every = max(1, int(h.get('throughput_every_rounds', 8)))
+        tp_every = max(1, int(h.get('throughput_every_rounds', 2)))
         if h.get('throughput_enabled') and rnd % tp_every == 0:
             try:
                 self._run_throughput_round(rnd)

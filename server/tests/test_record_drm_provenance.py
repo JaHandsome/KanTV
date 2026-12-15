@@ -17,6 +17,7 @@ if ROOT not in sys.path:
 
 from offline_fixtures import KID_HEX, LICENSE  # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
+from offline_fixtures import HD_MEDIA
 from app.config import Config                                # noqa: E402
 from app.db import Database, utcnow                          # noqa: E402
 from app.verifier import CLEARKEY_KEYFORMAT, Verifier         # noqa: E402
@@ -102,7 +103,7 @@ class TestRecordDrmProvenance(unittest.TestCase):
 
     def test_ok_branch_still_writes_probe_values(self):
         """ok 分支照常写探测值（result 优先）。"""
-        res = {'alive': True, 'container': 'dash', 'type': 'DASH', 'encryption': 'cenc',
+        res = {**HD_MEDIA, 'alive': True, 'container': 'dash', 'type': 'DASH', 'encryption': 'cenc',
                'drm': 'clearkey', 'keyformat': CLEARKEY_KEYFORMAT, 'kid': KID_HEX,
                'key_present': True, 'av': 'video'}
         verdict = self.v.record(self._row(), res, 1)

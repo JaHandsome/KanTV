@@ -15,6 +15,7 @@ if ROOT not in sys.path:
 
 import app.verifier as V                                       # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
+from offline_fixtures import HD_MEDIA
 from app.config import Config                                  # noqa: E402
 from app.db import Database, utcnow                            # noqa: E402
 from app.verifier import (CLEARKEY_KEYFORMAT, _fetch_ex,        # noqa: E402
@@ -39,7 +40,7 @@ MPD_DYN = (
     '      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>\n'
     '      <ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"/>\n'
     '      <Representation id="video=5000000" codecs="hev1.1.6.L150.90" bandwidth="5000000">\n'
-    '        <SegmentTemplate timescale="90000" initialization="$RepresentationID$/init.cmfv"\n'
+    '        <SegmentTemplate timescale="90000" duration="90000" initialization="$RepresentationID$/init.cmfv"\n'
     '            media="$RepresentationID$/seg-$Number$.cmfv"/>\n'
     '      </Representation>\n'
     '    </AdaptationSet>\n'
@@ -80,9 +81,20 @@ MPD_NO_KID = ('<?xml version="1.0"?>\n'
               '</MPD>')
 
 
+def box(tag, body):
+    return (8 + len(body)).to_bytes(4, 'big') + tag + body
+
+
 def fmp4_video():
-    """含 hvcC 的 fMP4 init 段样本（mp4_judge -> video:H.265）。"""
-    return (b'\x00\x00\x00\x20ftypisom' + b'\x00' * 8 + b'hvcC\x01\x02\x03')
+    tkhd = bytes(12) + (1).to_bytes(4, 'big') + bytes(60)
+    tkhd += (1920 << 16).to_bytes(4, 'big') + (1080 << 16).to_bytes(4, 'big')
+    return box(b'moov', box(b'trak', box(b'tkhd', tkhd) + box(b'hvc1', bytes(78))
+                            + box(b'mp4a', bytes(28))))
+
+
+def fragment(index):
+    return (box(b'moof', box(b'traf', box(b'tfhd', bytes(4) + (1).to_bytes(4, 'big'))))
+            + box(b'mdat', bytes([index]) * 80000))
 
 
 class DashNet(object):
@@ -116,7 +128,9 @@ class DashNet(object):
 
 def _dash_net(mpd=MPD_DYN):
     init = 'http://x/video=5000000/init.cmfv'
-    return DashNet({'http://x/v.mpd': (200, mpd.encode(), 'application/dash+xml'),
+    segments = {'http://x/video=5000000/seg-%d.cmfv' % i: (200, fragment(i), 'video/mp4')
+                for i in (1, 2, 3)}
+    return DashNet({**segments, 'http://x/v.mpd': (200, mpd.encode(), 'application/dash+xml'),
                     init: (200, fmp4_video(), 'video/mp4')})
 
 
@@ -330,7 +344,7 @@ class TestRecordKeepsManifestDrm(unittest.TestCase):
 
     def test_drm_key_and_drm_preserved(self):
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (self.sid,))
-        result = {'alive': True, 'container': 'dash', 'type': 'DASH', 'encryption': 'cenc',
+        result = {**HD_MEDIA, 'alive': True, 'container': 'dash', 'type': 'DASH', 'encryption': 'cenc',
                   'drm': 'clearkey', 'keyformat': CLEARKEY_KEYFORMAT, 'kid': GOOD_KID_HEX,
                   'key_present': True, 'av': 'video', 'note': 'MPD:dynamic'}
         verdict = self.v.record(row, result, 5)

@@ -103,7 +103,7 @@ def main(argv):
     builder = OutputBuilder(cfg, db)
     builder.build()
 
-    # 调度线程（首轮立即 probe -> verify -> discovery）
+    # 迁移待验时调度器首轮先 verify，常规启动仍先 probe。
     scheduler = Scheduler(ROOT, cfg=cfg)
     # 状态聚合（healthz / api/status / 状态页），持调度器引用做心跳判活（P1-E/G）
     status_provider = StatusProvider(cfg, db, scheduler)

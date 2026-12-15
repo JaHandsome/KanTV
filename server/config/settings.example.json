@@ -23,6 +23,7 @@
     "seed_dir": "data/seed"
   },
   "network": {
+    "ipv4_only": true,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120",
     "retries": 2,
     "backoff_s": 1.5,
@@ -39,14 +40,23 @@
     "dead_probe_every_rounds": 4,
     "probe_read_limit": 512,
     "throughput_enabled": true,
-    "throughput_every_rounds": 8,
+    "throughput_every_rounds": 2,
     "throughput_extra_candidates": 2,
     "throughput_segments": 2,
     "throughput_seg_timeout_s": 15,
     "throughput_max_bytes": 8388608,
     "throughput_window": 3,
-    "throughput_realtime_ratio": 1.0
+    "throughput_realtime_ratio": 0.75
   },
+  "quality": {
+    "min_deliverable_height": 1080,
+    "min_video_bitrate_kbps": 450,
+    "require_audio": true,
+    "require_verified_resolution": true,
+    "max_deliverable_ratio": 0.75
+  },
+  "active_reverify_hours": 12,
+  "active_reverify_per_round": 30,
   "retention_days": 90,
   "verify_cache_hours": 24,
   "verify_quality_weak_enabled": true,

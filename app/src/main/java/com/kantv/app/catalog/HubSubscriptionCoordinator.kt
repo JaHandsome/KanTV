@@ -1,6 +1,7 @@
 package com.kantv.app.catalog
 
 import com.kantv.app.BuildConfig
+import com.kantv.app.playback.PlaybackActivityFlag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -59,7 +60,7 @@ class HubSubscriptionCoordinator(
 ) {
     suspend fun refresh(
         force: Boolean = false,
-        playbackActive: () -> Boolean = { false },
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
     ): HubRefreshOutcome = withContext(Dispatchers.IO) {
         val prefetched = store.mutate {
@@ -67,7 +68,7 @@ class HubSubscriptionCoordinator(
             if (!HubRefreshPolicy.shouldRefresh(state, nowMs, force)) {
                 // 未到点不访问网络，但停播后的待应用订阅已经在本地，直接补上。
                 val outcome = if (HubRefreshPolicy.shouldApplyPending(state, playbackActive())) {
-                    applyDeferredUnlocked(nowMs) ?: HubRefreshOutcome.Skipped("NOT_DUE")
+                    applyDeferredUnlocked(nowMs, playbackActive) ?: HubRefreshOutcome.Skipped("NOT_DUE")
                 } else {
                     HubRefreshOutcome.Skipped("NOT_DUE")
                 }
@@ -101,7 +102,7 @@ class HubSubscriptionCoordinator(
                         // 304 / 失败都不带新正文。若播放已停、缓存里仍有未应用订阅，
                         // 这次响应不能把目录留在更旧的已应用版本上。
                         if (HubRefreshPolicy.shouldApplyPending(store.state(), playbackActive())) {
-                            applyDeferredUnlocked(nowMs) ?: kept
+                            applyDeferredUnlocked(nowMs, playbackActive) ?: kept
                         } else {
                             kept
                         }
@@ -109,7 +110,7 @@ class HubSubscriptionCoordinator(
                     HubApplyAction.APPLY -> apply(decision, nowMs, countCatalog = true)
                     HubApplyAction.DEFER_UNTIL_PLAYBACK_STOPPED -> {
                         val deferred = apply(decision, nowMs, countCatalog = false)
-                        if (playbackActive()) deferred else applyDeferredUnlocked(nowMs) ?: deferred
+                        if (playbackActive()) deferred else applyDeferredUnlocked(nowMs, playbackActive) ?: deferred
                     }
                 }
             }
@@ -122,24 +123,24 @@ class HubSubscriptionCoordinator(
      */
     suspend fun applyDeferredIfAny(
         nowMs: Long? = null,
-        playbackActive: () -> Boolean = { false },
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
     ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
-        store.mutate {
-            if (playbackActive()) return@mutate null
-            val effectiveNow = nowMs ?: System.currentTimeMillis()
-            applyDeferredUnlocked(effectiveNow)
-        }
+        store.mutate { applyDeferredUnlocked(nowMs ?: System.currentTimeMillis(), playbackActive) }
     }
 
-    private suspend fun applyDeferredUnlocked(nowMs: Long): HubRefreshOutcome? {
+    private suspend fun applyDeferredUnlocked(nowMs: Long, playbackActive: () -> Boolean): HubRefreshOutcome? {
+        if (playbackActive()) return null
+        // 已接收的正文与新拉取的尝试时钟独立。补应用只消费锁内最新的待应用快照。
         val state = store.state()
-        val payload = state.pendingPayload ?: state.payload.takeIf { state.hasPendingApply } ?: return null
+        val payload = state.pendingPayload ?: return null
         val parsed = HubSubscriptionParser.parse(payload) as? HubParseOutcome.Parsed ?: return null
         if (parsed.subscription.hubSchema > supportedSchema) {
             onProtocolNote(schemaUnsupportedNotice(parsed.subscription.hubSchema))
             store.recordFailure(HubSubscriptionStatus.SCHEMA_UNSUPPORTED, nowMs)
             return HubRefreshOutcome.SchemaUnsupported(parsed.subscription.hubSchema)
         }
+        // 等待锁或解析大订阅期间，另一宿主可能已开始播放。
+        if (playbackActive()) return null
         return applyDecision(
             parsed.subscription,
             payload,
@@ -163,7 +164,8 @@ class HubSubscriptionCoordinator(
             detail = "client supports $supportedSchema, server sent $serverSchema",
         )
 
-    private suspend fun keepPrevious(        decision: HubRefreshDecision,
+    private suspend fun keepPrevious(
+        decision: HubRefreshDecision,
         outcome: HubFetchOutcome,
         nowMs: Long,
     ): HubRefreshOutcome = when (decision.reason) {

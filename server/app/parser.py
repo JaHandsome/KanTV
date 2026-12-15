@@ -14,12 +14,12 @@ from collections import namedtuple
 
 
 # 一条候选源：name=仓库标注频道名, group=分组标注, url=播放地址, ua=EXTINF 里的 http-user-agent
-Entry = namedtuple('Entry', ['name', 'group', 'url', 'ua'])
+Entry = namedtuple('Entry', ['name', 'group', 'url', 'ua', 'tvg_id', 'tvg_name'], defaults=('', ''))
 
 # 全角数字/加号 -> 半角（发现层频道名常见全角，如 CCTV５+）
 _FW_DIGITS = str.maketrans('０１２３４５６７８９＋', '0123456789+')
 
-_CCTV_RE = re.compile(r'CCTV[-–—]?(\d{1,2})(\+?)')
+_CCTV_RE = re.compile(r'CCTV\s*[-–—]?\s*(\d{1,2})\s*(\+?)', re.I)
 _EXTINF_GROUP_RE = re.compile(r'group-title="([^"]*)"')
 _EXTINF_UA_RE = re.compile(r'http-user-agent="([^"]*)"')
 # 配置缺省时复用同一空对象，避免每次归一化都造一个新 list/dict 把缓存打穿。
@@ -40,8 +40,9 @@ KODIPROP_KEYS = {
 # verifier._select_batch 要求 channel_key != '' → 这类源**【永不进入验证队列】**。
 # 该漏斗每轮 discovery 以约 1.2% 的比例持续产生，故在归一化入口统一清洗。
 _QUALITY_NOISE = (r'(?:\d{3,4}\s*[*x×]\s*\d{3,4}|[2348]\s*K|UHD|FHD|HD|SD|'
+                  r'HEVC|H\.?26[45]|[56]0FPS|IPV[46]|Geo-blocked|Not\s*24/7|\d{1,4}M|'
                   r'1080[PI]?|720[PI]?|576[PI]?|480[PI]?|'
-                  r'高清|超清|标清|蓝光|流畅|备用|后备|重播|测试|'
+                  r'高清|超清|标清|蓝光|流畅|备用|后备|重播|测试|(?:WebVTT)?字幕|'
                   r'backup|bak|back)')
 # 括号噪声：[1920*1080] / (720p) / （备用） —— 括号内出现噪声词即整段剥离
 _PAREN_NOISE_RE = re.compile(
@@ -52,6 +53,7 @@ _TAIL_NOISE_RE = re.compile(
     r'(?:[-_·|]?' + _QUALITY_NOISE + r'){1,3}$', re.I)
 # 仅归因名称的处理上限；超长原名/URL仍保留在 Entry 中，不截断为真实频道。
 _MAX_CHANNEL_NAME = 512
+_DISTINCT_HK = re.compile(r'viu\s*tv[\W_]*(?:six|6(?!\d))|hoy(?:\s*tv)?[\W_]*(?:ibc|76)', re.I)
 
 
 def _strip_quality_suffix(name):
@@ -105,19 +107,29 @@ class ChannelParser(object):
     def parse_m3u(text):
         """解析 #EXTM3U 文本 -> [Entry]。兼容无逗号的 #EXTINF 与 http-user-agent。"""
         out = []
-        pend = None  # (name, group, ua)
+        pend = None
         for line in text.splitlines():
             line = line.strip()
             if line.startswith('#EXTINF'):
                 m = _EXTINF_GROUP_RE.search(line)
                 g = m.group(1) if m else ''
                 ua = _EXTINF_UA_RE.search(line)
-                nm = line.split(',', 1)[-1].strip() if ',' in line else ''
-                pend = (nm, g, ua.group(1) if ua else None)
+                quoted = False
+                nm = ''
+                for i, ch in enumerate(line):
+                    if ch == '"' and line[i-1] != '\\':
+                        quoted = not quoted
+                    elif ch == ',' and not quoted:
+                        nm = line[i+1:].strip()
+                        break
+                attrs = {k.lower(): v for k, v in re.findall(r'\btvg-(id|name)="([^"]*)"', line, re.I)}
+                tvg_id, tvg_name = attrs.get('id', ''), attrs.get('name', '')
+                nm = nm or tvg_name or tvg_id
+                pend = (nm, g, ua.group(1) if ua else None, tvg_id, tvg_name)
             elif line and not line.startswith('#') and pend is not None:
-                nm, g, ua = pend
+                nm, g, ua, tvg_id, tvg_name = pend
                 pend = None
-                out.append(Entry(nm, g, line, ua))
+                out.append(Entry(nm, g, line, ua, tvg_id, tvg_name))
         return out
 
     @staticmethod
@@ -144,7 +156,7 @@ class ChannelParser(object):
                 group = left
                 continue
             for url in right.split('#'):
-                url = url.strip()
+                url = url.split('$', 1)[0].split('；', 1)[0].strip()
                 if url:
                     out.append(Entry(left, group, url, None))
         return out
@@ -203,6 +215,12 @@ class ChannelParser(object):
         return out
 
     # ---------- 频道名归一化 ----------
+    def entry_key(self, entry):
+        if _DISTINCT_HK.search((entry.name or '')[:_MAX_CHANNEL_NAME].translate(_FW_DIGITS)):
+            return ''
+        return (self.normalize_channel(entry.name) or self.normalize_channel(entry.tvg_name)
+                or self.normalize_channel(entry.tvg_id.split('.', 1)[0]))
+
     def _match(self, name):
         """频道名匹配链（顺序与逻辑为红线，勿改）：全角转半角 -> 剥离画质/备用噪声后缀
         -> 精确键 -> alias 精确 -> CCTV 前缀 -> 卫视包含 -> alias 包含兜底；未匹配返回 ''。
@@ -215,8 +233,20 @@ class ChannelParser(object):
         if len(str(name)) > _MAX_CHANNEL_NAME:
             return ''
         n = str(name).strip().translate(_FW_DIGITS)
+        if _DISTINCT_HK.search(n):
+            return ''
+        targets, aliases, weishi_ranked, alias_ranked, folded = self._match_tables()
+        compact = ''.join(n.split()).casefold()
+        if compact in folded:
+            return folded[compact]
+        ultra = re.match(r'cctv[-–—]?([48])k', compact)
+        if ultra:
+            key = 'CCTV' + ultra[1] + 'K'
+            return key if key in targets else ''
         n = _strip_quality_suffix(n)
-        targets, aliases, weishi_ranked, alias_ranked = self._match_tables()
+        compact = ''.join(n.split()).casefold()
+        if compact in folded:
+            return folded[compact]
         if not targets:
             return ''
         if n in targets:
@@ -231,14 +261,22 @@ class ChannelParser(object):
                 k = 'CCTV%d%s' % (num, m.group(2))
                 if k in targets:
                     return k
+            return ''
         # 卫视精确包含匹配（len 容差 +3，移植 revival_channels）
         for w in weishi_ranked:
             if w in n and len(n) <= len(w) + 3:
                 return w
         # 别名关键词兜底（如 翡翠台高清 -> TVB翡翠台）
         for alias, key in alias_ranked:
-            if alias in n and len(n) <= len(alias) + 4:
-                return key
+            # Two-character aliases are exact only. Longer names still go through
+            # traditional-to-simplified matching before they can be attributed.
+            if len(alias) <= 2 or alias not in compact or len(compact) > len(alias) + 4:
+                continue
+            if alias.isascii() and alias.isalnum():
+                left, _, right = compact.partition(alias)
+                if any(c.isascii() and c.isalnum() for c in (left[-1:], right[:1])):
+                    continue
+            return key
         return ''
 
     def _match_tables(self):
@@ -261,10 +299,12 @@ class ChannelParser(object):
         weishi_ranked = tuple(
             w for w in sorted(weishi, key=len, reverse=True) if w in targets)
         alias_ranked = tuple(
-            (alias, key)
+            (''.join(alias.split()).casefold(), key)
             for alias, key in sorted(aliases.items(), key=lambda kv: -len(kv[0]))
             if key in targets)
-        tables = (targets, aliases, weishi_ranked, alias_ranked)
+        folded = dict(alias_ranked)
+        folded.update({''.join(k.split()).casefold(): k for k in targets_src})
+        tables = (targets, aliases, weishi_ranked, alias_ranked, folded)
         self._match_tables_cache = (targets_src, aliases, weishi, tables)
         return tables
 

@@ -39,21 +39,14 @@ def is_transport_reason(reason):
     return bool(reason) and reason in TRANSPORT_REASON_NAMES
 
 
-# ---------- v10：分片吞吐探测 ----------
-# ratio（下载耗时/分片时长）-> score 折算因子。分段阈值是"8s 分片能否实时下满"
-# 的实测语义：<0.5 富余(1.0 不罚)；<0.8 够用(0.9 轻罚)；<1.0 临界(0.5)；
-# >=1.0 跑不满(0.05 基本沉底)。失败检查按 2.0 计入窗口（见 THROUGHPUT_FAIL_RATIO）。
 THROUGHPUT_FACTORS = (
-    (0.5, 1.0),
-    (0.8, 0.9),
-    (1.0, 0.5),
+    (0.35, 1.0),
+    (0.55, 0.9),
+    (0.75, 0.6),
     (float('inf'), 0.05),
 )
-# 失败检查参与聚合时的罚分 ratio（"下不动"比"下得慢"更重，故 >1.0 档）。
 THROUGHPUT_FAIL_RATIO = 2.0
-# "跑不满实时"判定线：窗口内出现 ratio >= 该值的样本即按该样本折算，不再取中位
-# （见 throughput_window_factor）。默认值同时是 settings.health.throughput_realtime_ratio。
-THROUGHPUT_REALTIME_RATIO = 1.0
+THROUGHPUT_REALTIME_RATIO = 0.75
 
 
 def throughput_factor(ratio):
@@ -65,15 +58,8 @@ def throughput_factor(ratio):
 
 
 def throughput_window_factor(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
-    """窗口内 ratio 序列 -> 折算因子（聚合唯一叶子）。
-
-    窗口内出现 >= realtime_ratio 的样本（ok=0 的 2.0 罚分天然落在线上）时直接按
-    该样本折算：ratio>=1 是"分片下载慢于实时"的确定性结论，不是待平均的噪声，
-    取中位会让一次实测劣化被窗口内两次历史好样本稀释掉（2026-09-24 TVB 翡翠台
-    58a87b65：窗口 [1.28, 0.78, 0.27] 中位 0.78 -> 因子 0.9 -> score 81，仍是
-    投递阵容首位；唯一样本能把它拉下来的是这条按最坏样本折算的规则）。
-    窗口内无该样本时沿用中位，保留对单次抖动/探测并发的容错。
-    """
+    """窗口内任一超线取最坏样本，否则取中位数。"""
+    realtime_ratio = min(realtime_ratio, THROUGHPUT_REALTIME_RATIO)
     worst = max(ratios)
     if worst >= realtime_ratio:
         return throughput_factor(worst)

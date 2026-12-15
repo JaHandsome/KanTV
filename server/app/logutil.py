@@ -104,7 +104,7 @@ def redact_exc(exc):
     （含 query token）。直接 ``%s`` 插进日志或状态页历史会留下签名。
     换行同样压平，避免一条异常伪造多行日志。
     """
-    return redact_text(exc).replace('\r', ' ').replace('\n', ' ')
+    return _URL_IN_TEXT.sub(_REDACTED_URL, str(exc)).replace('\r', ' ').replace('\n', ' ')
 
 
 _REQUEST_TARGET = re.compile(

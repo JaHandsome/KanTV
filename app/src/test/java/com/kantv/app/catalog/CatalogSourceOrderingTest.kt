@@ -1,6 +1,8 @@
 package com.kantv.app.catalog
 
+import com.kantv.app.playback.HubRouteSelector
 import com.kantv.app.playback.PlaybackRequest
+import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.SourceQuality
 import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
@@ -65,6 +67,32 @@ class CatalogSourceOrderingTest {
         assertEquals(expected, combinePlaybackRequests(hub, stored, localPage))
         assertEquals(expected, combinePlaybackRequests(hub, custom, localPage))
         assertEquals(listOf(localPage), combinePlaybackRequests(emptyList(), emptyList(), localPage))
+    }
+
+    @Test fun catalogKeepsHubBadgesAndSourceKindsThroughNativeOrderingAndWebDeduplication() {
+        val body = """{"hub_schema":2,"channels":[{"channel_id":"one","routes":[
+            {"route":"hls-ts","url":"native","url_key":"key","media":{"label":"4K","fps":50}}
+        ]}]}"""
+        val hub = (HubSubscriptionParser.parse(body) as HubParseOutcome.Parsed).subscription.channels.single()
+        val official = "https://www.yangshipin.cn/tv/home#kantv-cctv1"
+        val requests = buildCatalogPlaybackRequests(
+            channel = ChannelEntity("one", 0, null, "one", null, null, ""),
+            stored = listOf(
+                CatalogSource(official, emptyMap(), official = true),
+                CatalogSource("native", emptyMap(), official = false),
+                CatalogSource("custom", emptyMap(), official = false),
+            ),
+            hubPlans = HubRouteSelector.plans(hub),
+            fallbackUrl = requireNotNull(SupportedWebLivePage.from(official)).url,
+        )
+
+        assertEquals(listOf("native", "custom", official), requests.map { it.uri })
+        assertEquals(listOf("4K · 50fps", null, null), requests.map { it.mediaLabel })
+        assertEquals("key", requests.first().hubUrlKey)
+        assertEquals(
+            listOf(RouteSourceKind.HUB, RouteSourceKind.M3U, RouteSourceKind.OFFICIAL_WEB),
+            requests.map { it.routeSourceKind },
+        )
     }
 
     @Test fun blockedPagesAreLastEvenWhenTheyUseAnOfficialPlayer() {

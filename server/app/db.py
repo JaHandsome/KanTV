@@ -152,6 +152,8 @@ class Database(object):
                     schema._apply_ddl_v9(self.conn)   # 同上：ADD COLUMN 逐列守卫
                 if version == 10:
                     schema._apply_ddl_v10(self.conn)  # 同上：逐列守卫 + base_score 回填
+                elif version == 11:
+                    schema._apply_ddl_v11(self.conn)
                 post = schema._MIGRATION_POST.get(version)
                 if post:
                     post(self.conn, settings)     # 版本后置钩子（v5 回填 + 碰撞消解）
@@ -241,7 +243,7 @@ class Database(object):
         """清理过期数据：历史表分档裁剪 + dead 源过期删除 + 空 key 孤儿源回收。
 
         P1-H：dead/blacklisted 源原来单调增长，年级运行后联动探活规模与
-        全表扫描恶化；dead 源 last_seen 超过 dead_retention_days 即删除
+        全表扫描恶化；dead 源自进入 dead 起超过 dead_retention_days 即删除
         （ON DELETE CASCADE 已就位，联动清除验证/探活历史）。
 
         P1-I（2026-09-10）：探活记录只服务 24h 存活率查询（status._probe_rate_24h），
@@ -293,8 +295,10 @@ class Database(object):
             c3 = conn.execute('DELETE FROM verifications WHERE ts < ?', (cutoff,)).rowcount
             c4 = 0
             if dead_days > 0:
+                since = ('COALESCE(dead_since, last_seen)' if schema._column_exists(
+                    conn, 'sources', 'dead_since') else 'last_seen')
                 c4 = conn.execute(
-                    "DELETE FROM sources WHERE status='dead' AND last_seen < ?",
+                    f"DELETE FROM sources WHERE status='dead' AND {since} < ?",
                     (_ago(dead_days),)).rowcount
             c5 = 0
             if orphan_days > 0:
@@ -302,6 +306,9 @@ class Database(object):
                 c5 = conn.execute(
                     "DELETE FROM sources WHERE channel_key = '' AND status IN "
                     "('blacklisted','candidate') AND last_seen < ?", (ocutoff,)).rowcount
+            if c4 or c5:
+                conn.execute("""DELETE FROM meta WHERE key LIKE 'landing:%' AND NOT EXISTS (
+                    SELECT 1 FROM sources WHERE id=CAST(substr(meta.key,9) AS INTEGER))""")
             # v7/v8：客户端回流记录与协议级事件（旧库无该表 -> 跳过，不打断其余裁剪）
             c6 = 0
             if 'playback_reports' in tables:

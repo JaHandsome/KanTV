@@ -1,42 +1,26 @@
-# -*- coding: utf-8 -*-
-"""Verifier：候选源多级验证（P0-2）。
-
-验证算法逐函数移植 C:\\Users\\A\\AppData\\Local\\Temp\\probe_sources5.py（实测可用，架构红线）：
-- parse_ts / ts_judge：TS PMT 流类型 + PES 计数
-- mp4_judge：fMP4 盒 + avcC/hvcC 等编码嗅探
-- sniff_segment：分片内容判定（嵌套 m3u8 跟随、TS/fMP4/ADTS/大分片码率推断）
-- probe_m3u8：master 逐级跟随(<=3)、ENDLIST 点播拒绝、末分片实收 + 首分片重试、MAP init 段补充
-- probe_flv：FLV tag 9 视频判定（补上原文件缺失的 import struct）
-改动点（仅工程化，不改判定逻辑）：fetch 换 NetClient（超时/并发闸门/UA/异常语义一致）。
-
-run()：按 score DESC 批量取 candidate（24h 内已验证的跳过），ThreadPoolExecutor 并发 probe；
-本批结果先收集、再判定、再逐条落库。仅当本批计划结果全部正常收齐且未超时，且 >=3 条全部
-为传输层失败（NetResolveError/SSLError/SSLEOFError/URLError/OSError...）时整批熔断——不落库、
-冻结 sources/verifications，避免把"本次整体断网"逐源写成 fail 及指数退避。预算时间到即返回。
-"""
+"""Candidate and in-service media verification with bounded sampling."""
+import hashlib
 import json
 import re
-import struct
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
-from app import urlkey
+from app import bitstream, urlkey
+from app.bitstream import parse_ts, quality_label_for
+from app.manifests import best_variant, dash_track, parse_media_playlist
+from app.delivery import active_routes, pending_channels
+
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS
-from app.db import DELIVERABLE_PROFILES, delivery_profile, iso_plus_hours, utcnow
-from app.throughput import (THROUGHPUT_FAIL_RATIO, THROUGHPUT_REALTIME_RATIO,
-                            is_transport_reason, throughput_window_factor)
-from app.logutil import get_logger, redact_exc, redact_url
-from app.net import NetClient
+from app.db import delivery_profile, iso_plus_hours, utcnow
+from app.throughput import (THROUGHPUT_REALTIME_RATIO,
+                            is_transport_reason, throughput_factor, throughput_window_factor)
+from app.logutil import get_logger, redact_exc
+from app.net import NetClient, NetBodyLimitError, ipv6_disabled, retryable_status
 from app.parser import ChannelParser
 
 log = get_logger('verifier')
-
-VT = {0x01: 'MPEG1视频', 0x02: 'MPEG2视频', 0x1B: 'H.264视频', 0x24: 'H.265视频', 0x80: '视频(私有)'}
-AT = {0x03: 'MP3', 0x04: 'MP3', 0x0F: 'AAC', 0x11: 'AAC(LATM)', 0x81: 'AC3', 0x91: 'AAC'}
-VIDEO_CODECS = ('avc1', 'avc3', 'hev1', 'hvc1', 'mp4v', 'vp09', 'av01', 'dvhe', 'dvh1')
-AUDIO_CODECS = ('mp4a', 'ac-3', 'ec-3', 'opus', 'flac', 'alac')
 
 # P1-C：失败候选退避 —— 连续 fail >=2 次进入指数冷却（3 天 -> 7 天 -> 30 天）；
 # 致命 HTTP 状态码（403 拒绝/404 下线）直接长冷却，短期无恢复意义。
@@ -92,6 +76,7 @@ class _RoundNet:
         self.net = net
         self.cfg = getattr(net, 'cfg', None)
         self.deadline = deadline
+        self.timeout = timeout
         self.request_budget = NetClient._default_budget(timeout)
 
     def enc(self, url):
@@ -131,20 +116,6 @@ def _attr_local(elem, name):
     for k, v in elem.attrib.items():
         if k.split('}', 1)[-1] == name:
             return v
-    return None
-
-
-def _direct_baseurl(elem):
-    """取元素【直接子级】BaseURL 文本（去空白）；无则 None。
-
-    DASH 寻址链：MPD -> Period -> AdaptationSet -> Representation 各层 BaseURL 逐级拼接。
-    实测 TVB 的 BaseURL（如 ``6/`` ``8/``）在 **Period** 层，缺它则 init/分片 404。
-    """
-    if elem is None:
-        return None
-    for ch in list(elem):
-        if _tag_local(ch.tag) == 'BaseURL' and (ch.text or '').strip():
-            return ch.text.strip()
     return None
 
 
@@ -512,89 +483,16 @@ def _resolve_aes(net, base, ua, key, media_sequence, seg_index, probe_bytes):
     return {'key': bytes(kdata), 'iv': iv, 'max_bytes': int(probe_bytes)}, True, None
 
 
-def parse_ts(data):
-    """解析 TS：返回 (PMT流类型描述列表, 视频PES计数, 音频PES计数)。"""
-    types, vids, auds = [], 0, 0
-    pmt_pid = None
-    packets = [data[i:i + 188] for i in range(0, min(len(data), 376000) - 187, 188)]
-    # PAT
-    for p in packets[:400]:
-        if len(p) < 188 or p[0] != 0x47:
-            continue
-        pid = ((p[1] & 0x1F) << 8) | p[2]
-        if pid != 0:
-            continue
-        af = (p[3] >> 4) & 3
-        off = 4 + (int.from_bytes(p[4:5], 'big') + 1 if af & 2 else 0)
-        if af & 1 == 0:
-            continue
-        body = p[off + 1:]
-        i = 0
-        while i + 7 < len(body):
-            prog = int.from_bytes(body[i:i + 2], 'big')
-            if prog:
-                pmt_pid = ((body[i + 2] & 0x1F) << 8) | body[i + 3]
-                break
-            i += 4
-        break
-    # PMT
-    if pmt_pid:
-        for p in packets[:600]:
-            if len(p) < 188 or p[0] != 0x47:
-                continue
-            pid = ((p[1] & 0x1F) << 8) | p[2]
-            if pid != pmt_pid:
-                continue
-            af = (p[3] >> 4) & 3
-            off = 4 + (int.from_bytes(p[4:5], 'big') + 1 if af & 2 else 0)
-            if not (af & 1):
-                continue
-            sec = p[off + 1:]
-            if not sec or sec[0] != 0x02:
-                continue
-            pil = ((sec[9] & 0x0F) << 8) | sec[10]
-            i = 12 + pil
-            end = len(sec) - 4
-            while i + 5 <= end:
-                st = sec[i]
-                epid = ((sec[i + 1] & 0x1F) << 8) | sec[i + 2]
-                esil = ((sec[i + 3] & 0x0F) << 8) | sec[i + 4]
-                if st in VT:
-                    types.append(VT[st])
-                elif st in AT:
-                    types.append(AT[st])
-                i += 5 + esil
-            if types:
-                break
-    # PES 计数
-    d = data
-    i = 0
-    while i < len(d) - 3:
-        if d[i] == 0 and d[i + 1] == 0 and d[i + 2] == 1:
-            sid = d[i + 3]
-            if 0xE0 <= sid <= 0xEF:
-                vids += 1
-                i += 3
-            elif 0xC0 <= sid <= 0xDF:
-                auds += 1
-                i += 3
-            else:
-                i += 3
-        else:
-            i += 1
-    return types, vids, auds
-
-
 def ts_judge(data):
     """TS 分片判定：video(TS:...)/audio-only(TS:...)/TS未判定。"""
     if len(data) < 188:
         return '分片过小(%dB)' % len(data)
-    types, vids, auds = parse_ts(data)
+    types, vids, auds = parse_ts(data) or ([], 0, 0)
     v = [t for t in types if '视频' in t]
     a = [t for t in types if t not in v]
-    if v:
+    if v and vids:
         return 'video(TS:%s)' % ','.join(sorted(set(v)))
-    if types and not v and a:
+    if a and not vids and auds:
         return 'audio-only(TS:%s)' % ','.join(sorted(set(a)))
     if vids >= 3:
         return 'video(TS:PES视频%d处)' % vids
@@ -606,33 +504,19 @@ def ts_judge(data):
 
 
 def mp4_judge(data):
-    """fMP4/mp4 分片判定：盒类型 + 编码 box 嗅探。"""
-    low = data
-    if (len(data) > 8 and data[4:8] in (b'ftyp', b'styp', b'moof'))\
-            or (len(data) > 4 and data[0:4] == b'ftyp') or b'moof' in data[:4096]:
-        box = data[4:8]
-    else:
-        box = None
-    kinds = set()
-    for pat, k in ((b'avcC', 'H.264'), (b'hvcC', 'H.265'), (b'hev1', 'H.265'),
-                   (b'hvc1', 'H.265'), (b'mp4a', 'AAC'), (b'Opus', 'Opus'), (b'ac-3', 'AC3')):
-        if pat in low:
-            kinds.add(k)
-    vid = [k for k in kinds if k in ('H.264', 'H.265')]
-    aud = [k for k in kinds if k in ('AAC', 'Opus', 'AC3')]
-    if box:
-        tag = 'fMP4(%s)' % box.decode('ascii', 'ignore')
-    else:
-        tag = 'mp4碎片'
-    if vid:
-        return 'video(%s:%s)' % (tag, ','.join(vid))
-    if aud and not vid:
-        return 'audio-only(%s:%s)' % (tag, ','.join(aud))
+    """Only inspect boxes, never codec-like strings in mdat."""
+    box = data[4:8]
+    tag = 'fMP4(%s)' % box.decode() if box in (b'ftyp', b'styp', b'moof') else 'mp4碎片'
+    info = bitstream.inspect_mp4(data)
+    if info and info['has_video']:
+        return 'video(%s:%s)' % (tag, info['video_codec'] or 'unknown')
+    if info and info['has_audio']:
+        return 'audio-only(%s:%s)' % (tag, info['audio_codec'])
     return '%s:未知编码' % tag
 
 
 def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
-    """分片内容嗅探：嵌套 m3u8 跟随 + TS/fMP4/ADTS/大分片判定。
+    """分片内容嗅探：嵌套 m3u8 跟随 + TS/fMP4/ADTS 判定。
 
     P1-H：limit 从配置 probe_fetch_limit 传入（原硬编码 393216）。
     P0 R1：aes={'key':bytes,'iv':bytes,'max_bytes':int} 时先取密文，仅解密前
@@ -671,34 +555,97 @@ def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
         return 'audio-only(ADTS/MP3)'
     if data[:4] == b'\x1a\x45\xdf\xa3':
         return 'webm/mkv'
-    if (len(data) > 12 and data[4:8] in (b'ftyp', b'styp'))\
-            or b'moof' in data[:8192] or b'styp' in data[:8192]:
-        j = mp4_judge(data)
-        if '未知' in j and len(data) >= 300000:
-            return 'video(大分片%dKB,码率推断)' % (len(data) // 1024)
-        return j
-    if len(data) > 189 and data[0] == 0x47 and data[188] == 0x47:
+    if data[4:8] in (b'ftyp', b'styp', b'moof'):
+        return mp4_judge(data)
+    if data[0] == 71 and data[188] == 71:
         return ts_judge(data)
-    hits = sum(1 for o in range(0, min(len(data), 1880) - 188, 188) if data[o] == 0x47)
-    if hits >= 8:
-        return ts_judge(data)
-    j = mp4_judge(data)
-    if '未知' not in j:
-        return j
-    if len(data) >= 300000:
-        return 'video(大分片%dKB,码率推断)' % (len(data) // 1024)
     return '未知内容(%dB,%s)' % (len(data), ct[:18])
 
 
-def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None):
-    """HLS 探测：master 跟随 -> ENDLIST 拒绝 -> 分片实收 + 媒体级判定 + 加密判定。
+def _bounded_net(net, deadline):
+    if isinstance(net, _RoundNet):
+        return _RoundNet(net.net, min(deadline, net.deadline), net.timeout)
+    if isinstance(net, NetClient):
+        return _RoundNet(net, deadline, net.cfg.settings['limits']['timeout_s'])
+    return net
 
-    P1-H：列表/分片 fetch limit 从配置 probe_fetch_limit 传入；
-    init 段维持 131072 常量（moov 盒很小，无需跟随主 limit）。
-    P0 R1：解析 #EXT-X-KEY（与分片下标对齐）-> classify_encryption -> AES-128 取密钥
-    解密后嗅探。关键：末分片失败回退首分片时必须改用 keys[0]（设计 §8-⑧）。
-    结果新增键：encryption / drm / keyformat / key_present(bool) / kid('')。
-    """
+
+def _sample(net, url, ua, size, deadline):
+    """Only full segments count towards bitrate, throughput or equality."""
+    started = time.monotonic()
+    if started >= deadline:
+        raise TimeoutError
+    timing = {}
+    raw = net.net if isinstance(net, _RoundNet) else net
+    if isinstance(raw, NetClient):
+        budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
+        _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
+                                         require_complete=True, timing=timing)
+    else:
+        _, body, _, final = _fetch_ex(net, url, ua, size)
+        if len(body) >= size:
+            raise NetBodyLimitError('partial sample')
+    elapsed = time.monotonic() - started
+    if not body:
+        raise ValueError('empty segment')
+    first = timing.get('first_byte')
+    return body, elapsed * 1000, round((first - started) * 1000) if first else None, final
+
+
+def _inspect(data, init):
+    # Multiple timestamp providers may prepend ID3 tags to a single audio frame.
+    offset = 0
+    for _ in range(8):
+        if not data.startswith(b'ID3', offset):
+            break
+        header = data[offset:offset + 10]
+        if len(header) != 10 or any(b & 128 for b in header[6:]):
+            return None
+        size = sum(b << shift for b, shift in zip(header[6:], (21, 14, 7, 0)))
+        offset += 10 + size
+        if header[3] == 4 and header[5] & 0x10:
+            offset += 10
+        if offset > len(data):
+            return None
+    if data.startswith(b'ID3', offset):
+        return None
+    data = data[offset:]
+    if (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224):
+        return dict(has_video=False, has_audio=True, audio_codec='AAC')
+    if data[4:8] in (b'styp', b'moof', b'ftyp', b'sidx', b'emsg', b'prft'):
+        return bitstream.fragment_info(data, init or data)
+    return bitstream.inspect_ts(data)
+
+
+def _metrics(out, samples, expected):
+    """Use the worst adjacent download ratio and duration-weighted bitrate."""
+    measured = [s for s in samples if s['ms'] and s['ms'] > 0]
+    out['sample_count'] = len(measured)
+    if measured:
+        out['ttfb_ms'] = max((s['ttfb'] for s in measured if s['ttfb'] is not None), default=None)
+        out['host'] = measured[-1]['host']
+        out['ratio'] = max(s['elapsed'] / s['ms'] for s in measured)
+        out['bitrate_kbps'] = int(sum(s['size'] for s in measured) * 8 /
+                                  sum(s['ms'] for s in measured))
+    for a, b in zip(samples, samples[1:]):
+        if a['idx'] + 1 == b['idx'] and a['uri'] != b['uri'] and a['sha'] == b['sha']:
+            out.update(verdict='abnormal', verdict_reason='static_loop')
+            return
+    if expected < 2 or len(measured) < 2:
+        out.setdefault('verdict_reason', 'incomplete_samples')
+
+
+def _measurement(idx, uri, data, ms, elapsed, first, final):
+    return dict(idx=idx, uri=uri, sha=hashlib.sha1(data).digest(), size=len(data),
+                ms=ms, elapsed=elapsed, ttfb=first, host=urlkey.host(final))
+
+
+def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
+    """Select a video rendition, then inspect up to three complete adjacent segments."""
+    deadline = time.monotonic() + 45
+    net = _bounded_net(net, deadline)
+    variant = {}
+    audio_url = None
     req_url = net.enc(url) if re.search(r'[^\x00-\x7f]', url) else url
     try:
         _st, pl, _ct, final = _fetch_ex(net, req_url, ua, limit)
@@ -714,31 +661,15 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None):
         if depth >= 3:
             # 3 次下行后正文仍是 master：fail-closed，绝不把嵌套 master 当媒体列表
             return {'alive': False, 'why': 'master嵌套过深'}
-        lines = [l.strip() for l in pl.decode('utf-8', 'ignore').splitlines() if l.strip()]
-        # 每层重新收集该层变体：只取该层首个合法变体（不做兄弟变体失败回退）
-        sel_uri = None
-        sel_codecs = None
-        for i, l in enumerate(lines):
-            if not l.startswith('#EXT-X-STREAM-INF'):
-                continue
-            uri = None
-            for x in lines[i + 1:]:
-                if x.startswith('#EXT-X-STREAM-INF'):
-                    break       # URI 必须归属本 STREAM-INF，不得借用后续兄弟的 URI
-                if not x.startswith('#'):
-                    uri = x
-                    break
-            if uri:
-                sel_uri = uri
-                m = re.search(r'CODECS="([^"]*)"', l)
-                sel_codecs = m.group(1) if m else None
-                break
-        if sel_uri is None:
-            return {'alive': False, 'why': 'master无变体'}
-        # CODECS 只收集被选中分支的声明；同层未选兄弟不混入
-        if sel_codecs:
-            codecs_all.append(sel_codecs)
-        nxt = urljoin(cur, net.enc(sel_uri) if not sel_uri.startswith('http') else sel_uri)
+        selected = best_variant(pl.decode('utf-8', 'ignore'))
+        if selected is None:
+            return {'alive': False, 'why': 'master无变体', 'verdict_reason': 'audio_only'}
+        variant.update({k: v for k, v in selected.items() if v})
+        if selected['codecs']:
+            codecs_all.append(selected['codecs'])
+        if selected['audio_uri']:
+            audio_url = urljoin(cur, net.enc(selected['audio_uri']))
+        nxt = urljoin(cur, net.enc(selected['uri']))
         if nxt in seen:
             return {'alive': False, 'why': 'master循环'}
         seen.add(nxt)
@@ -754,104 +685,133 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None):
             return {'alive': False, 'why': 'master循环'}
         seen.add(cur)
         depth += 1
-    if b'#EXT-X-ENDLIST' in pl:
-        return {'alive': False, 'why': '点播(ENDLIST)'}
-    # 跨层 CODECS 冲突：只认所选链上最后一个非空声明；codecs 输出仍为所选链声明列表
-    last_codecs = codecs_all[-1] if codecs_all else ''
-    has_v = any(vc in last_codecs for vc in VIDEO_CODECS) if codecs_all else None
-    has_a = any(ac in last_codecs for ac in AUDIO_CODECS) if codecs_all else None
-
-    text = pl.decode('utf-8', 'ignore')
-    kv = parse_ext_x_key(text)
-    segs = kv['segs']
-    keys = kv['keys']
-    media_seq = kv['media_sequence']
-    mapm = re.search(r'#EXT-X-MAP:URI="([^"]+)"', text)
-    if not segs:
-        return {'alive': False, 'why': '媒体列表无分片'}
-
-    probe_bytes = aes_probe_bytes
-    if probe_bytes is None:
-        probe_bytes = int(_settings_from_net(net).get(
-            'aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes']))
-
-    def _seg_url(u):
-        return urljoin(cur, net.enc(u) if not u.startswith('http') else u)
-
-    # 被测分片 = 末分片；KEY 必须取【该分片下标对应】的 keys[idx]（RFC 8216 §4.3.2.4）
-    idx = len(segs) - 1
-    key = keys[idx] if idx < len(keys) else None
-    enc, drm, kf = classify_encryption(key)
-    key_present = False
-    aes_arg = None
-    if enc == 'aes128':
-        aes_arg, key_present, err = _resolve_aes(net, cur, ua, key, media_seq, idx, probe_bytes)
-        if err:
-            # 密钥不可达/长度≠16 -> abnormal（不惩罚源，不得判 fail，见 FR-1 边界条件）
-            return {'alive': False, 'why': 'key_unreachable',
-                    'verdict_reason': 'key_unreachable',
-                    'encryption': 'aes128', 'drm': '', 'keyformat': kf,
-                    'key_present': False, 'kid': '', 'container': 'hls', 'type': 'HLS'}
-    elif enc == 'sample-aes':
-        # 密钥在清单内可自取（P0 不解密），可播性由客户端能力门禁决定
-        key_present = bool(key and key.get('uri'))
-    # cenc/cbcs（含 widevine/playready）：license 场景 P0 恒取不到密钥 -> key_present False
-
-    sn = sniff_segment(net, _seg_url(segs[-1]), ua, limit=limit, aes=aes_arg)
-    if (sn.startswith('sniff-fail') or sn.startswith('aes-undecryptable')) and len(segs) > 1:
-        # 末分片失败回退首分片：必须改用 keys[0] 对应的密钥（若仍用 keys[-1] 会解出乱码，
-        # 把健康源误判为不可用，见设计 §8-⑧）
-        key0 = keys[0] if len(keys) > 0 else None
-        enc, drm, kf = classify_encryption(key0)
-        aes_arg0 = None
-        key_present0 = False
-        if enc == 'aes128':
-            aes_arg0, key_present0, _err0 = _resolve_aes(
-                net, cur, ua, key0, media_seq, 0, probe_bytes)
-        elif enc == 'sample-aes':
-            key_present0 = bool(key0 and key0.get('uri'))
-        sn = sniff_segment(net, _seg_url(segs[0]), ua, limit=limit, aes=aes_arg0) + '(重试)'
-        key_present = key_present0
-    if mapm:
+    out = _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture)
+    if not out.get('alive'):
+        return out
+    out.update(codecs=codecs_all, declared_width=variant.get('width'),
+               declared_height=variant.get('height'))
+    out['fps'] = out.get('fps') or variant.get('fps')
+    if audio_url and out.get('has_video') and not out.get('has_audio'):
+        # Separate audio renditions must also contain live, downloadable media.
         try:
-            _st2, init, _ct2, _f2 = _fetch_ex(net, _seg_url(mapm.group(1)), ua, 131072)
-            j = mp4_judge(init)
-            if 'video' in j:
-                sn = j + '+init段'
-            elif 'audio-only' in j and not sn.startswith('video'):
-                sn = j + '+init段'
-        except Exception:  # noqa: BLE001 - init 段失败不影响主判定
-            pass
-    out = {'alive': True, 'note': sn, 'codecs': codecs_all,
-           'encryption': enc, 'drm': drm, 'keyformat': kf,
-           'key_present': key_present, 'kid': '', 'container': 'hls'}
-    if codecs_all and has_v:
-        out['av'] = 'video(CODECS)'
-    elif codecs_all and has_a and not has_v:
-        out['av'] = 'audio-only(CODECS)'
-    elif sn.startswith('video'):
-        out['av'] = 'video'
-    elif sn.startswith('audio-only'):
-        out['av'] = 'audio-only'
-    elif sn.startswith('分片过小') or sn.startswith('sniff-fail') or sn.startswith('html'):
-        out['av'] = '不稳定'
-    elif sn.startswith('aes-undecryptable'):
-        # 密钥可取但解不出（内容/密钥不符）-> 未判定（record 判 abnormal，不得判 fail）
-        out['av'] = '未判定(' + sn[:40] + ')'
-        out['verdict_reason'] = 'aes_undecryptable'
+            _, body, _, base = _fetch_ex(net, audio_url, ua, limit)
+            audio = _hls_samples(net, base, body, ua, deadline, aes_probe_bytes, None)
+        except Exception as exc:
+            audio = _fail_result(exc)
+        if (audio.get('has_audio') and not audio.get('verdict_reason')
+                and audio.get('encryption') in ('', out.get('encryption'))):
+            out.update(has_audio=True, audio_codec=audio.get('audio_codec'))
+            out['sample_count'] = min(out['sample_count'], audio['sample_count'])
+            for key in ('ratio', 'ttfb_ms'):
+                if audio.get(key) is not None:
+                    out[key] = max(audio[key], out.get(key) or 0)
+        elif not audio.get('alive') or (audio.get('has_audio') and audio.get('sample_count', 0) < 2):
+            out.setdefault('verdict_reason', 'incomplete_samples')
+            out['audio_incomplete'] = True
+    if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
+        # Admission for protected HLS must pass the key and capability gates first.
+        out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
+        if not out.get('has_video'):
+            out.update(av='未判定', verdict_reason='encrypted_unverified')
+        elif reason := _quality_reason(out, _settings_from_net(net).get('quality')):
+            out['verdict_reason'] = reason
     else:
-        out['av'] = '未判定(' + sn[:40] + ')'
+        _mark_quality(out, _settings_from_net(net).get('quality'))
     return out
 
 
-def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None):
+def _hls_key_facts(key):
+    enc, drm, kf = classify_encryption(key)
+    return dict(encryption=enc, drm=drm, keyformat=kf,
+                key_present=bool(enc == 'sample-aes' and key.get('uri')))
+
+
+def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
+    settings = _settings_from_net(net)
+    if not pl.startswith(b'#EXTM3U') or b'#EXT-X-STREAM-INF' in pl:
+        return {'alive': False, 'why': '非媒体清单'}
+    if b'#EXT-X-ENDLIST' in pl:
+        return {'alive': False, 'why': '点播(ENDLIST)'}
+    text = pl.decode('utf-8', 'ignore')
+    kv = parse_ext_x_key(text)
+    segs = kv['segs']
+    if not segs:
+        return {'alive': False, 'why': '媒体列表无分片'}
+    out = dict(alive=True, container='hls', kid='', **_hls_key_facts(kv['keys'][-1]))
+    durations, _, _ = parse_media_playlist(text)
+    size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
+    probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
+    init = None
+    mapm = re.search(r'#EXT-X-MAP:.*?URI="([^"]+)"', text)
+    if mapm:
+        try:
+            _, init, _, _ = _fetch_ex(net, urljoin(cur, net.enc(mapm[1])), ua, 524288)
+            if capture is not None:
+                capture.append(init)
+        except Exception:
+            return dict(out, alive=False, verdict_reason='init_undetermined')
+    samples = []
+    infos = []
+    failure = None
+    expected = min(3, len(segs))
+    for idx in range(len(segs)-expected, len(segs)):
+        key = kv['keys'][idx]
+        facts = _hls_key_facts(key)
+        enc = facts['encryption']
+        aes = None
+        if enc == 'aes128':
+            aes, facts['key_present'], error = _resolve_aes(
+                net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
+            if error:
+                return dict(facts, alive=False, why=error, verdict_reason=error,
+                            kid='', container='hls')
+        uri = urljoin(cur, net.enc(segs[idx]))
+        try:
+            data, elapsed, first, final = _sample(net, uri, ua, size, deadline)
+            measurement = _measurement(idx, uri, data, durations[idx], elapsed, first, final)
+            if aes:
+                cipher = data
+                if len(data) % 16:
+                    raise ValueError('unaligned')
+                data = _aes_cbc_decrypt(data, aes['key'], aes['iv'], max_bytes=aes['max_bytes'])
+            if capture is not None:
+                capture.append(_aes_cbc_decrypt(cipher, aes['key'], aes['iv']) if aes else data)
+            info = _inspect(data, init)
+        except Exception as exc:
+            failure = _fail_result(exc)
+            if aes and isinstance(exc, ValueError):
+                failure['verdict_reason'] = 'aes_undecryptable'
+            continue
+        out.update(facts)
+        samples.append(measurement)
+        if not info:
+            continue
+        infos.append(info)
+    if not samples and failure:
+        return dict(out, **failure)
+    if not infos:
+        reason = 'aes_undecryptable' if out['encryption'] == 'aes128' else 'audio_only'
+        out.update(av='未判定', has_video=False, verdict_reason=reason)
+    else:
+        # Use actual tracks, including evidence of regression in any sampled segment.
+        out.update(min(infos, key=lambda s: s.get('height') or 65536))
+        out['has_audio'] = all(i.get('has_audio') for i in infos)
+        out['has_video'] = all(i.get('has_video') for i in infos)
+        if not out['encryption'] and any(i.get('sample_aes') for i in infos):
+            out.update(encryption='sample-aes', key_present=False)
+        out['av'] = 'video' if out['has_video'] else 'audio-only'
+        out['note'] = out.get('video_codec') or out.get('audio_codec') or ''
+        if len(infos) < len(samples):
+            out['verdict_reason'] = 'incomplete_samples'
+    _metrics(out, samples, expected)
+    return out
+
+
+def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, capture=None):
     """DASH/MPD 探测（最小子集，HK_MPD_ROUTE_DESIGN §5）。
 
-    流程（§5.2）：fetch MPD -> 断言含 ``<MPD`` -> 解析 ``MPD@type``（``static`` 判"点播
-    不上线"，等价 HLS 的 ENDLIST 拒绝）-> 首个 Period 中 ``contentType="video"``（兼容
-    ``mimeType="video/mp4"``）的 AdaptationSet -> 解析 ``ContentProtection`` 取
-    ``cenc:default_KID`` -> 按 ``SegmentTemplate@initialization`` 构 init URL（以 MPD 的
-    **final_url** 为 base）-> 复用既有 ``mp4_judge()`` 判编码（**不改其判定算法**）。
+    只接收动态 MPD。按最终落点、各层 BaseURL 和 SegmentTemplate 寻址，
+    核实 init 与媒体片的 track ID，并在独立音频轨上额外取样。
 
     ★ DRM 分类"清单优先"（§5.3）：``expect_drm='clearkey'``（来自清单 license_type）时
     **以清单为准**，输出 ``drm='clearkey'`` / ``keyformat=CLEARKEY_KEYFORMAT`` /
@@ -863,6 +823,8 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None):
 
     返回 dict（键名与 HLS 路径对齐，供 record() 复用）。
     """
+    deadline = time.monotonic() + 45
+    net = _bounded_net(net, deadline)
     try:
         # MPD 抓取下限 4MB：TVB 某些 MPD（SegmentTimeline 密集）>512KB，按调用方 limit 会截断
         _st, body, _ct, final = _fetch_ex(
@@ -889,24 +851,20 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None):
     if not periods:
         return {'alive': False, 'why': '无Period', 'verdict_reason': 'no_period',
                 'container': 'dash', 'type': 'DASH'}
-    period = periods[0]
+    try:
+        video = dash_track(root, final)
+        audio = dash_track(root, final, 'audio')
+    except (ValueError, TypeError, OverflowError):
+        return dict(alive=False, verdict_reason='invalid_mpd')
+    if not video:
+        return dict(alive=False, verdict_reason='audio_only', container='dash', type='DASH')
+    adapt = video['adapt']
 
-    adapt = None
-    for a in _iter_local(period, 'AdaptationSet'):
-        ct = (_attr_local(a, 'contentType') or '').lower()
-        mt = (_attr_local(a, 'mimeType') or '').lower()
-        if ct == 'video' or mt == 'video/mp4':
-            adapt = a
-            break
-    if adapt is None:
-        return {'alive': False, 'why': '无视频轨道', 'verdict_reason': 'no_video',
-                'container': 'dash', 'type': 'DASH'}
-
-    # ---- ContentProtection 解析（AdaptationSet + 其 Representation 下） ----
+    # Only the chosen representation and its adaptation set may supply DRM facts.
     default_kid_raw = None
     enc_value = 'cenc'
     declared = set()
-    for cp in _iter_local(adapt, 'ContentProtection'):
+    for cp in adapt.findall('{*}ContentProtection') + video['rep'].findall('{*}ContentProtection'):
         low = (_attr_local(cp, 'schemeIdUri') or '').lower()
         if 'mp4protection' in low:
             v = (_attr_local(cp, 'value') or 'cenc').lower()
@@ -947,99 +905,68 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None):
         else:
             drm, kf = 'cenc-unknown', ''
 
-    # ---- 编码判定走 init 段（复用 mp4_judge，不改判定算法） ----
-    rep = None
-    for rp in _iter_local(adapt, 'Representation'):
-        rep = rp
-        break
-    init_tmpl = None
-    for tmpl in _iter_local(adapt, 'SegmentTemplate'):
-        t = _attr_local(tmpl, 'initialization')
-        if t:
-            init_tmpl = t
-            break
-    if not init_tmpl and rep is not None:
-        for tmpl in _iter_local(rep, 'SegmentTemplate'):
-            t = _attr_local(tmpl, 'initialization')
-            if t:
-                init_tmpl = t
-                break
-    av = ''
-    if init_tmpl:
-        rid = (_attr_local(rep, 'id') if rep is not None else '') or ''
-        init_path = init_tmpl.replace('$RepresentationID$', rid)
-        # ★ 寻址 base = final_url ⊕ 各层 BaseURL（MPD/Period/AdaptationSet/Representation）。
-        #   实测 TVB 的 BaseURL（如 '6/' '8/'）在 Period 层，缺它 init/分片 404。
-        base = final
-        for _b in (_direct_baseurl(root), _direct_baseurl(period),
-                   _direct_baseurl(adapt), _direct_baseurl(rep)):
-            if _b:
-                base = urljoin(base, _b)
+    out = dict(alive=True, container='dash', type='DASH', encryption=enc_value,
+               drm=drm, keyformat=kf, kid=kid, key_present=bool(drm == 'clearkey' and kid),
+               declared_width=video['width'], declared_height=video['height'],
+               av='未判定(init段未判定)', note='MPD:dynamic')
+    settings = _settings_from_net(net)
+    size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
+    for track, kind in ((video, 'video'), (audio, 'audio')):
+        if not track or not track['init']:
+            continue
         try:
-            _s2, init_body, _c2, _f2 = _fetch_ex(net, urljoin(base, init_path), ua, 131072)
-            j = mp4_judge(init_body)
-            if 'video' in j:
-                av = 'video'
-            elif 'audio-only' in j:
-                av = 'audio-only'
-        except Exception:  # noqa: BLE001 - init 段失败不影响 DRM 判定
-            av = ''
-
-    key_present = bool(drm == 'clearkey' and kid)
-    out = {'alive': True, 'container': 'dash', 'type': 'DASH',
-           'encryption': enc_value, 'drm': drm, 'keyformat': kf, 'kid': kid,
-           'key_present': key_present, 'note': 'MPD:%s' % (mpd_type or 'dynamic')}
-    if av:
-        out['av'] = av
-    elif drm == 'clearkey' and kid:
-        # §5.4 av 空缺兜底：密钥配套但编码未判定 -> 未判定（record 判 abnormal，不判 ok/fail）
-        out['av'] = '未判定(init段未判定)'
+            _, init, _, _ = _fetch_ex(net, track['init'], ua, 524288)
+            info = bitstream.inspect_mp4(init)
+            if not info or not info['has_' + kind]:
+                continue
+            if kind == 'video':
+                out.update(info)
+                out['av'] = 'video'
+                out['fps'] = info.get('fps') or track['fps']
+                if capture is not None:
+                    capture.append(init)
+            samples = []
+            segments = track['segments']
+            for idx, (uri, ms) in enumerate(segments if kind == 'video' else segments[-1:]):
+                try:
+                    data, elapsed, first, landed = _sample(net, uri, ua, size, deadline)
+                except (OSError, ValueError):
+                    if kind == 'audio':
+                        raise
+                    continue
+                fragment = bitstream.fragment_info(data, init)
+                if not fragment or not fragment['has_' + kind]:
+                    raise ValueError('invalid fragment')
+                if kind == 'video':
+                    out['has_audio'] = out['has_audio'] and fragment['has_audio']
+                    samples.append(_measurement(idx, uri, data, ms, elapsed, first, landed))
+                    if capture is not None:
+                        capture.append(data)
+                else:
+                    out.update(has_audio=True, audio_codec=info['audio_codec'])
+            if kind == 'video':
+                _metrics(out, samples, len(segments))
+        except Exception:
+            out.setdefault('verdict_reason', 'incomplete_samples')
+            if kind == 'audio':
+                out['audio_incomplete'] = True
+    if not out.get('has_video'):
         out['verdict_reason'] = 'init_undetermined'
-    else:
-        out['av'] = '未判定(无视频判定)'
+    elif not out.get('sample_count'):
+        out['verdict_reason'] = 'incomplete_samples'
+    _mark_quality(out, settings.get('quality'))
     return out
 
 
 def probe_flv(net, url, ua, limit=262144):
-    """FLV 探测：tag 9 视频 / tag 8 音频 / onMetaData 分辨率。"""
     try:
-        _st, data, ct = net.fetch(url, ua=ua, limit=limit)
-    except Exception as e:  # noqa: BLE001
-        return {'alive': False, 'why': type(e).__name__}
-    if data[:3] != b'FLV':
-        return {'alive': False, 'why': '非FLV:%s' % ct[:20]}
-    vt = at = 0
-    w = h = None
-    pos = 13
-    while pos + 11 < len(data):
-        tagtype = data[pos]
-        size = int.from_bytes(data[pos + 1:pos + 4], 'big')
-        if tagtype == 9:
-            vt += 1
-        elif tagtype == 8:
-            at += 1
-        chunk = data[pos + 11:pos + 11 + min(size, 600)]
-        if b'onMetaData' in chunk:
-            i = chunk.find(b'width')
-            if i > 0:
-                try:
-                    w = struct.unpack('>d', chunk[i + 5:i + 13])[0]
-                except Exception:  # noqa: BLE001
-                    pass
-            j = chunk.find(b'height')
-            if j > 0:
-                try:
-                    h = struct.unpack('>d', chunk[j + 5:j + 13])[0]
-                except Exception:  # noqa: BLE001
-                    pass
-        pos += 11 + size + 4
-        if vt > 3:
-            break
-    av = 'video' if vt > 0 else ('audio-only' if at > 0 else 'unknown')
-    res = {'alive': True, 'av': av, 'note': 'FLV 视频tag%d/音频tag%d' % (vt, at)}
-    if w and h:
-        res['note'] += ' %dx%d' % (int(w), int(h))
-    return res
+        _, data, _ = net.fetch(url, ua=ua, limit=limit)
+    except Exception as exc:
+        return _fail_result(exc)
+    info = bitstream.inspect_flv(data)
+    if not info:
+        return dict(alive=False, why='非FLV')
+    return dict(info, alive=True, av='video' if info['has_video'] else 'audio-only', note='FLV')
 
 
 def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_bytes=None,
@@ -1053,6 +980,9 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
     expect_drm / expect_kid：可选，来自清单（source.drm / source.kid），仅对 .mpd 生效，
     供 probe_dash 做"清单优先"的 DRM 分类与 kid 一致性护栏；缺省 None 时既有语义不变。
     """
+    if ipv6_disabled(url, _settings_from_net(net)):
+        return dict(unsupported=True, alive=False, reason='ipv6_disabled',
+                    verdict_reason='ipv6_disabled', type='unsupported')
     schemes = unsupported_schemes
     if schemes is None:
         schemes = _rules_from_net(net).get('unsupported_schemes')
@@ -1081,7 +1011,64 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
     return r
 
 
-def classify_verdict(result, client_caps):
+def _quality_reason(result, quality):
+    q = {**DEFAULT_SETTINGS['quality'], **(quality or {})}
+    reason = result.get('verdict_reason')
+    if reason in ('static_loop', 'init_undetermined', 'aes_undecryptable', 'encrypted_unverified'):
+        return reason
+    if not result.get('has_video', (result.get('av') or '').startswith('video')):
+        return 'audio_only'
+    audio_unknown = reason == 'incomplete_samples' and (
+        result.get('audio_incomplete') or result.get('has_audio') is None)
+    if q['require_audio'] and not result.get('has_audio') and not audio_unknown:
+        return 'no_audio'
+    if reason and reason != 'incomplete_samples':
+        return reason
+    minimum = q['min_deliverable_height']
+    for prefix in ('declared_', ''):
+        w, h = result.get(prefix + 'width'), result.get(prefix + 'height')
+        if not (w or h):
+            if not prefix and q['require_verified_resolution']:
+                return reason or 'unverified_resolution'
+            continue
+        label = quality_label_for(w, h)
+        if minimum in (1080, 2160):
+            if label != '4K' and (minimum == 2160 or label != '1080p'):
+                return 'below_min_resolution'
+        elif (h or 0) < minimum:
+            return 'below_min_resolution'
+    if reason:
+        return reason
+    if (result.get('bitrate_kbps') or 0) < q['min_video_bitrate_kbps']:
+        return 'low_bitrate'
+    if (result.get('ratio') or 0) >= min(q['max_deliverable_ratio'], THROUGHPUT_REALTIME_RATIO):
+        return 'slow'
+    return ''
+
+
+def _mark_quality(result, quality):
+    result['quality_label'] = quality_label_for(result.get('width'), result.get('height'))
+    reason = _quality_reason(result, quality)
+    if reason:
+        result.update(verdict='abnormal', verdict_reason=reason)
+
+
+def media_score(result, host):
+    label = quality_label_for(result.get('width'), result.get('height'))
+    base = {'4K': 600, '1080p': 450, '720p': 250, 'SD': 80}.get(label, 100)
+    fps = result.get('fps') or 0
+    base += 80 if fps >= 50 else 30 if fps >= 25 else 0
+    base += min(60, max(0, int(result.get('bitrate_kbps') or 0) // 100))
+    if result.get('has_audio') and result.get('has_video', True):
+        base += 50
+    ms = result.get('ttfb_ms')
+    if ms is not None:
+        base += 50 if ms < 300 else 30 if ms < 800 else 10 if ms < 1500 else -40
+    base += min(20, max(0, ChannelParser.host_score(host) // 5))
+    return base, int(round(base * throughput_factor(result.get('ratio') or 0)))
+
+
+def classify_verdict(result, client_caps, quality=None):
     """把"探测结果 + 客户端能力集"归约为 (verdict, profile, verdict_reason, caps_required)。
 
     纯函数（无副作用），record() 与统计口径共用，杜绝判定漂移。
@@ -1101,12 +1088,15 @@ def classify_verdict(result, client_caps):
     if result.get('unsupported'):
         verdict = 'unsupported'
         reason = result.get('reason') or reason or 'unsupported'
-    elif alive and av.startswith('video'):
+    elif alive and (av.startswith('video') or
+                    (container == 'hls' and enc in ('sample-aes', 'cenc', 'cbcs'))):
         if enc and not key_present:
             verdict, profile, reason = 'need_key', 'need-key', 'missing_key'
         else:
             allowed, missing = check_caps(caps_required, client_caps)
-            if allowed:
+            if allowed and (failure := _quality_reason(result, quality)):
+                verdict, reason = 'abnormal', failure
+            elif allowed:
                 verdict = 'ok'
                 profile = delivery_profile(enc, drm)
             else:
@@ -1114,7 +1104,7 @@ def classify_verdict(result, client_caps):
                 reason = 'caps:' + missing
     elif alive:
         verdict = 'abnormal'
-        reason = reason or (result.get('note') or result.get('why') or 'abnormal')
+        reason = reason or 'audio_only'
     elif reason:
         verdict = 'abnormal'   # 密钥不可达等"不惩罚源"的失败
     else:
@@ -1243,8 +1233,14 @@ class Verifier(object):
                           'drm': drm, 'key_present': key_present})
 
         verdict, profile, verdict_reason, caps_required = classify_verdict(
-            effective, self._client_caps())
+            effective, self._client_caps(), self.cfg.settings.get('quality'))
         caps_json = json.dumps(caps_required, sort_keys=True)
+        if verdict == 'abnormal' and verdict_reason:
+            note = 'slow_throughput' if verdict_reason == 'slow' else verdict_reason
+            if verdict_reason == 'below_min_resolution':
+                w, h = result.get('width'), result.get('height')
+                if w and h:
+                    note += f'({w}x{h})'
 
         conn.execute(
             'INSERT INTO verifications(source_id, ts, result, av, note, duration_ms) '
@@ -1257,13 +1253,46 @@ class Verifier(object):
         tail = (container, encryption, ns_drm, keyformat, ns_kid, caps_json, verdict_reason or None)
         ok_tail = (container, encryption, drm, keyformat, kid, caps_json, verdict_reason or None)
 
+        sid = source['id']
+        if verdict != 'ok' and _src('status') == 'active':
+            why = (result.get('why') or '').rsplit(':', 1)[-1]
+            if verdict_reason == 'incomplete_samples' or (verdict == 'fail' and (
+                    is_transport_reason(why) or retryable_status(result.get('code')))):
+                streak = int(_src('fail_streak') or 0) + 1
+                if streak < 2:
+                    # Retain once on transient jitter; persistent broken audio/window demotes on retry.
+                    conn.execute(
+                        'UPDATE sources SET media_verified_at=NULL, fail_streak=? WHERE id=?',
+                        (streak, sid))
+                    return verdict
+            conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
+            conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
+        if alive:
+            label = quality_label_for(result.get('width'), result.get('height'))
+            host = result.get('host') or urlkey.host(source['url'])
+            base, score = media_score(result, host)
+            tier = 'qualified' if verdict == 'ok' else 'rejected'
+            if verdict == 'need_client_cap' and not _quality_reason(result, self.cfg.settings.get('quality')):
+                tier = 'qualified'
+            conn.execute("""UPDATE sources SET width=?,height=?,fps=?,bitrate_kbps=?,
+                video_codec=?,audio_codec=?,has_audio=?,ttfb_ms=?,quality_label=?,quality_tier=?,
+                media_verified_at=?,base_score=?,score=? WHERE id=?""",
+                tuple(result.get(k) for k in ('width', 'height', 'fps', 'bitrate_kbps',
+                                               'video_codec', 'audio_codec', 'has_audio', 'ttfb_ms'))
+                + (label, tier, now, base, score, sid))
+            if result.get('ratio') is not None:
+                conn.execute("""INSERT INTO throughput_checks(source_id,ts,ratio,ok,reason)
+                                VALUES (?,?,?,1,'verify')""", (sid, now, result['ratio']))
+            if result.get('host'):
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                             ('landing:' + str(sid), hashlib.sha256(host.lower().encode()).hexdigest()))
         if verdict == 'ok':
             # 视频已验证 -> 上线；audio-only/不稳定/未判定保持 candidate（不占线路位）
             conn.execute(
                 "UPDATE sources SET av=?, status='active', profile=?, last_verified=?, "
                 'ok_streak=0, fail_streak=0, backoff_until=NULL, ' + cols + ' WHERE id=?',
                 (av, profile, now) + ok_tail + (source['id'],))
-            log.info('源 #%s 验证通过 -> active (%s)', source['id'], redact_url(source['url']))
+            log.info('源 #%s 验证通过 -> active', source['id'])
         elif verdict == 'unsupported':
             conn.execute(
                 "UPDATE sources SET status='unsupported', av=?, last_verified=?, "
@@ -1305,8 +1334,8 @@ class Verifier(object):
                    verdict_reason or None)
                 + (source['id'],))
             if until:
-                log.info('源 #%s 验证失败(fail_streak=%d), 冷却至 %s (%s)',
-                         source['id'], streak, until, redact_url(source['url']))
+                log.info('源 #%s 验证失败(fail_streak=%d), 冷却至 %s',
+                         source['id'], streak, until)
         return verdict
 
     def reevaluate_drm_pool(self):
@@ -1332,10 +1361,11 @@ class Verifier(object):
                     allowed, missing = check_caps(
                         self._parse_caps_req(r.get('caps_required')), caps)
                     if allowed:
-                        new_status = 'active'
+                        qualified = r['quality_tier'] == 'qualified' and r['media_verified_at']
+                        new_status = 'active' if qualified else 'candidate'
                         new_profile = delivery_profile(r.get('encryption'), r.get('drm'))
                         new_reason = None
-                        promoted += 1
+                        promoted += int(bool(qualified))
                     else:
                         new_status, new_profile = 'drm', 'unsupported-drm'
                         new_reason = 'caps:' + missing
@@ -1350,63 +1380,56 @@ class Verifier(object):
     _WEAK_MIN_LINES = 2
 
     def _line_counts(self):
-        """每频道有效线路数（active+video 且可投递 profile）——数量弱唯一口径。"""
-        marks = ','.join('?' * len(DELIVERABLE_PROFILES))
-        return {r['channel_key']: int(r['c']) for r in self.db.query(
-            "SELECT channel_key, COUNT(*) AS c FROM sources "
-            "WHERE status='active' AND av LIKE 'video%%' AND channel_key != '' "
-            "AND profile IN (%s) GROUP BY channel_key" % marks, DELIVERABLE_PROFILES)}
+        counts = {}
+        for row in active_routes(self.db):
+            if row['quality_tier'] not in ('pending', 'slow', 'rejected'):
+                key = row['channel_key']
+                counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def _clean_line_counts(self, channel_keys):
-        """每频道首发阵容（top max_lines active+video，按 score）里吞吐干净的线数。
-
-        干净 := 最近窗口折算因子 == 1.0（下载稳定快于实时）；无吞吐数据（非 hls
-        或未轮到吞吐探测）按干净计 —— "没测过"不等于"差"，避免把新上线/非 hls
-        频道错划成质量弱。窗口语义与 health.apply_throughput_scores 同源
-        （复用 throughput.throughput_window_factor；ok=0 按 THROUGHPUT_FAIL_RATIO 罚分计入）。
-        2026-09-25（方案A）：此前"数量够但全是慢线"的频道永远排不到验证预算
-        （翡翠台实测：9 条在役仅 1 条干净，21 个候选 4 天未复验）。
-        """
         h = self.cfg.settings['health']
         window = max(1, int(h.get('throughput_window', 3)))
-        realtime = float(h.get('throughput_realtime_ratio',
-                               THROUGHPUT_REALTIME_RATIO))
-        max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
+        realtime = float(h.get('throughput_realtime_ratio', THROUGHPUT_REALTIME_RATIO))
+        limit = int(self.cfg.settings['limits']['max_lines_per_channel'])
         out = dict.fromkeys((key for key in channel_keys if key), 0)
         keys = list(out)
+        positions = {}
         for start in range(0, len(keys), 500):
-            batch = keys[start:start + 500]
-            marks = ','.join('?' * len(batch))
-            # 保留同分按源 id 升序、同秒按检查 id 降序。先取每频道前 N 条，
-            # 再按 (source_id, ts) 索引截取窗口，避免把整个历史表读入内存。
-            rows = self.db.query(f"""
-                WITH ranked AS (
-                    SELECT id, channel_key, ROW_NUMBER() OVER (
-                        PARTITION BY channel_key ORDER BY score DESC, id ASC) AS pos
-                    FROM sources WHERE channel_key IN ({marks})
-                    AND status='active' AND av LIKE 'video%'
-                )
-                SELECT r.channel_key, r.id, c.id AS check_id, c.ok, c.ratio
-                FROM ranked r LEFT JOIN throughput_checks c ON c.id IN (
-                    SELECT id FROM throughput_checks WHERE source_id=r.id
-                    ORDER BY ts DESC, id DESC LIMIT ?
-                )
-                WHERE ? < 0 OR r.pos <= ?
-                ORDER BY r.channel_key, r.pos, c.ts DESC, c.id DESC
-            """, (*batch, window, max_lines, max_lines))
-            by_source = {}
-            for row in rows:
-                ratios = by_source.setdefault((row['channel_key'], row['id']), [])
-                if row['check_id'] is None:
+            for row in active_routes(self.db, keys[start:start + 500], window):
+                key = row['channel_key']
+                if row['quality_tier'] in ('pending', 'slow', 'rejected'):
                     continue
-                if not row['ok']:
-                    ratios.append(THROUGHPUT_FAIL_RATIO)
-                elif row['ratio'] is not None:
-                    ratios.append(float(row['ratio']))
-            for (key, _), ratios in by_source.items():
-                if not ratios or throughput_window_factor(ratios, realtime) >= 1.0:
+                positions[key] = positions.get(key, 0) + 1
+                if limit >= 0 and positions[key] > limit:
+                    continue
+                if not row['ratios'] or throughput_window_factor(row['ratios'], realtime) == 1:
                     out[key] += 1
         return out
+
+    def _active_reverify(self):
+        settings = self.cfg.settings
+        cutoff = iso_plus_hours(-int(settings.get('active_reverify_hours', 12)))
+        quota = max(0, int(settings.get('active_reverify_per_round', 30)))
+        pending = pending_channels(self.db)
+        if pending:
+            primary = self.db.query_one("""
+                SELECT COUNT(*) AS n FROM lineups l JOIN sources s ON s.id=l.source_id
+                WHERE l.rank=0 AND s.status='active' AND l.channel_key=s.channel_key""")['n']
+            quota = max(quota, int(settings['limits']['verify_batch']), primary, len(pending))
+        return self.db.query("""
+            WITH due AS (
+                SELECT s.id, l.rank, ROW_NUMBER() OVER (
+                    PARTITION BY s.channel_key, l.rank
+                    ORDER BY s.media_verified_at, s.score DESC, s.id) AS turn
+                FROM sources s LEFT JOIN lineups l
+                  ON s.id=l.source_id AND l.channel_key=s.channel_key
+                WHERE s.status='active' AND s.channel_key!=''
+                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
+            )
+            SELECT s.* FROM due JOIN sources s ON s.id=due.id
+            ORDER BY (due.rank IS NULL), due.rank, due.turn, s.media_verified_at,
+                     s.score DESC, s.id LIMIT ?""", (cutoff, quota))
 
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
@@ -1550,7 +1573,11 @@ class Verifier(object):
         probe_limit = int(self.cfg.settings['network'].get('probe_fetch_limit', 393216))
         schemes = self.cfg.rules.get('unsupported_schemes')
         probe_bytes = self.cfg.settings.get('aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes'])
-        batch = self._select_batch(batch_size)
+        batch = self._active_reverify()
+        if any(row['quality_tier'] == 'pending' for row in batch):
+            batch_size = max(0, batch_size - len(batch))
+        if batch_size:
+            batch.extend(self._select_batch(batch_size))
         # 2026-09-25（方案C）：陈旧拉黑复核配额，独立于候选批次追加
         if self.cfg.settings.get('blacklist_recheck_enabled',
                                  DEFAULT_SETTINGS['blacklist_recheck_enabled']):

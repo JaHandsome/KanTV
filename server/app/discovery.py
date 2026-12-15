@@ -22,9 +22,10 @@ import re
 import time
 
 from app import urlkey
-from app.db import delivery_profile, utcnow
+from app.db import delivery_profile, utcnow, iso_plus_hours
+from app.net import ipv6_disabled
 from app.schema import COLLISION_ORPHAN_STATUS
-from app.logutil import get_logger, redact_exc, redact_url
+from app.logutil import get_logger, redact_exc
 from app.parser import ChannelParser
 
 log = get_logger('discovery')
@@ -69,11 +70,11 @@ _URL_LIST_LAST_FETCH = {}
 #     2026-09-08 漏检复盘：dongyubin/IPTV 引用 YueChan/Live 用的正是 testingcf 镜像形态）
 _MINER_PATTERNS = (
     re.compile(r'raw\.githubusercontent\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)'
-               r'/(?:refs/heads/)?([^/\s]+?)/([\w./-]+\.(?:m3u|m3u8|txt))'),
+               r'/(?:refs/heads/)?([\w.-]+?)/([\w./-]+\.(?:m3u|m3u8|txt))(?!\w)'),
     re.compile(r'(?:[A-Za-z0-9-]+\.)*jsdelivr\.net/gh/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)'
-               r'@([^/\s]+?)/([\w./-]+\.(?:m3u|m3u8|txt))'),
+               r'@([\w.-]+?)/([\w./-]+\.(?:m3u|m3u8|txt))(?!\w)'),
     re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/blob/'
-               r'([^/\s]+?)/([\w./-]+\.(?:m3u|m3u8|txt))'),
+               r'([\w.-]+?)/([\w./-]+\.(?:m3u|m3u8|txt))(?!\w)'),
 )
 
 # 仓库主页形态（github.com/{user}/{repo}）：README"推荐/致谢"清单最常见形态。
@@ -113,50 +114,27 @@ class SeedProvider(object):
         """返回 [dict(url, name, channel_key, origin, status, av, score)]。"""
         out = []
 
-        def add(url, name, key, origin, status, av):
+        def add(url, name, key, origin):
             host = urlkey.host(url)
             out.append({
                 'url': url, 'name': name, 'channel_key': key, 'origin': origin,
-                'status': status, 'av': av,
+                'status': 'candidate', 'av': None,
                 'score': self.parser.host_score(host),
             })
 
-        # 1) 实测账本：ok 源直接 active（av 优先取自频道源统计.json 的媒体级验证结论）
+        # All seeds must pass the same media gate as discovered candidates.
         res = self._load_json('全国频道实测结果.json') or {}
-        stat = self._load_json('频道源统计.json') or {}
-        av_map, dead_map = {}, set()
-        for _n, r in stat.items():
-            for d in r.get('detail') or []:
-                if d.get('url'):
-                    av_map[d['url']] = d.get('av')
-            for d in r.get('dead_reverified') or []:
-                if d.get('url'):
-                    dead_map.add(d['url'])
-        for name, s in res.items():
+        for name, channel in res.items():
             key = self.parser.normalize_channel(name)
-            for item in s.get('all') or []:
-                if not item:
-                    continue
-                url, st = item[0], (item[1] if len(item) > 1 else '')
-                why = item[2] if len(item) > 2 else ''
-                if not url:
-                    continue
-                if url in av_map:
-                    av = av_map[url] or ''
-                    status = 'active' if av.startswith('video') else 'candidate'
-                    add(url, name, key, 'seed:shice', status, av or None)
-                elif url in dead_map:
-                    add(url, name, key, 'seed:shice', 'candidate', None)
-                elif st == 'ok':
-                    add(url, name, key, 'seed:shice', 'active', 'video')
-                else:
-                    add(url, name, key, 'seed:shice', 'candidate', None)
+            for item in channel.get('all') or []:
+                if item and item[0]:
+                    add(item[0], name, key, 'seed:shice')
 
         # 2) 预验证 8 条（港澳台，此前未入实测账本）
         pre = self._load_json('preverified.json') or {}
         for name, url in pre.items():
             add(url, name, self.parser.normalize_channel(name),
-                'seed:preverified', 'active', 'video')
+                'seed:preverified')
 
         # 3) 网关图：396 频道 659 条网关线路（多数会被黑名单规则拦截）
         gw = self._load_json('gateway_map.json') or {}
@@ -164,7 +142,7 @@ class SeedProvider(object):
             key = self.parser.normalize_channel(name)
             for url in urls or []:
                 if url:
-                    add(url, name, key, 'gateway_map', 'candidate', None)
+                    add(url, name, key, 'gateway_map')
         return out
 
 
@@ -191,7 +169,7 @@ class RepoProvider(object):
                 body = self.net.fetch_retry(url, limit=limit)
                 return body.decode('utf-8', 'ignore'), url
             except Exception as e:  # noqa: BLE001 - 单仓失败只记日志不中断
-                log.error('仓库拉取失败 %s (%s): %s', row['repo'], redact_url(url), redact_exc(e))
+                log.error('仓库拉取失败 %s: %s', row['repo'], redact_exc(e))
         return None, None
 
     def collect(self):
@@ -292,8 +270,20 @@ class RepoMinerProvider(object):
                 url = 'https://data.jsdelivr.com/v1/packages/gh/%s@%s' % (repo, branch)
                 _st, body, _ct = self.net.fetch(url, limit=262144)
                 data = json.loads(body.decode('utf-8', 'ignore'))
-                names = [f.get('name', '') for f in data.get('files') or []
-                         if f.get('type') == 'file']
+                names = []
+
+                def walk(files, prefix='', depth=0):
+                    for child in files:
+                        name = child.get('name', '')
+                        if not name or name in ('.', '..') or not re.fullmatch(r'[\w.-]+', name):
+                            continue
+                        if child.get('type') == 'file':
+                            names.append(prefix + name)
+                        elif depth < 3 and name.lower() in (
+                                'live', 'tv', 'output', 'data', 'streams', 'countries',
+                                'iptv', 'm3u', 'playlist', 'playlists', 'categories'):
+                            walk(child.get('files', []), prefix + name + '/', depth + 1)
+                walk(data.get('files') or [])
                 if not names:
                     continue
                 cands = [n for n in names
@@ -331,8 +321,17 @@ class RepoMinerProvider(object):
             return 0
 
         rows = self.db.query(
-            'SELECT repo, branch FROM repos WHERE enabled=1 OR last_ok IS NOT NULL '
-            'ORDER BY enabled DESC, last_ok DESC LIMIT ?', (readme_n,))
+            'SELECT DISTINCT repo, branch FROM repos WHERE enabled=1 OR last_ok IS NOT NULL '
+            'ORDER BY repo,branch')
+        if not rows:
+            return 0
+        offset = int(self.db.get_meta('miner_cursor', '0')) % len(rows)
+        self.db.set_meta('miner_cursor', (offset + readme_n) % len(rows))
+        rows = (rows[offset:] + rows[:offset])[:readme_n]
+        now = utcnow()
+        cooldown = {k: v for k, v in json.loads(self.db.get_meta('miner_cooldown', '{}')).items()
+                    if v > now}
+        until = iso_plus_hours(24)
         # 禁用仓库 README 仍可作为挖矿入口（仅读 README，不参与清单拉取）——
         # 2026-09-08 漏检复盘：清单内唯一引用 YueChan/Live 的 0610840119/iptv-api 当时被禁用
         known = {(r['repo'], r['branch'], r['path'])
@@ -342,23 +341,31 @@ class RepoMinerProvider(object):
         for row in rows:
             text = self._fetch_readme(row['repo'], row['branch'])
             cands.extend(self.extract_candidates(text, row['repo'], row['branch'], known))
-        if not cands:
-            return 0
-        added = 0
-        for repo, branch, path in cands[:validate_n]:
-            if added >= max_add:
+        added = attempted = expanded = 0
+        for repo, branch, path in dict.fromkeys(cands):
+            if attempted >= validate_n or added >= max_add:
                 break
             if not branch:   # 主页候选：已在表则跳过；否则展开为文件候选再校验
-                if repo in existing_repos:
+                if repo in existing_repos or repo in cooldown or expanded >= validate_n:
                     continue
+                expanded += 1
                 file_cands = self._expand_home(repo)
+                if not file_cands:
+                    cooldown[repo] = until
             else:
                 file_cands = [(branch, path)]
+            if file_cands and not branch and all(
+                    f'{repo}@{b}/{p}' in cooldown for b, p in file_cands):
+                cooldown[repo] = min(cooldown[f'{repo}@{b}/{p}'] for b, p in file_cands)
+                continue
             for br, p in file_cands:
-                if (repo, br, p) in known:
+                key = f'{repo}@{br}/{p}'
+                if attempted >= validate_n or key in cooldown or (repo, br, p) in known:
                     continue
+                attempted += 1
                 ok, n = self._validate(repo, br, p)
                 if not ok:
+                    cooldown[key] = until
                     continue
                 self.db.execute(
                     'INSERT OR IGNORE INTO repos(repo, branch, path, channel, enabled, note) '
@@ -367,10 +374,11 @@ class RepoMinerProvider(object):
                      'miner: %s 校验通过(%d 条)%s'
                      % (utcnow()[:10], n, ' home展开' if not branch else '')))
                 added += 1
+                known.add((repo, br, p))
+                existing_repos.add(repo)
                 log.info('挖矿: 新仓库入库 %s@%s/%s (%d 条)', repo, br, p, n)
                 break   # 每仓每轮只收 1 个文件, 与直链候选语义一致
-        if cands[validate_n:]:
-            log.info('挖矿: 本轮剩余 %d 条候选未校验(下轮优先)', len(cands) - validate_n)
+        self.db.set_meta('miner_cooldown', json.dumps(cooldown))
         return added
 
 
@@ -424,7 +432,7 @@ class UrlListProvider(object):
                                         limit=self._fetch_limit())
             return body.decode('utf-8', 'ignore')
         except Exception as e:  # noqa: BLE001 - 单清单失败只记日志
-            log.error('URL 清单拉取失败 %s (%s): %s', item.get('id'), redact_url(str(url)), redact_exc(e))
+            log.error('URL 清单拉取失败 %s: %s', item.get('id'), redact_exc(e))
             return None
 
     def _entries(self, item, text):
@@ -439,7 +447,7 @@ class UrlListProvider(object):
             rec = {
                 'url': url,
                 'name': e.name,
-                'channel_key': self.parser.normalize_channel(e.name),
+                'channel_key': self.parser.entry_key(e),
                 'origin': origin,
                 'status': 'candidate',
                 'av': None,
@@ -591,7 +599,7 @@ class SourceDiscovery(object):
         #    记录以 dict 承载：除身份字段外，透传 container/drm/encryption/keyformat/
         #    kid/drm_key/caps_required/profile（HK MPD 路线；dict 分支才有，Entry 分支恒 None）。
         #    profile 由 derive_profile() 派生（显式值优先）——唯一判据见 db.delivery_profile。
-        seen = {}
+        seen, origins = {}, set()
         blocked = 0
         for raw in entries:
             if isinstance(raw, dict):
@@ -617,7 +625,7 @@ class SourceDiscovery(object):
                 rec = {
                     'url': (raw.url or '').strip(),
                     'name': raw.name or '',
-                    'channel_key': '',
+                    'channel_key': self.parser.entry_key(raw),
                     'status': 'candidate',
                     'av': None,
                     'origin': default_origin,
@@ -659,6 +667,10 @@ class SourceDiscovery(object):
             status = rec['status']
             if is_blocked:
                 status = 'blacklisted'
+            rec['_ipv6_disabled'] = ipv6_disabled(url, self.cfg.settings)
+            if status != 'blacklisted' and rec['_ipv6_disabled']:
+                status = 'unsupported'
+            origins.add((uk, rec['origin']))
             if uk not in seen:
                 rec.update({
                     'url_hash': h,
@@ -727,7 +739,9 @@ class SourceDiscovery(object):
                     origin = rec['origin'] if refresh_media else old['origin']
                     to_refresh.append((now, rec['url'], rec['url_hash'], uk,
                                        rec['key_source'], observed_at, origin) + media + (sid,))
-                if changed or old['status'] == COLLISION_ORPHAN_STATUS:
+                restored = (old['status'] == 'unsupported' and old['verdict_reason'] == 'ipv6_disabled'
+                            and not rec['_ipv6_disabled'] and rec['status'] != 'blacklisted')
+                if changed or restored or old['status'] == COLLISION_ORPHAN_STATUS:
                     to_invalidate.append(sid)
             else:
                 to_insert.append((
@@ -759,9 +773,21 @@ class SourceDiscovery(object):
                 conn.executemany(
                     "UPDATE sources SET status=CASE WHEN status='blacklisted' THEN status "
                     "ELSE 'candidate' END, av=NULL, last_verified=NULL, verdict_reason=NULL, "
-                    "backoff_until=NULL WHERE id=?", [(sid,) for sid in to_invalidate])
+                    "media_verified_at=NULL,quality_tier=NULL,quality_label=NULL,width=NULL,height=NULL,"
+                    "fps=NULL,bitrate_kbps=NULL,video_codec=NULL,audio_codec=NULL,has_audio=NULL,"
+                    "ttfb_ms=NULL,backoff_until=NULL WHERE id=?", [(sid,) for sid in to_invalidate])
                 conn.executemany('DELETE FROM lineups WHERE source_id=?',
                                 [(sid,) for sid in to_invalidate])
+            conn.executemany("""
+                INSERT INTO source_origins(source_id,origin,first_seen,last_seen)
+                SELECT id,?,?,? FROM sources WHERE url_key=?
+                ON CONFLICT(source_id,origin) DO UPDATE SET last_seen=excluded.last_seen""",
+                [(origin, now, now, uk) for uk, origin in origins])
+            conn.executemany("""UPDATE sources SET status='unsupported',verdict_reason='ipv6_disabled'
+                                WHERE url_key=? AND status!='blacklisted'""",
+                             [(uk,) for uk, rec in seen.items() if rec['_ipv6_disabled']])
+            conn.executemany("""UPDATE sources SET channel_key=? WHERE url_key=? AND channel_key=''""",
+                             [(rec['channel_key'], uk) for uk, rec in seen.items() if rec['channel_key']])
         return new, dup, blocked
 
     # ---------- 主流程 ----------
