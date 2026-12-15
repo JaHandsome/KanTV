@@ -24,23 +24,33 @@ class HubRouteRegistry(
 ) {
     private var memoPayload: String? = null
     private var memoSubscription: HubSubscription? = null
+    private var memoByInternal: Map<String, HubChannel> = emptyMap()
 
     /** 当前已持久化的订阅；解析失败或从未成功时返回 null。 */
     @Synchronized
     fun subscription(): HubSubscription? {
-        val payload = store.appliedPayload() ?: return null
+        val payload = store.appliedPayload() ?: run {
+            memoPayload = null
+            memoSubscription = null
+            memoByInternal = emptyMap()
+            return null
+        }
         if (payload == memoPayload) return memoSubscription
         val parsed = (HubSubscriptionParser.parse(payload) as? HubParseOutcome.Parsed)?.subscription
         memoPayload = payload
         memoSubscription = parsed
+        memoByInternal = parsed?.channels?.associateBy { HubChannelIdentity.internalId(it.channelId) }.orEmpty()
         return parsed
     }
 
     fun serverChannelIdForInternal(internalChannelId: String): String? =
         channelForInternal(internalChannelId)?.channelId
 
-    fun channelForInternal(internalChannelId: String): HubChannel? =
-        subscription()?.channels?.firstOrNull { HubChannelIdentity.internalId(it.channelId) == internalChannelId }
+    @Synchronized
+    fun channelForInternal(internalChannelId: String): HubChannel? {
+        subscription()
+        return memoByInternal[internalChannelId]
+    }
 
     /** 某频道的可播放线路（按服务端 score 降序，且只保留本机 caps 覆盖的 route）。 */
     fun plansForInternal(internalChannelId: String, caps: List<String> = HubCaps.declared): List<HubRoutePlan> {

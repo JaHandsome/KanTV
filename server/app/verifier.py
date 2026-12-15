@@ -1258,9 +1258,13 @@ class Verifier(object):
             why = (result.get('why') or '').rsplit(':', 1)[-1]
             if verdict_reason == 'incomplete_samples' or (verdict == 'fail' and (
                     is_transport_reason(why) or retryable_status(result.get('code')))):
-                # Retain the last complete measurement and lineup. Health owns failure streaks.
-                conn.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
-                return verdict
+                streak = int(_src('fail_streak') or 0) + 1
+                if streak < 2:
+                    # Retain once on transient jitter; persistent broken audio/window demotes on retry.
+                    conn.execute(
+                        'UPDATE sources SET media_verified_at=NULL, fail_streak=? WHERE id=?',
+                        (streak, sid))
+                    return verdict
             conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
         if alive:

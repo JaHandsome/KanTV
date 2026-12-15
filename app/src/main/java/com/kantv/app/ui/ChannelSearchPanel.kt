@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ===== 纯逻辑（无 View 依赖，可在 JVM 单测） =====
 
@@ -179,6 +180,8 @@ class ChannelSearchPanel(
     private var hits: List<ChannelSearchHit> = emptyList()
     private var guide: EpgGuide? = null
     private var aliasByServerId: Map<String, List<String>> = emptyMap()
+    private var badgeByChannelId: Map<String, String> = emptyMap()
+    private var serverIdByChannelId: Map<String, String> = emptyMap()
 
     private var container: View? = null
     private var previewText: TextView? = null
@@ -195,18 +198,20 @@ class ChannelSearchPanel(
 
     val isShowing: Boolean get() = container?.isAttachedToWindow == true
 
-    /** 打开面板：重置输入与筛选，建视图并异步加载 EPG。 */
+    /** 打开面板：重置输入与筛选，先渲染即时列表，再在后台批量加载画质元数据、别名与 EPG。 */
     fun show() {
         hide()
         val opened = ++generation
         query = ""
         preset = ChannelSearchPreset.ALL
         guide = null
-        aliasByServerId = aliasesByChannelId(host.aliasTable())
+        aliasByServerId = emptyMap()
+        badgeByChannelId = emptyMap()
+        serverIdByChannelId = emptyMap()
         build()
         rebuildItems()
-        renderResults()
-        loadEpg(opened)
+        renderResults(resetScroll = true)
+        loadMetadataAndEpg(opened)
     }
 
     /** 关闭面板：收起软键盘、作废未完成的 EPG 填充并移除视图。 */
@@ -326,7 +331,7 @@ class ChannelSearchPanel(
                     val value = s?.toString().orEmpty()
                     if (value != query) {
                         query = value
-                        renderResults()
+                        renderResults(resetScroll = true)
                     }
                 }
             })
@@ -340,7 +345,7 @@ class ChannelSearchPanel(
             capsule(entry.label) {
                 preset = entry
                 applyPresetState()
-                renderResults()
+                renderResults(resetScroll = true)
             }.also { button ->
                 button.id = View.generateViewId()
                 capsuleRow.addView(button, LinearLayout.LayoutParams(0, ui.dp(SEARCH_CAPSULE_DP), 1f).apply {
@@ -516,13 +521,13 @@ class ChannelSearchPanel(
     private fun appendQuery(key: Char?) {
         query = if (key == null) query.dropLast(1) else (query + key).take(MAX_QUERY)
         systemInput?.let { if (it.text.toString() != query) it.setText(query) }
-        renderResults()
+        renderResults(resetScroll = true)
     }
 
     private fun clearQuery() {
         query = ""
         systemInput?.setText("")
-        renderResults()
+        renderResults(resetScroll = true)
     }
 
     private fun systemInputVisible(): Boolean = systemInput?.visibility == View.VISIBLE
@@ -571,20 +576,21 @@ class ChannelSearchPanel(
             ChannelSearchItem(
                 channel = channel,
                 category = ChannelDirectory.category(channel),
-                qualityBadge = host.qualityBadge(channel.id),
+                qualityBadge = badgeByChannelId[channel.id],
                 currentProgramme = schedules?.get(channel.id)?.window(now)?.current?.title,
-                aliases = host.serverChannelId(channel.id)?.let { aliasByServerId[it] }.orEmpty(),
+                aliases = serverIdByChannelId[channel.id]?.let { aliasByServerId[it] }.orEmpty(),
             )
         }
     }
 
-    private fun renderResults() {
+    private fun renderResults(resetScroll: Boolean = false) {
         renderPreview()
         hits = ChannelSearchEngine.search(items, query, preset)
         statusText?.text = searchStatusText(query, preset, hits.size)
         val rows = resultColumn ?: return
-        val focusedChannelId = (activity.currentFocus?.tag as? ChannelSearchHit)?.item?.channel?.id
+        val focusedChannelId = if (resetScroll) null else (activity.currentFocus?.tag as? ChannelSearchHit)?.item?.channel?.id
         rows.removeAllViews()
+        if (resetScroll) resultScroll?.scrollTo(0, 0)
         val current = host.currentChannel()
         resultButtons = hits.map { hit ->
             val row = searchResultRowText(hit, hit.item.channel.id == current?.id)
@@ -661,9 +667,26 @@ class ChannelSearchPanel(
         return text
     }
 
-    private fun loadEpg(opened: Long) {
+    private fun loadMetadataAndEpg(opened: Long) {
         scope.launch {
-            val loaded = host.loadEpg(host.channels().map { it.toEpgChannelRef() })
+            val channels = host.channels()
+            val (aliases, badges, serverIds) = withContext(Dispatchers.IO) {
+                val aliases = aliasesByChannelId(host.aliasTable())
+                val badges = HashMap<String, String>(channels.size)
+                val serverIds = HashMap<String, String>(channels.size)
+                channels.forEach { channel ->
+                    host.qualityBadge(channel.id)?.let { badges[channel.id] = it }
+                    host.serverChannelId(channel.id)?.let { serverIds[channel.id] = it }
+                }
+                Triple(aliases, badges, serverIds)
+            }
+            if (opened != generation || container?.isAttachedToWindow != true) return@launch
+            aliasByServerId = aliases
+            badgeByChannelId = badges
+            serverIdByChannelId = serverIds
+            rebuildItems()
+            renderResults()
+            val loaded = host.loadEpg(channels.map { it.toEpgChannelRef() })
             if (opened != generation || container?.isAttachedToWindow != true) return@launch
             guide = loaded
             rebuildItems()
