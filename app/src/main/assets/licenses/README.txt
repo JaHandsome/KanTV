@@ -9,9 +9,8 @@ POM evidence, and preserved archive notices. R8 may remove unused classes;
 the list intentionally accounts for every resolved runtime input.
 
 Apache-2.0: AndroidX-Media3-Apache-2.0.txt plus the original notices in
-runtime-notices/. This includes Kotlin, coroutines, Guava, Okio, SnakeYAML,
-Material, and the AndroidX components identified in the runtime index.
-DataStore's repackaged protobuf 4.28.2: Protobuf-BSD-3-Clause.txt.
+runtime-notices/. This includes Kotlin, coroutines, Guava, SnakeYAML,
+and the AndroidX components identified in the runtime index.
 Google Play services base, basement, FIDO and tasks: Android-SDK-License.txt;
 their original third_party_licenses.txt/json are preserved in runtime-notices/.
 These four components are not represented as Apache-licensed libraries.

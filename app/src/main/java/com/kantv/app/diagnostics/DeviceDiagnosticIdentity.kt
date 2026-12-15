@@ -9,8 +9,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
+import android.webkit.WebView
 import androidx.core.content.edit
-import androidx.webkit.WebViewCompat
 import java.util.UUID
 
 data class DeviceDecoderCapability(
@@ -135,7 +135,7 @@ data class DeviceDiagnosticIdentity(
                 thermalStatus = if (Build.VERSION.SDK_INT >= 29) power?.currentThermalStatus ?: -1 else -1,
                 decoderCapabilities = if (!includeDecoderCapabilities) emptyList() else identityReadLanes.full(),
                 webViewVersion = bounded(runCatching {
-                    WebViewCompat.getCurrentWebViewPackage(context)?.versionName
+                    WebView.getCurrentWebViewPackage()?.versionName
                 }.getOrNull()),
             )
         }

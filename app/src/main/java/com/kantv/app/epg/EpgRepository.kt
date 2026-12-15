@@ -13,6 +13,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.Properties
 
 object DefaultEpgSources {
@@ -41,6 +43,7 @@ class DefaultEpgRepository(
 ) : EpgRepository {
     private val cacheRoot = File(cacheDir, "epg")
     private val loadMutex = Mutex()
+    private var legacyCacheChecked = false
     private var memoryEntry: MemoryGuide? = null
 
     companion object {
@@ -61,6 +64,17 @@ class DefaultEpgRepository(
         nowMs: Long,
     ): EpgGuide = withContext(ioDispatcher) {
         loadMutex.withLock {
+            if (!legacyCacheChecked) {
+                legacyCacheChecked = true
+                runCatching {
+                    val legacy = File(cacheRoot, "epg").toPath()
+                    if (Files.isDirectory(legacy, LinkOption.NOFOLLOW_LINKS)) {
+                        Files.walk(legacy).use { paths ->
+                            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                        }
+                    }
+                }
+            }
             val uniqueChannels = channels.distinctBy { it.channelId }
             val signature = channelSignature(uniqueChannels)
             memoryEntry?.takeIf { memory ->

@@ -2,6 +2,7 @@ package com.kantv.app.update
 
 import android.app.Activity
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
@@ -34,39 +35,78 @@ data class LanUpdateConfiguration(val latestEndpoint: String, val token: String)
 object LanUpdateConfig {
     private const val PREFS = "lan_update"
     private const val DEFAULTS_APPLIED = "defaults_applied"
+    private const val DEFAULTS_VERSION_CODE = "defaults_version_code"
 
     fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun initializeBundledDefaults(context: Context) {
-        if (!LanUpdateEndpointPolicy.validLatestEndpoint(BuildConfig.UPDATE_DEFAULT_ENDPOINT) ||
-            !LanUpdateEndpointPolicy.validToken(BuildConfig.UPDATE_DEFAULT_TOKEN)
-        ) return
-        val prefs = preferences(context)
-        if (prefs.getBoolean(DEFAULTS_APPLIED, false)) return
-        prefs.edit {
-            if (!prefs.contains("endpoint") && !prefs.contains("token")) {
-                putString("endpoint", BuildConfig.UPDATE_DEFAULT_ENDPOINT)
-                putString("token", BuildConfig.UPDATE_DEFAULT_TOKEN)
-                putString("status", "已配置 Home NAS 更新服务，尚未检查")
-            }
-            putBoolean(DEFAULTS_APPLIED, true)
-        }
-    }
-
-    fun read(context: Context): LanUpdateConfiguration? {
-        initializeBundledDefaults(context)
-        val prefs = preferences(context)
-        val endpoint = prefs.getString("endpoint", "").orEmpty()
-        val token = prefs.getString("token", "").orEmpty()
-        return if (LanUpdateEndpointPolicy.validLatestEndpoint(endpoint) && LanUpdateEndpointPolicy.validToken(token)) {
+    internal fun bundledDefaults(
+        endpoint: String = BuildConfig.UPDATE_DEFAULT_ENDPOINT,
+        token: String = BuildConfig.UPDATE_DEFAULT_TOKEN,
+    ): LanUpdateConfiguration? =
+        if (LanUpdateEndpointPolicy.validLatestEndpoint(endpoint) && LanUpdateEndpointPolicy.validToken(token)) {
             LanUpdateConfiguration(endpoint, token)
         } else null
+
+    internal fun shouldReapplyBundledDefaults(
+        defaultsApplied: Boolean,
+        appliedVersionCode: Int,
+        currentVersionCode: Int,
+        currentEndpoint: String?,
+        currentToken: String?,
+        defaultEndpoint: String,
+        defaultToken: String,
+    ): Boolean {
+        if (bundledDefaults(defaultEndpoint, defaultToken) == null) return false
+        return !defaultsApplied || appliedVersionCode != currentVersionCode ||
+            currentEndpoint != defaultEndpoint || currentToken != defaultToken
+    }
+
+    fun initializeBundledDefaults(context: Context) {
+        read(context)
+    }
+
+    fun read(context: Context): LanUpdateConfiguration? =
+        read(bundledDefaults(), BuildConfig.VERSION_CODE) { preferences(context) }
+
+    internal fun read(
+        defaults: LanUpdateConfiguration?,
+        versionCode: Int,
+        preferences: () -> SharedPreferences,
+    ): LanUpdateConfiguration? {
+        // A public build must neither consult nor erase a previous paired build's preferences.
+        if (defaults == null) return null
+        val prefs = preferences()
+        if (shouldReapplyBundledDefaults(
+                defaultsApplied = prefs.getBoolean(DEFAULTS_APPLIED, false),
+                appliedVersionCode = prefs.getInt(DEFAULTS_VERSION_CODE, 0),
+                currentVersionCode = versionCode,
+                currentEndpoint = prefs.getString("endpoint", null),
+                currentToken = prefs.getString("token", null),
+                defaultEndpoint = defaults.latestEndpoint,
+                defaultToken = defaults.token,
+            )
+        ) {
+            prefs.edit {
+                putString("endpoint", defaults.latestEndpoint)
+                putString("token", defaults.token)
+                putString("status", "已配置 Home NAS 更新服务，尚未检查")
+                putBoolean(DEFAULTS_APPLIED, true)
+                putInt(DEFAULTS_VERSION_CODE, versionCode)
+            }
+        }
+        return defaults
     }
 }
 
 object LanUpdateStatusStore {
-    fun text(context: Context): String = LanUpdateConfig.preferences(context)
-        .getString("status", "未配置 Home NAS 更新服务").orEmpty()
+    private const val UNCONFIGURED = "未配置 Home NAS 更新服务"
+
+    fun text(context: Context): String = text(LanUpdateConfig.bundledDefaults()) {
+        LanUpdateConfig.preferences(context).getString("status", null)
+    }
+
+    internal fun text(defaults: LanUpdateConfiguration?, stored: () -> String?): String =
+        if (defaults == null) UNCONFIGURED else stored() ?: UNCONFIGURED
 
     fun record(context: Context, status: String, checkedAtMs: Long = 0L) {
         LanUpdateConfig.preferences(context).edit {

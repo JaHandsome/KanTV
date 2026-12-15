@@ -1,12 +1,6 @@
 {
   "files": [
     {
-      "file": "Protobuf-BSD-3-Clause.txt",
-      "sha256": "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d",
-      "source": "https://raw.githubusercontent.com/protocolbuffers/protobuf/v28.2/LICENSE",
-      "note": "DataStore 1.1.7 relocated RuntimeVersion.class OSS version constants: 4.28.2"
-    },
-    {
       "file": "Mozilla-MPL-2.0.txt",
       "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
       "source": "https://www.mozilla.org/media/MPL/2.0/index.txt",
@@ -38,7 +32,7 @@
     },
     {
       "file": "README.txt",
-      "sha256": "0bf3ea51eeca7230836a8801303cd08da30fd3b8751b594b7487869e99a52162",
+      "sha256": "8a44427a99b62828472c7314486badddc8e59086a85b29cd4a1461c704dc53cc",
       "source": "tools/apk_distribution/README.md",
       "note": "Runtime source/rights and component notice index"
     }

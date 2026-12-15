@@ -12,11 +12,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,9 +37,11 @@ import com.kantv.app.ui.ChannelBrowseNav
 import com.kantv.app.ui.ChannelBrowsePanel
 import com.kantv.app.ui.ChannelSourceLabels
 import com.kantv.app.util.Hashing
+import com.kantv.app.ui.PlaybackControlsPanel
 import com.kantv.app.ui.PlaybackMenuAction
 import com.kantv.app.ui.PlaybackMenuOverlay
 import com.kantv.app.ui.ScreenUi
+import com.kantv.app.ui.SettingsOverlayPanel
 import com.kantv.app.ui.TvDirectionalKeyGate
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.diagnostics.NativeDiagnosticsSampler
@@ -52,10 +50,8 @@ import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.playback.MainThreadRetryScheduler
 import com.kantv.app.playback.Media3PlaybackEngine
 import com.kantv.app.playback.AdaptivePlaybackEngine
-import com.kantv.app.playback.ContainerInfoSource
 import com.kantv.app.playback.OpeningStage
 import com.kantv.app.playback.PictureMode
-import com.kantv.app.playback.trackChoiceLabel
 import com.kantv.app.playback.PlaybackEngineFactory
 import com.kantv.app.playback.PlaybackKernel
 import com.kantv.app.playback.PlaybackCoordinator
@@ -65,13 +61,10 @@ import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.PlaybackDiagnostics
 import com.kantv.app.playback.PlaybackDiagnosticSnapshot
 import com.kantv.app.playback.PlaybackErrorKind
-import com.kantv.app.playback.PlaybackTrackInfo
 import com.kantv.app.playback.PlaybackTrackKind
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.SharedPreferencesSourcePlaybackProfileStore
-import com.kantv.app.playback.KernelSelectionReason
-import com.kantv.app.playback.StreamDeliveryReason
-import com.kantv.app.playback.StreamDeliveryStrategy
+import com.kantv.app.playback.SupportedWebLivePage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -84,6 +77,7 @@ import java.io.ByteArrayOutputStream
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
+    private val nativePlaybackOwner = "native_playback_" + System.identityHashCode(this)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var root: FrameLayout
     private lateinit var playerView: PlayerView
@@ -93,6 +87,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var coordinator: PlaybackCoordinator
     private val ui by lazy { ScreenUi(this) }
     private lateinit var browsePanel: ChannelBrowsePanel
+    private lateinit var controlsPanel: PlaybackControlsPanel
+    private lateinit var settingsPanel: SettingsOverlayPanel
     private val diagnostics = PlaybackDiagnostics(elapsedRealtimeMs = SystemClock::elapsedRealtime)
     private val sourceProfileStore by lazy { SharedPreferencesSourcePlaybackProfileStore(this) }
     // 原生播放诊断采样簇整体在 diagnostics/NativeDiagnosticsSampler（只采集/上报，不参与播放决策）；
@@ -173,8 +169,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var currentKernel: PlaybackKernel = PlaybackKernel.MEDIA3
-    private var subscriptionSummary: TextView? = null
-    private var subscriptions = emptyList<com.kantv.app.catalog.PlaylistSubscriptionEntity>()
     private val directionalKeyGate = TvDirectionalKeyGate()
     private var sourceMenu: PlaybackMenuOverlay? = null
 
@@ -214,7 +208,7 @@ class MainActivity : AppCompatActivity() {
         }
         when (result.data?.getStringExtra("destination")) {
             "exit" -> finish()
-            "settings" -> showSettings()
+            "settings" -> settingsPanel.showSettings()
             "guide" -> showGuide()
             else -> if (offset != 0) switchRelativeChannel(offset) else showChannelGroups()
         }
@@ -236,6 +230,8 @@ class MainActivity : AppCompatActivity() {
         buildRoot()
         hideSystemUi()
         browsePanel = ChannelBrowsePanel(this, root, ui, browseHost)
+        controlsPanel = PlaybackControlsPanel(this, root, ui, controlsHost)
+        settingsPanel = SettingsOverlayPanel(this, root, ui, settingsHost)
         // 无感启动（2026-09-20）：本地频道目录在 Room 里，直接监听渲染即可；
         // 不再先显示"正在读取本地频道…"再等目录准备——两个流程并行，谁先好谁先上屏。
 
@@ -256,10 +252,7 @@ class MainActivity : AppCompatActivity() {
             com.kantv.app.diagnostics.DiagnosticUploadConfig.schedule(this)
         }
         scope.launch {
-            repository.observeSubscriptions().collectLatest { updated ->
-                subscriptions = updated
-                if (screen == Screen.SUBSCRIPTIONS) subscriptionSummary?.text = subscriptionStatusText()
-            }
+            repository.observeSubscriptions().collectLatest(settingsPanel::updateSubscriptions)
         }
         scope.launch { ensureDefaultNasSubscription() }
         coordinator = PlaybackCoordinator(
@@ -277,7 +270,7 @@ class MainActivity : AppCompatActivity() {
             elapsedRealtimeMs = SystemClock::elapsedRealtime,
             onDiagnostic = ::recordNativeDiagnosticFact,
             onStateChanged = ::handlePlaybackStateChanged,
-            onTracksChanged = ::refreshTrackChoices,
+            onTracksChanged = controlsPanel::refreshTrackChoices,
             // Detailed counters are sampled by nativeDiagnosticTick every 3 seconds. Candidate
             // state transitions still reach recordNativeDiagnosticFact immediately; sampling on
             // every Media3 technical callback would turn high-rate audio/video telemetry into
@@ -309,7 +302,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onBlocked = { _, route ->
-                PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.release(nativePlaybackOwner)
                 stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
                 playerView.visibility = View.GONE
                 val name = activeChannel?.name ?: route.channelId
@@ -364,7 +357,7 @@ class MainActivity : AppCompatActivity() {
                         BuildConfig.DEV_PLAYLIST_URL.isNotBlank() -> importFromUrl(BuildConfig.DEV_PLAYLIST_URL)
                         // 首拍空列表不代表"没有频道"：目录可能还在后台准备。只有目录
                         // 准备完成后仍为空，才提示导入（避免首次安装闪现错误指引）。
-                        catalogPrepared -> showSettings("还没有频道，请先导入 M3U 播放源")
+                        catalogPrepared -> settingsPanel.showSettings("还没有频道，请先导入 M3U 播放源")
                         else -> Unit
                     }
                 } else if (activeChannelId == null && channels.isNotEmpty() && !importing) {
@@ -389,7 +382,7 @@ class MainActivity : AppCompatActivity() {
             nativeDiagnostics.close()
             nativeDiagnostics.shutdown()
         }
-        PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
+        PlaybackActivityFlag.release(nativePlaybackOwner)
         coordinator.release()
         scope.cancel()
         super.onDestroy()
@@ -429,7 +422,7 @@ class MainActivity : AppCompatActivity() {
             return if (sourceMenu?.handleKey(event) == true) true else super.dispatchKeyEvent(event)
         }
         if (event.keyCode == KeyEvent.KEYCODE_MENU) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && bootstrapped) showMenu()
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && bootstrapped) settingsPanel.showMenu()
             return true
         }
         val guardedDirectional = event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT) &&
@@ -516,7 +509,7 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    showControls()
+                    controlsPanel.showControls()
                     return true
                 }
             }
@@ -542,15 +535,15 @@ class MainActivity : AppCompatActivity() {
             null -> Unit
         }
         when (screen) {
-            Screen.TRACKS -> showControls()
-            Screen.STREAM_INFO -> showControls()
+            Screen.TRACKS -> controlsPanel.showControls()
+            Screen.STREAM_INFO -> controlsPanel.showControls()
             Screen.CONTROLS -> resumeTelevision()
-            Screen.SETTINGS -> if (activeChannelId == null) showMenu() else resumeTelevision()
-            Screen.SUBSCRIPTIONS -> showSettings()
-            Screen.OFFICIAL_SITES -> showSettings()
-            Screen.OFFICIAL_CHANNELS -> if (importing) showStatus("正在添加，请稍候…") else showOfficialSites()
+            Screen.SETTINGS -> if (activeChannelId == null) settingsPanel.showMenu() else resumeTelevision()
+            Screen.SUBSCRIPTIONS -> settingsPanel.showSettings()
+            Screen.OFFICIAL_SITES -> settingsPanel.showSettings()
+            Screen.OFFICIAL_CHANNELS -> if (importing) showStatus("正在添加，请稍候…") else settingsPanel.showOfficialSites()
             Screen.MENU -> resumeTelevision()
-            Screen.FULLSCREEN -> showMenu()
+            Screen.FULLSCREEN -> settingsPanel.showMenu()
             // GROUPS/CHANNELS/GUIDE 已在上方的回退链分支处理。
             else -> Unit
         }
@@ -601,12 +594,12 @@ class MainActivity : AppCompatActivity() {
     private fun handlePlaybackStateChanged(state: PlaybackUiState) {
         when (state) {
             is PlaybackUiState.Loading -> {
-                PlaybackActivityFlag.acquire(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 feedbackCollector.onStallEnded()
                 feedbackCollector.onWatchingStarted()
             }
             is PlaybackUiState.Recovering -> {
-                PlaybackActivityFlag.acquire(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 // 既有帧进度门 / 停帧检测驱动的恢复动作，等价于一次停帧。
                 feedbackCollector.onStallStarted()
                 feedbackCollector.onWatchingStarted()
@@ -616,7 +609,7 @@ class MainActivity : AppCompatActivity() {
                 refreshPlaybackCandidates()
             }
             is PlaybackUiState.Failed -> {
-                PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.release(nativePlaybackOwner)
                 feedbackCollector.onStallEnded()
                 feedbackCollector.onWatchingStopped()
                 feedbackCollector.onFailure(failReasonFor(state))
@@ -624,13 +617,13 @@ class MainActivity : AppCompatActivity() {
                 applyDeferredHubSubscription()
             }
             is PlaybackUiState.Idle -> {
-                PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.release(nativePlaybackOwner)
                 feedbackCollector.onWatchingStopped()
                 finishHubFeedback()
                 applyDeferredHubSubscription()
             }
             else -> {
-                PlaybackActivityFlag.acquire(NATIVE_PLAYBACK_OWNER)
+                PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 feedbackCollector.onStallEnded()
                 feedbackCollector.onWatchingStarted()
             }
@@ -851,7 +844,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchOfficialWeb(session: RouteSession, route: PlaybackRoute.OfficialWeb) {
         android.util.Log.i("KanTvRoute", "launchOfficialWeb provider=${route.page.provider}")
-        PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
+        PlaybackActivityFlag.release(nativePlaybackOwner)
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         playerView.visibility = View.GONE
         if (screen != Screen.FULLSCREEN) {
@@ -1016,7 +1009,7 @@ class MainActivity : AppCompatActivity() {
             this@MainActivity.showChannelSources(channel)
         override fun showGroupChannels(groupTitle: String?) =
             this@MainActivity.showGroupChannels(groupTitle)
-        override fun showSettings() = this@MainActivity.showSettings()
+        override fun showSettings() = settingsPanel.showSettings()
         override fun notifyProgrammeUnavailable(message: String) {
             Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
         }
@@ -1068,144 +1061,63 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private var controlsSummary: TextView? = null
-    private var trackChoiceButtons = listOf<Pair<Button, String?>>()
-    private var trackChoiceKind = PlaybackTrackKind.AUDIO
-    private var trackChoiceSession = 0L
-    private var trackMessage: TextView? = null
-    private fun showControls() {
-        clearOverlay()
-        screen = Screen.CONTROLS
-        val snapshot = diagnostics.currentSnapshot()
-        val channelName = channels.firstOrNull { it.id == activeChannelId }?.name ?: "当前频道"
-        val tracks = snapshot?.tracks.orEmpty()
-        val audio = tracks.firstOrNull { it.kind == PlaybackTrackKind.AUDIO && it.selected }
-        val panel = bottomPlaybackControlsPanel(channelName)
-        controlsSummary = ui.body("媒体播放 · ${audio?.let { trackChoiceLabel(it, tracks.filter { track -> track.kind == PlaybackTrackKind.AUDIO }.indexOf(it) + 1) } ?: "正在识别音轨"}")
-        panel.addView(controlsSummary)
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val first = ui.tvButton("音轨") { showTrackChoices(PlaybackTrackKind.AUDIO) }
-        val entries = mutableListOf(
-            first,
-            ui.tvButton("字幕") { showTrackChoices(PlaybackTrackKind.SUBTITLE) },
-            ui.tvButton("播放信息") { showStreamInfo() },
-        )
-        // 换源入口：观看中按右键就能到达。此前唯一入口是"频道列表里长按右键"，
-        // 而按下的第一帧就已经开始播放并跳到全屏，长按分支永远走不到——等于没有入口。
-        currentChannel()?.let { channel -> entries += ui.tvButton("来源") { showChannelSources(channel) } }
-        // 质量判断交回给用户：一次点击把这一刻钉住，不需要描述、不需要知道自己在哪条线路上。
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            entries += ui.tvButton("报错") { nativeDiagnostics.reportBadSource() }
-        }
-        entries.forEach { button ->
-            button.layoutParams = LinearLayout.LayoutParams(0, ui.dp(72), 1f).apply {
-                setMargins(ui.dp(5), ui.dp(5), ui.dp(5), ui.dp(5))
+    private val controlsHost = object : PlaybackControlsPanel.Host {
+        override fun open(page: PlaybackControlsPanel.Page) {
+            clearOverlay()
+            screen = when (page) {
+                PlaybackControlsPanel.Page.CONTROLS -> Screen.CONTROLS
+                PlaybackControlsPanel.Page.TRACKS -> Screen.TRACKS
+                PlaybackControlsPanel.Page.STREAM_INFO -> Screen.STREAM_INFO
             }
-            actions.addView(button)
         }
-        panel.addView(actions)
-        panel.post { first.requestFocus() }
+
+        override fun snapshot(): PlaybackDiagnosticSnapshot? = diagnostics.currentSnapshot()
+        override fun activeChannelName() = channels.firstOrNull { it.id == activeChannelId }?.name
+        override fun currentChannel() = this@MainActivity.currentChannel()
+        override fun showChannelSources(channel: ChannelEntity) = this@MainActivity.showChannelSources(channel)
+        override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?) =
+            coordinator.selectTrack(sessionId, kind, id)
+        override fun onAudioTrackSelected(sessionId: Long) = nativeDiagnostics.onAudioTrackSelected(sessionId)
+        override fun reportBadSource() = nativeDiagnostics.reportBadSource()
+        override fun showFullscreen() = this@MainActivity.showFullscreen()
     }
 
-    private fun bottomPlaybackControlsPanel(heading: String): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(ui.dp(24), ui.dp(16), ui.dp(24), ui.dp(20))
-            background = ui.rounded(0xE61A1E25.toInt(), 18)
-            addView(ui.title(heading))
-        }
-        root.addView(panel, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - ui.dp(32),
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply { bottomMargin = ui.dp(16) })
-        return panel
-    }
+    private val settingsHost = object : SettingsOverlayPanel.Host {
+        override val hasActiveChannel get() = activeChannelId != null
+        override val importing get() = this@MainActivity.importing
+        override val defaultPlaylistMode get() = this@MainActivity.defaultPlaylistMode
 
-    private fun showTrackChoices(kind: PlaybackTrackKind) {
-        clearOverlay()
-        screen = Screen.TRACKS
-        trackChoiceKind = kind
-        val snapshot = diagnostics.currentSnapshot()
-        trackChoiceSession = snapshot?.sessionId ?: 0L
-        val panel = ui.playbackPanel(if (kind == PlaybackTrackKind.AUDIO) "音轨" else "字幕", root)
-        trackMessage = ui.body(if (kind == PlaybackTrackKind.AUDIO) "选择音轨即可试听，打勾的是正在播放的音轨。" else "只能关闭独立字幕轨道；画面内嵌的字幕无法关闭。")
-        panel.addView(trackMessage)
-        val tracks = snapshot?.tracks.orEmpty().filter { it.kind == kind }
-        val choices = mutableListOf<Pair<Button, String?>>()
-        fun addChoice(id: String?, text: String) {
-            val button = ui.tvButton(text) {
-                if (!coordinator.selectTrack(trackChoiceSession, kind, id)) {
-                    trackMessage?.text = "切换未成功，轨道可能已变化。请返回后重新打开。"
-                } else if (kind == PlaybackTrackKind.AUDIO) {
-                    if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAudioTrackSelected(trackChoiceSession)
-                }
-                refreshTrackChoices()
+        override fun open(page: SettingsOverlayPanel.Page) {
+            clearOverlay()
+            screen = when (page) {
+                SettingsOverlayPanel.Page.MENU -> Screen.MENU
+                SettingsOverlayPanel.Page.SETTINGS -> Screen.SETTINGS
+                SettingsOverlayPanel.Page.OFFICIAL_SITES -> Screen.OFFICIAL_SITES
+                SettingsOverlayPanel.Page.OFFICIAL_CHANNELS -> Screen.OFFICIAL_CHANNELS
+                SettingsOverlayPanel.Page.SUBSCRIPTIONS -> Screen.SUBSCRIPTIONS
             }
-            panel.addView(button)
-            choices += button to id
         }
-        if (kind == PlaybackTrackKind.SUBTITLE) addChoice(null, "关闭字幕")
-        tracks.forEachIndexed { index, track ->
-            if (track.selectionId != null) addChoice(track.selectionId, trackChoiceLabel(track, index + 1))
-        }
-        if (tracks.isEmpty()) {
-            panel.addView(ui.body(if (kind == PlaybackTrackKind.AUDIO) "当前未检测到可选音轨。" else "当前未检测到可选字幕轨道。"))
-        }
-        // 音轨/字幕菜单只承担本类轨道的选择；声音同步与播放信息留在浮窗（showControls），
-        // 避免两个界面按钮互相复制导致菜单越叠越乱（2026-09-12 用户反馈）。
-        val back = ui.tvButton("继续看电视") { showFullscreen() }
-        panel.addView(back)
-        trackChoiceButtons = choices
-        refreshTrackChoices()
-        panel.post {
-            (choices.firstOrNull { it.first.isSelected && it.first.isEnabled }?.first
-                ?: (0 until panel.childCount).map { panel.getChildAt(it) }.firstOrNull { it is Button && it.isEnabled }
-                ?: back).requestFocus()
-        }
-    }
 
-    private fun refreshTrackChoices() {
-        if (screen == Screen.CONTROLS) {
-            val snapshot = diagnostics.currentSnapshot()
-            val tracks = snapshot?.tracks.orEmpty().filter { it.kind == PlaybackTrackKind.AUDIO }
-            val audio = tracks.firstOrNull { it.selected }
-            val name = channels.firstOrNull { it.id == activeChannelId }?.name ?: "当前频道"
-            controlsSummary?.text = "$name  ·  ${audio?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) } ?: "正在识别音轨"}"
+        override fun resumeTelevision() = this@MainActivity.resumeTelevision()
+        override fun showCurrentChannelList() = this@MainActivity.showCurrentChannelList()
+        override fun showStatus(text: String) = this@MainActivity.showStatus(text)
+        override fun importFromUrl(url: String) = this@MainActivity.importFromUrl(url)
+        override fun chooseFile() {
+            filePicker.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain", "*/*"))
         }
-        if (screen != Screen.TRACKS) return
-        val snapshot = diagnostics.currentSnapshot() ?: return
-        if (snapshot.sessionId != trackChoiceSession) return
-        val tracks = snapshot.tracks.filter { it.kind == trackChoiceKind }
-        val expectedIds = (if (trackChoiceKind == PlaybackTrackKind.SUBTITLE) listOf<String?>(null) else emptyList()) + tracks.mapNotNull { it.selectionId }
-        if (trackChoiceButtons.map { it.second } != expectedIds) {
-            showTrackChoices(trackChoiceKind)
-            return
-        }
-        trackChoiceButtons.forEach { (button, id) ->
-            val track = tracks.firstOrNull { it.selectionId == id }
-            val selected = if (id == null) tracks.none { it.selected } else track?.selected == true
-            button.isSelected = selected
-            val label = if (id == null) "关闭字幕" else track?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) } ?: "轨道已变化，请重新打开"
-            button.text = (if (selected) "✓  " else "    ") + label
-            button.isEnabled = id == null || (track != null && track.supported)
-        }
-    }
 
-    private fun showStreamInfo() {
-        clearOverlay()
-        screen = Screen.STREAM_INFO
-        val panel = ui.playbackPanel("播放信息", root)
-        val snapshot = diagnostics.currentSnapshot()
-        val channelName = channels.firstOrNull { it.id == activeChannelId }?.name ?: "当前频道"
-        @Suppress("DEPRECATION")
-        val displayMode = windowManager.defaultDisplay.mode
-        panel.addView(ui.body("屏幕输出：${displayMode.physicalWidth}×${displayMode.physicalHeight} · ${"%.1f".format(displayMode.refreshRate)} Hz\n画面：铺满屏幕\n屏幕输出与频道分辨率可能不同。"))
-        panel.addView(ui.body(snapshot?.let { formatDiagnosticSnapshot(channelName, it) } ?: "尚未读取到播放信息"))
-        val refresh = ui.tvButton("刷新信息") { showStreamInfo() }
-        panel.addView(refresh)
-        panel.addView(ui.tvButton("继续看电视") { showFullscreen() })
-        panel.post { refresh.requestFocus(); (panel.parent as? ScrollView)?.scrollTo(0, 0) }
+        override fun addOfficialChannels(pages: List<SupportedWebLivePage>) = this@MainActivity.addOfficialChannels(pages)
+        override fun installUpdate(onProgress: (String) -> Unit) {
+            com.kantv.app.update.LanUpdateManager.downloadAndInstall(
+                this@MainActivity,
+                callback = { status -> showSettingsResult(status) },
+                onProgress = onProgress,
+            )
+        }
+
+        override fun requestRefresh() {
+            com.kantv.app.catalog.PlaylistRefreshScheduler.requestRefresh(this@MainActivity, force = true)
+        }
     }
 
     private fun showGuide() = showChannelGroups()
@@ -1216,22 +1128,9 @@ class MainActivity : AppCompatActivity() {
         browsePanel.showGuide(channel)
     }
 
-    private fun showMenu() {
-        clearOverlay()
-        screen = Screen.MENU
-        val panel = ui.pagePanel(Gravity.CENTER_HORIZONTAL)
-        panel.addView(ui.title(getString(R.string.app_name)))
-        panel.addView(ui.tvButton("继续看电视") { resumeTelevision() })
-        panel.addView(ui.tvButton("频道与节目表") { showCurrentChannelList() })
-        panel.addView(ui.tvButton("设置") { showSettings() })
-        panel.addView(ui.tvButton("退出看电视") { finish() })
-        root.addView(panel, match())
-        panel.post { panel.getChildAt(if (activeChannelId == null) 2 else 1)?.requestFocus() }
-    }
-
     private fun showSettingsResult(message: String, origin: Screen = Screen.SETTINGS) {
         if (screen == origin && (origin == Screen.SETTINGS || origin == Screen.OFFICIAL_CHANNELS)) {
-            showSettings(message)
+            settingsPanel.showSettings(message)
         } else {
             if (screen == Screen.FULLSCREEN) renderPlaybackState(currentPlaybackState)
             else status.visibility = View.GONE
@@ -1239,130 +1138,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showSettings(message: String? = null) {
-        clearOverlay()
-        screen = Screen.SETTINGS
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("设置"))
-        panel.addView(ui.body(message ?: "可直接选择官网频道，无需 M3U 或频道枢纽。也可添加 M3U 订阅、官网地址与本地清单。\nM3U 订阅每小时更新，本地文件保持导入时的内容。"))
-        val official = ui.tvButton("选择官网频道（央视频 / 广东荔枝网 / 第一财经）") { showOfficialSites() }
-        official.id = View.generateViewId()
-        panel.addView(official)
-        val input = EditText(this).apply {
-            id = View.generateViewId()
-            hint = "输入 M3U 或已支持的直播网页地址"
-            setTextColor(WHITE)
-            setHintTextColor(0xFF9EA6B2.toInt())
-            textSize = 20f
-            isSingleLine = true
-            setText(BuildConfig.DEV_PLAYLIST_URL)
-            background = ui.rounded(0x99252B34.toInt(), 12)
-            setPadding(ui.dp(20))
-        }
-        panel.addView(input, LinearLayout.LayoutParams(matchSize, ui.dp(72)).apply { setMargins(0, ui.dp(12), 0, ui.dp(16)) })
-        val addAddress = ui.tvButton("添加订阅 / 官网地址") {
-            val value = input.text.toString().trim()
-            if (value.isNotEmpty()) importFromUrl(value) else showStatus("请输入播放源或直播网页地址")
-        }
-        addAddress.id = View.generateViewId()
-        official.nextFocusDownId = input.id
-        input.nextFocusUpId = official.id
-        input.nextFocusDownId = addAddress.id
-        addAddress.nextFocusUpId = input.id
-        panel.addView(addAddress)
-        panel.addView(ui.tvButton("从文件导入") { filePicker.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain", "*/*")) })
-        panel.addView(ui.tvButton("订阅更新（每小时）") { showSubscriptions() })
-        val updateStatus = ui.body("应用更新：${com.kantv.app.update.LanUpdateStatusStore.text(this)}")
-        panel.addView(updateStatus)
-        panel.addView(ui.body("版本：${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"))
-        val hubBase = com.kantv.app.catalog.HubConfig.read(this).endpoint.trimEnd('/')
-        panel.addView(ui.body(if (com.kantv.app.catalog.HubEndpointPolicy.validEndpoint(hubBase)) {
-            "已配置频道枢纽（自动更新）\n通用订阅：$hubBase/live.m3u（标准 M3U，可填入其他播放器）\n枢纽增强：$hubBase（多线路自动切换；配有回流凭据时回传播放结果）"
-        } else {
-            "未配置频道枢纽。内置官网频道可直接使用，也可在上方添加自己的 M3U 订阅或从文件导入。"
-        }))
-        panel.addView(ui.tvButton("检查并安装更新") {
-            com.kantv.app.update.LanUpdateManager.downloadAndInstall(
-                this,
-                callback = { status -> showSettingsResult(status) },
-                onProgress = { text -> updateStatus.text = text },
-            )
-        })
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            panel.addView(ui.tvButton("诊断状态") {
-                startActivity(android.content.Intent(this, com.kantv.app.diagnostics.DiagnosticSettingsActivity::class.java))
-            })
-            panel.addView(ui.body("播放诊断只显示格式和运行状态，不显示播放地址、请求头或凭据。"))
-        }
-        root.addView(ScrollView(this).apply { addView(panel) }, match())
-        panel.post { official.requestFocus() }
-    }
-
-    private fun showOfficialSites() {
-        if (importing) return
-        clearOverlay()
-        screen = Screen.OFFICIAL_SITES
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("选择官网来源"))
-        panel.addView(ui.body("以下是应用已适配的频道目录，并非官网全站实时扫描。\n可多选或全选添加，无需私有清单；实际播放取决于官网服务、网络与设备条件。"))
-        OfficialWebsiteCatalog.sites.forEach { site ->
-            panel.addView(ui.tvButton("${site.name} · ${site.pages.size} 个已适配频道") { showOfficialChannels(site) })
-        }
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(this).apply { addView(panel) }, match())
-        panel.post { panel.getChildAt(2)?.requestFocus() }
-    }
-
-    private fun showOfficialChannels(site: OfficialWebsiteCatalog.Site) {
-        if (importing) return
-        clearOverlay()
-        screen = Screen.OFFICIAL_CHANNELS
-        val pages = site.pages
-        val selected = linkedSetOf<String>()
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("${site.name} · 已适配频道"))
-        panel.addView(ui.body("应用已适配目录；添加不换台，返回即取消。"))
-        val summary = ui.body("已选 0 / ${pages.size}")
-        panel.addView(summary)
-        val rows = mutableListOf<Pair<com.kantv.app.playback.SupportedWebLivePage, Button>>()
-        val add = ui.tvButton("添加（0）") {
-            if (selected.isEmpty()) showStatus("请先选择频道，或使用全选")
-            else addOfficialChannels(pages.filter { it.tvgId in selected })
-        }
-        fun updateSelection() {
-            summary.text = "已选 ${selected.size} / ${pages.size}"
-            add.text = "添加（${selected.size}）"
-            rows.forEach { (page, row) -> row.text = "${if (page.tvgId in selected) "☑" else "☐"} ${page.name}" }
-        }
-        val selectAll = ui.tvButton("全选/取消全选") {
-            if (!importing) {
-                if (selected.size == pages.size) selected.clear() else selected.addAll(pages.map { it.tvgId })
-                updateSelection()
-            }
-        }
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val cancel = ui.tvButton("取消") { if (!importing) showOfficialSites() }
-        listOf(selectAll, add, cancel).forEach { button ->
-            actions.addView(button, LinearLayout.LayoutParams(0, ui.dp(66), 1f).apply {
-                setMargins(ui.dp(4), ui.dp(5), ui.dp(4), ui.dp(5))
-            })
-        }
-        panel.addView(actions)
-        pages.forEach { page ->
-            val row = ui.tvButton("☐ ${page.name}") {
-                if (!importing) {
-                    if (!selected.add(page.tvgId)) selected.remove(page.tvgId)
-                    updateSelection()
-                }
-            }
-            rows += page to row
-            panel.addView(row)
-        }
-        root.addView(ScrollView(this).apply { addView(panel) }, match())
-        panel.post { selectAll.requestFocus() }
-    }
-
-    private fun addOfficialChannels(pages: List<com.kantv.app.playback.SupportedWebLivePage>) {
+    private fun addOfficialChannels(pages: List<SupportedWebLivePage>) {
         if (importing) return
         val origin = screen
         importing = true
@@ -1374,164 +1150,6 @@ class MainActivity : AppCompatActivity() {
                 showSettingsResult("已添加或保留 ${added.size} 个官网频道，重复频道已合并；当前播放不变", origin)
             }.onFailure { showSettingsResult("添加未完成，本批频道未写入，请重试", origin) }
         }
-    }
-
-    private fun showSubscriptions() {
-        clearOverlay()
-        screen = Screen.SUBSCRIPTIONS
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("订阅更新"))
-        panel.addView(ui.body("仅用户添加的网址每小时检查，打开应用时补查。\n内置清单和本地文件不联网更新。更新不打断播放；休眠、断网时可能延后。"))
-        val update = ui.tvButton("立即更新所有订阅") {
-            if (subscriptions.isEmpty()) {
-                Toast.makeText(this, "请先在设置中添加 M3U 固定网址", Toast.LENGTH_LONG).show()
-            } else {
-                com.kantv.app.catalog.PlaylistRefreshScheduler.requestRefresh(this, force = true)
-                Toast.makeText(this, "更新已安排，联网后执行；旧频道继续保留", Toast.LENGTH_LONG).show()
-            }
-        }
-        panel.addView(update)
-        subscriptionSummary = ui.body(subscriptionStatusText())
-        panel.addView(subscriptionSummary)
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(this).apply { addView(panel) }, match())
-        panel.post { update.requestFocus() }
-    }
-
-    private fun subscriptionStatusText(): String {
-        if (subscriptions.isEmpty()) return (if (defaultPlaylistMode == "BUNDLED") "正在使用内置默认清单，不自动更新。" else "当前没有在线订阅。") +
-            "\n成功添加新 M3U 网址后，替换默认清单并开启每小时更新。\n导入本地文件只替换内容，不会联网刷新。"
-        val format = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
-        return subscriptions.mapIndexed { index, sub ->
-            val successAt = sub.lastSuccessAtMs ?: 0L
-            val last = if (successAt > 0) format.format(java.util.Date(successAt)) else "尚未成功"
-            val status = when (sub.status) {
-                "SUCCESS" -> "更新成功"
-                "UPDATING" -> "正在更新"
-                else -> if (successAt > 0) "最近更新未成功，仍使用上次内容" else "等待成功更新"
-            }
-            "订阅 ${index + 1} · ${sub.channelCount} 个频道\n$status\n最近成功：$last"
-        }.joinToString("\n\n")
-    }
-
-    private fun formatDiagnosticSnapshot(
-        channelName: String,
-        snapshot: PlaybackDiagnosticSnapshot,
-    ): String {
-        val trackLines = if (snapshot.tracks.isEmpty()) {
-            "  尚未读取到轨道"
-        } else {
-            snapshot.tracks.joinToString("\n") { "  ${formatTrack(it)}" }
-        }
-        val decoder = snapshot.videoDecoderName ?: when (snapshot.kernel) {
-            PlaybackKernel.MEDIA3 -> "等待 Media3 解码器初始化"
-            null -> "尚未选择"
-        }
-        return buildString {
-            appendLine("频道：$channelName")
-            appendLine("播放源：${snapshot.sourceIndex}/${snapshot.sourceCount}")
-            appendLine("当前内核：${snapshot.kernel?.displayName() ?: "尚未选择"}")
-            appendLine("选择原因：${snapshot.kernelReason?.displayName() ?: "等待识别"}")
-            appendLine("取流策略：${snapshot.streamDeliveryStrategy?.displayName() ?: "等待识别"}")
-            appendLine("取流说明：${snapshot.streamDeliveryReason?.displayName() ?: "等待识别"}")
-            appendLine(
-                when (snapshot.containerInfoSource) {
-                    ContainerInfoSource.PLAYER_DETECTED -> "容器（播放器识别）：${snapshot.containerMimeType}"
-                    ContainerInfoSource.REQUEST_HINT -> "容器提示（按地址推断）：${snapshot.containerMimeType}"
-                    null -> "容器：尚未识别"
-                },
-            )
-            appendLine("视频解码路径：$decoder")
-            appendLine("首次出画：${snapshot.firstFrameMs?.let { "${it} 毫秒" } ?: "尚未出画"}")
-            appendLine("累计掉帧：${snapshot.droppedVideoFrames}")
-            val output = snapshot.audioOutputConfiguration
-            appendLine(
-                if (output == null) {
-                    "音频输出：未知"
-                } else {
-                    "音频输出（AudioSink配置）：${output.outputMode.name}，编码 ${output.encoding}，" +
-                        "${output.sampleRate}Hz，channelConfig ${output.channelConfig}，" +
-                        "tunneling=${output.tunneling}，offload=${output.offload}"
-                },
-            )
-            appendLine("实际音频路由：${output?.actualRoute ?: "未知"}")
-            appendLine(
-                "AudioSink位置：${if (snapshot.audioSinkPositionAvailability == com.kantv.app.playback.ObservationAvailability.AVAILABLE) "${snapshot.audioSinkPositionUs} 微秒" else "未知"}",
-            )
-            appendLine("AudioTrack timestamp / playback head：未知（Media3 AudioSink未公开）")
-            snapshot.audioTiming?.let { timing ->
-                appendLine("播放时钟：${timing.clockMs} 毫秒")
-                appendLine("音频校准：${timing.configuredDelayUs / 1000} 毫秒（负数为提前声音）")
-                appendLine("音频缓冲：已播放 ${timing.playedBuffers} / 丢失 ${timing.lostBuffers}")
-            }
-            snapshot.transportStreamObservation?.let { ts ->
-                appendLine("TS输入：${ts.inputSource.name}；PCR=${if (ts.pcrAvailable) "可用" else "未知"}")
-                appendLine("TS分析建议修复：${ts.wouldRepair}（仅分析，播放字节未修改）")
-            }
-            appendLine("最近错误码：${snapshot.lastErrorCode ?: "无"}")
-            appendLine("轨道：")
-            append(trackLines)
-        }
-    }
-
-    private fun formatTrack(track: PlaybackTrackInfo): String {
-        val type = when (track.kind) {
-            PlaybackTrackKind.VIDEO -> "视频"
-            PlaybackTrackKind.AUDIO -> "音频"
-            PlaybackTrackKind.SUBTITLE -> "字幕"
-            PlaybackTrackKind.OTHER -> "其他"
-        }
-        val details = mutableListOf<String>()
-        track.mimeType?.let(details::add)
-        track.codec?.let { details += "编码 $it" }
-        if (track.width != null && track.height != null) details += "${track.width}×${track.height}"
-        track.frameRate?.let { details += "${"%.2f".format(it)}fps" }
-        track.channelCount?.let { details += "${it}声道" }
-        track.sampleRate?.let { details += "${it}Hz" }
-        track.language?.takeIf { it.isNotBlank() }?.let { details += it }
-        if (track.selected) details += "当前使用"
-        if (!track.supported) details += "设备声明不支持"
-        return "$type：${details.joinToString(" · ").ifBlank { "已识别" }}"
-    }
-
-    private fun PlaybackKernel.displayName(): String = when (this) {
-        PlaybackKernel.MEDIA3 -> "Media3"
-    }
-
-    private fun KernelSelectionReason.displayName(): String = when (this) {
-        KernelSelectionReason.DEFAULT -> "新源默认尝试"
-        KernelSelectionReason.SOURCE_COMPATIBILITY -> "直播网站兼容模式"
-        KernelSelectionReason.LEARNED_PREFERENCE -> "本机上次稳定播放"
-        KernelSelectionReason.MANUAL_REOPEN -> "重新打开当前源"
-        KernelSelectionReason.FIRST_FRAME_TIMEOUT -> "等待首帧超时"
-        KernelSelectionReason.FRAME_STALLED -> "画面停止推进"
-        KernelSelectionReason.BUFFERING_TIMEOUT -> "缓冲持续过久"
-        KernelSelectionReason.FORMAT_UNSUPPORTED -> "格式不兼容"
-        KernelSelectionReason.DECODER_ERROR -> "解码失败"
-        KernelSelectionReason.STREAM_ENDED -> "直播流意外结束"
-        KernelSelectionReason.OTHER_ERROR -> "当前内核播放失败"
-    }
-
-    private fun StreamDeliveryStrategy.displayName(): String = when (this) {
-        StreamDeliveryStrategy.DIRECT -> "直接读取"
-        StreamDeliveryStrategy.HLS_PARALLEL_PREFETCH -> "HLS 并行预取"
-        StreamDeliveryStrategy.HLS_CACHED_PLAYLIST -> "缓存 HLS 播放列表"
-    }
-
-    private fun StreamDeliveryReason.displayName(): String = when (this) {
-        StreamDeliveryReason.DEFAULT -> "当前格式使用普通读取"
-        StreamDeliveryReason.PREFETCH_ENABLED -> "并行准备直播分片，降低单连接过慢造成的停顿"
-        StreamDeliveryReason.MASTER_PLAYLIST -> "多码率主节目单暂不经过本地预取"
-        StreamDeliveryReason.ENCRYPTED_PLAYLIST -> "加密节目单保持原播放器处理"
-        StreamDeliveryReason.INITIALIZATION_SEGMENT -> "分段 MP4 保持原播放器处理"
-        StreamDeliveryReason.INVALID_MEDIA_PLAYLIST -> "节目单结构不适合本地预取"
-        StreamDeliveryReason.PREFETCH_NETWORK_FAILURE -> "预取初始化失败，已回到直接读取"
-        StreamDeliveryReason.UNSUPPORTED_CODEC -> "无法确认安全起播位置，已回到直接读取"
-        StreamDeliveryReason.UNVERIFIED_BOOTSTRAP -> "未找到完整关键帧起点，已回到直接读取"
-        StreamDeliveryReason.BYTE_RANGE_PLAYLIST -> "字节范围节目单暂不经过本地预取"
-        StreamDeliveryReason.GAP_PLAYLIST -> "含缺口的节目单暂不经过本地预取"
-        StreamDeliveryReason.LOW_LATENCY_PLAYLIST -> "低延迟节目单暂不经过本地预取"
-        StreamDeliveryReason.PREFETCH_PENDING -> "已直接起播，本地预取正在后台验证"
     }
 
     /** 首帧后调度一次的官网页预热：仅当上次看的是官网频道时才启动。 */
@@ -1569,7 +1187,7 @@ class MainActivity : AppCompatActivity() {
         if (importing) return
         val origin = screen
         when (val address = OfficialWebsiteCatalog.resolve(url)) {
-            is OfficialWebsiteCatalog.Address.Directory -> { showOfficialChannels(address.site); return }
+            is OfficialWebsiteCatalog.Address.Directory -> { settingsPanel.showOfficialChannels(address.site); return }
             is OfficialWebsiteCatalog.Address.Rejected -> { showSettingsResult(address.message, origin); return }
             is OfficialWebsiteCatalog.Address.Channel -> {
                 if (address.page in com.kantv.app.playback.OfficialWebChannelCatalog.installedPages) {
@@ -1698,6 +1316,8 @@ class MainActivity : AppCompatActivity() {
     private fun clearOverlay() {
         status.visibility = View.GONE
         if (::browsePanel.isInitialized) browsePanel.onHidden()
+        if (::controlsPanel.isInitialized) controlsPanel.onHidden()
+        if (::settingsPanel.isInitialized) settingsPanel.onHidden()
         for (index in root.childCount - 1 downTo 0) {
             val child = root.getChildAt(index)
             if (child !== playerView && child !== status) root.removeViewAt(index)
@@ -1732,7 +1352,6 @@ class MainActivity : AppCompatActivity() {
     private enum class Screen { FULLSCREEN, GROUPS, CHANNELS, CONTROLS, TRACKS, STREAM_INFO, GUIDE, MENU, SETTINGS, SUBSCRIPTIONS, OFFICIAL_SITES, OFFICIAL_CHANNELS }
 
     private companion object {
-        const val NATIVE_PLAYBACK_OWNER = "native_playback"
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
         const val WHITE = 0xFFF5F7FA.toInt()
     }

@@ -381,25 +381,44 @@ class PlaybackFeedbackUploader(
     private val lastFlushAtMs: () -> Long = { 0L },
     private val recordFlush: (Long) -> Unit = {},
 ) {
-    /** The interval gates the start of a drain, not the tail of an already due batch. */
+    /** Finish an already due prefix, but apply normal throttling to new arrivals. */
     internal fun drain(
         queue: PlaybackFeedbackQueue,
         notices: FeedbackNoticeQueue,
         onUploaded: (FeedbackFlushOutcome.Uploaded) -> Unit = {},
     ): FeedbackFlushOutcome {
-        var remainingResults = queue.size()
-        var remainingNotices = notices.size()
         var outcome: FeedbackFlushOutcome
         var batches = 0
+        var finishTail = false
         do {
-            outcome = flush(queue, notices, force = batches > 0)
+            val hasTail = queue.size() > FeedbackThrottlePolicy.BATCH_MAX_RESULTS
+            outcome = flush(queue, notices, force = finishTail)
             if (outcome !is FeedbackFlushOutcome.Uploaded) return outcome
             onUploaded(outcome)
-            remainingResults -= outcome.accepted
-            remainingNotices -= outcome.notices
+            finishTail = hasTail
             batches++
-        } while (batches < 10 && (remainingResults > 0 || remainingNotices > 0))
+        } while (batches < 10 && (finishTail || isDue(queue, notices)))
         return outcome
+    }
+
+    private fun isDue(queue: PlaybackFeedbackQueue, notices: FeedbackNoticeQueue): Boolean =
+        FeedbackThrottlePolicy.shouldFlushNow(
+            immediate = notices.size() > 0 || queue.hasPendingFailure(),
+            pendingCount = queue.size(),
+            lastFlushAtMs = lastFlushAtMs(),
+            nowMs = nowMs(),
+        )
+
+    /** Check again at worker handoff, including arrivals after the final drain check. */
+    internal fun needsFollowUp(
+        outcome: FeedbackFlushOutcome,
+        queue: PlaybackFeedbackQueue,
+        notices: FeedbackNoticeQueue,
+    ): Boolean = when (outcome) {
+        is FeedbackFlushOutcome.Uploaded -> isDue(queue, notices)
+        is FeedbackFlushOutcome.Skipped ->
+            (outcome.reason == "EMPTY" || outcome.reason == "THROTTLED") && isDue(queue, notices)
+        is FeedbackFlushOutcome.Rejected -> false
     }
 
     fun flush(
@@ -462,6 +481,19 @@ class PlaybackFeedbackUploader(
     }
 }
 
+/** The first signal after the final check can still see a RUNNING worker in WorkManager. */
+internal class FeedbackWorkHandoff {
+    private val appendNext = AtomicBoolean()
+
+    fun beginHandoff() = appendNext.set(true)
+
+    fun nextPolicy(): ExistingWorkPolicy = if (appendNext.getAndSet(false)) {
+        ExistingWorkPolicy.APPEND_OR_REPLACE
+    } else {
+        ExistingWorkPolicy.KEEP
+    }
+}
+
 /**
  * 回流上报 Worker：网络可用时把队列批量发出。
  * 契约 §4.1：回流只用于记录与只读聚合，不得作为删除/降级/拉黑任何源的依据。
@@ -470,7 +502,6 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val configuration = HubConfig.read(applicationContext)
         val queues = HubFeedbackQueues.get(applicationContext)
-        if (queues.results.size() == 0 && queues.notices.size() == 0) return@withContext Result.success()
         val uploader = PlaybackFeedbackUploader(
             endpoint = configuration.endpoint,
             token = configuration.feedbackToken,
@@ -489,19 +520,26 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
                 DiagnosticLedgerHealth.recordError(applicationContext, "FREEZE_CONTRACT_PARTIAL")
             }
         }
-        if (outcome is FeedbackFlushOutcome.Rejected && runAttemptCount < 3) Result.retry() else Result.success()
+        if (outcome is FeedbackFlushOutcome.Rejected && runAttemptCount < 3) return@withContext Result.retry()
+        // Arm before inspecting the queue so a producer racing Result.success() can also append.
+        handoff.beginHandoff()
+        if (uploader.needsFollowUp(outcome, queues.results, queues.notices)) {
+            schedule(applicationContext)
+        }
+        Result.success()
     }
 
     companion object {
         internal const val WORK_NAME = "kantv-hub-feedback"
+        private val handoff = FeedbackWorkHandoff()
 
-        /** 入队即触发一次；重复入队被 KEEP 合并，不会堆积。 */
+        /** 同一轮只追加一次，后续入队仍由 KEEP 合并。 */
         fun schedule(context: Context) {
             val request = OneTimeWorkRequestBuilder<HubFeedbackUploadWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .build()
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(WORK_NAME, handoff.nextPolicy(), request)
         }
 
         /**

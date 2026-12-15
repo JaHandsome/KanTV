@@ -15,6 +15,53 @@ class HubSubscriptionStoreTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
+    @Test fun metadataOnlyUpdatesDoNotOpenTheTemporaryFile() {
+        val prefs = FakeSharedPreferences()
+        val payload = File(temporaryFolder.root, "subscription.json")
+        val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payload))
+        store.recordSuccess(LEGACY_PAYLOAD, "etag", 1L, 100L, applied = true)
+        temporaryFolder.newFolder("subscription.json.tmp")
+        store.recordAttempt(200L)
+        store.recordNotModified(300L)
+        assertEquals(300L, store.state().lastAttemptAtMs)
+        assertEquals(100L, store.state().lastSuccessAtMs)
+        assertEquals(HubSubscriptionStatus.NOT_MODIFIED, store.state().status)
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+    }
+
+    @Test fun unchangedPayloadIsRestoredIfMissingAndNullDeletesIt() {
+        val payload = File(temporaryFolder.root, "subscription.json")
+        val persistence = SharedPreferencesHubSubscriptionPersistence(FakeSharedPreferences(), payload)
+        val state = HubSubscriptionState(payload = LEGACY_PAYLOAD)
+        persistence.write(state)
+        assertTrue(payload.delete())
+        persistence.write(state)
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+        payload.writeText("{}")
+        persistence.write(state)
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+        persistence.write(state.copy(payload = null))
+        assertFalse(payload.exists())
+    }
+
+    @Test fun failedLegacyMigrationKeepsInlinePayloadReadableUntilRetrySucceeds() {
+        val prefs = FakeSharedPreferences()
+        prefs.edit {
+            putString("status", HubSubscriptionStatus.SUCCESS)
+            putString("payload", LEGACY_PAYLOAD)
+        }
+        val payload = File(temporaryFolder.root, "subscription.json")
+        val blocked = temporaryFolder.newFolder("subscription.json.tmp")
+        val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payload))
+        assertEquals(LEGACY_PAYLOAD, store.state().payload)
+        assertEquals(LEGACY_PAYLOAD, prefs.getString("payload", null))
+        assertFalse(payload.exists())
+        assertTrue(blocked.delete())
+        assertEquals(LEGACY_PAYLOAD, store.state().payload)
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+        assertFalse(prefs.contains("payload"))
+    }
+
     @Test fun failedTemporaryWritePreservesPreviousBodyAndMetadata() {
         val prefs = FakeSharedPreferences()
         val payload = File(temporaryFolder.root, "subscription.json")

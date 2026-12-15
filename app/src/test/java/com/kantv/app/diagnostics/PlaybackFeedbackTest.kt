@@ -1,5 +1,6 @@
 package com.kantv.app.diagnostics
 
+import androidx.work.ExistingWorkPolicy
 import com.kantv.app.catalog.FeedbackEngine
 import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.FeedbackOutcome
@@ -469,17 +470,74 @@ class PlaybackFeedbackTest {
         assertEquals(1, transport.calls)
     }
 
+    @Test fun drainRechecksFailuresNoticesAndFullBatchesDuringPostButThrottlesNewSuccess() {
+        val queues = HubFeedbackQueues(FakeSharedPreferences())
+        queues.results.enqueue(result())
+        val transport = object : FeedbackTransport {
+            var calls = 0
+            override fun post(uri: String, token: String, body: String): FeedbackHttpResponse {
+                when (++calls) {
+                    1 -> queues.results.enqueue(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.NETWORK))
+                    2 -> queues.notices.enqueue(HubNotice("new", "during post"))
+                    3 -> repeat(FeedbackThrottlePolicy.BATCH_MAX_RESULTS) { queues.results.enqueue(result()) }
+                    4 -> queues.results.enqueue(result())
+                }
+                return FeedbackHttpResponse(202)
+            }
+        }
+        val sender = uploader(transport, VALID_TOKEN, queues::lastFlushAtMs, queues::recordFlush)
+        val batches = mutableListOf<Pair<Int, Int>>()
+        val outcome = sender.drain(queues.results, queues.notices) { batches += it.accepted to it.notices }
+        assertEquals(listOf(1 to 0, 1 to 0, 0 to 1, FeedbackThrottlePolicy.BATCH_MAX_RESULTS to 0), batches)
+        assertEquals(listOf(result()), queues.results.pending())
+        assertEquals(0, queues.notices.size())
+        assertFalse(sender.needsFollowUp(outcome, queues.results, queues.notices))
+        queues.notices.enqueue(HubNotice("late", "worker handoff"))
+        assertTrue(sender.needsFollowUp(outcome, queues.results, queues.notices))
+    }
+
+    @Test fun lateProducerOrWorkerCanScheduleOneSuccessorWithoutCancellingTheCurrentJob() {
+        val handoff = FeedbackWorkHandoff()
+        assertEquals(ExistingWorkPolicy.KEEP, handoff.nextPolicy())
+        repeat(2) {
+            handoff.beginHandoff()
+            assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, handoff.nextPolicy())
+            assertEquals(ExistingWorkPolicy.KEEP, handoff.nextPolicy())
+        }
+    }
+
+    @Test fun failureDuringTenthPostRequiresFollowUpEvenWithoutAFullBatch() {
+        val queues = HubFeedbackQueues(FakeSharedPreferences())
+        queues.results.enqueue(result())
+        val failure = result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.NETWORK)
+        val transport = object : FeedbackTransport {
+            override fun post(uri: String, token: String, body: String): FeedbackHttpResponse {
+                queues.results.enqueue(failure)
+                return FeedbackHttpResponse(202)
+            }
+        }
+        val sender = uploader(transport, VALID_TOKEN, queues::lastFlushAtMs, queues::recordFlush)
+        var uploads = 0
+        val outcome = sender.drain(queues.results, queues.notices) { uploads++ }
+        assertEquals(10, uploads)
+        assertEquals(listOf(failure), queues.results.pending())
+        assertTrue(sender.needsFollowUp(outcome, queues.results, queues.notices))
+        assertFalse(sender.needsFollowUp(FeedbackFlushOutcome.Rejected("HTTP_500"), queues.results, queues.notices))
+    }
+
     @Test fun drainStopsAtTenBatchesAndThenIncludesThePartialTail() {
         val queues = HubFeedbackQueues(FakeSharedPreferences())
         val transport = RecordingTransport(202)
         val sender = uploader(transport, VALID_TOKEN, queues::lastFlushAtMs, queues::recordFlush)
         repeat(11 * FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1) { queues.results.enqueue(result()) }
         repeat(9) { queues.notices.enqueue(HubNotice("test", it.toString())) }
-        sender.drain(queues.results, queues.notices)
+        val first = sender.drain(queues.results, queues.notices)
+        assertTrue(sender.needsFollowUp(first, queues.results, queues.notices))
         assertEquals(10, transport.calls)
         assertEquals(FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1, queues.results.size())
         assertEquals(0, queues.notices.size())
-        sender.drain(queues.results, queues.notices)
+        val second = sender.drain(queues.results, queues.notices)
+        assertFalse(sender.needsFollowUp(second, queues.results, queues.notices))
         assertEquals(12, transport.calls)
         assertEquals(0, queues.results.size())
     }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -127,7 +128,9 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     override fun write(state: HubSubscriptionState) = synchronized(fileLock) {
-        writePayload(state.payload)
+        if (state.payload == null || !matchesPayload(state.payload)) {
+            writePayload(state.payload)
+        }
         prefs.edit(commit = true) {
             putString(KEY_STATUS, state.status)
             putLong(KEY_SEQ, state.seq)
@@ -145,13 +148,33 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
         }
     }
 
+    // The body can be 8 MiB. Avoid pinning it between store operations.
+    private class StoredPayload(val file: File, payload: String) {
+        val text = WeakReference(payload)
+        val size = file.length()
+        val modified = file.lastModified()
+    }
+
+    private fun matchesPayload(payload: String): Boolean {
+        if (!payloadFile.isFile) return false
+        val known = storedPayload
+        if (known != null && known.file == payloadFile &&
+            known.size == payloadFile.length() && known.modified == payloadFile.lastModified()
+        ) {
+            known.text.get()?.let { return it == payload }
+        }
+        return readPayloadFile() == payload
+    }
+
+    private fun readPayloadFile(): String? = runCatching {
+        if (payloadFile.isFile) payloadFile.readText(Charsets.UTF_8) else null
+    }.getOrNull().also { text -> storedPayload = text?.let { StoredPayload(payloadFile, it) } }
+
     private fun readPayload(): String? {
-        val fromFile = runCatching {
-            if (payloadFile.isFile) payloadFile.readText(Charsets.UTF_8) else null
-        }.getOrNull()
-        val legacy = prefs.getString(KEY_PAYLOAD, null)
-        if (fromFile == null && legacy != null) writePayload(legacy)
-        if (legacy != null) prefs.edit { remove(KEY_PAYLOAD) }
+        val fromFile = readPayloadFile()
+        val legacy = prefs.getString(KEY_PAYLOAD, null) ?: return fromFile
+        if (fromFile == null && runCatching { writePayload(legacy) }.isFailure) return legacy
+        prefs.edit { remove(KEY_PAYLOAD) }
         return fromFile ?: legacy
     }
 
@@ -159,6 +182,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     private fun writePayload(payload: String?) {
         if (payload == null) {
             Files.deleteIfExists(payloadFile.toPath())
+            storedPayload = null
             return
         }
         val tmp = File(payloadFile.parentFile, payloadFile.name + ".tmp")
@@ -172,6 +196,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(tmp.toPath(), payloadFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+            storedPayload = StoredPayload(payloadFile, payload)
         } catch (failure: IOException) {
             if (tmp.isFile) runCatching { tmp.delete() }
             throw failure
@@ -185,6 +210,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
 
     private companion object {
         val fileLock = Any()
+        // All instances share the same atomic file. Only skip writes, never cache reads.
+        var storedPayload: StoredPayload? = null
         const val PREFS_NAME = "hub_subscription"
         const val PAYLOAD_FILE_NAME = "hub_subscription_payload.json"
         const val KEY_ETAG = "etag"

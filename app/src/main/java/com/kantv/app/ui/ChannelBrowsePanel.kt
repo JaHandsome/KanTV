@@ -1,6 +1,7 @@
 package com.kantv.app.ui
 
 import android.app.Activity
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -8,10 +9,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import androidx.core.view.doOnNextLayout
 import androidx.core.view.setPadding
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.kantv.app.catalog.ChannelDirectory
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.epg.EpgChannelRef
+import com.kantv.app.epg.EpgChannelSchedule
 import com.kantv.app.epg.EpgGuide
 import com.kantv.app.epg.EpgProgrammeState
 import com.kantv.app.epg.EpgSourceState
@@ -57,6 +62,9 @@ class ChannelBrowsePanel(
 
     private var verticalFocusButtons = emptyList<Button>()
     private var verticalFocusScroll: ScrollView? = null
+    private var channelList: RecyclerView? = null
+    private var pendingChannelPosition: Int? = null
+    private var focusLayoutListenerArmed = false
     private var focusRowKey: String? = null
     private var selectedGroupTitle: String? = null
     private var hasBrowsedGroup = false
@@ -143,58 +151,111 @@ class ChannelBrowsePanel(
         }
         panel.addView(ui.title("${groupTitle ?: "全部频道"} · ${groupChannels.size} 台"))
         panel.addView(ui.body("确认播放 · 左键返回 · 观看中按右键可切换来源"))
-        val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val channelButtons = mutableListOf<Button>()
-        var focusTarget: View? = null
-        val current = host.currentChannel()
-        groupChannels.forEach { channel ->
-            val button = ui.tvButton(
-                channelRowText(channel.name, null, channel.id == current?.id),
-                onRowFocused = ::rememberRowFocus,
-            ) { host.play(channel) }.apply {
-                layoutParams.height = ui.dp(84)
+        val currentId = host.currentChannel()?.id
+        val initial = initialChannelFocusIndex(groupChannels, focusRowKey, guideChannelId, currentId)
+        val rows = ChannelAdapter(groupChannels, currentId)
+        val list = RecyclerView(activity).apply {
+            layoutManager = LinearLayoutManager(activity)
+            itemAnimator = null
+            setHasFixedSize(true)
+            adapter = rows
+        }
+        channelList = list
+        panel.addView(list, LinearLayout.LayoutParams(matchSize, 0, 1f))
+        root.addView(panel, FrameLayout.LayoutParams(ui.channelPanelWidth(), matchSize, Gravity.START))
+        if (initial >= 0) focusChannel(list, initial)
+        scope.launch {
+            val guide = host.loadEpg(channels.map { it.toEpgChannelRef() })
+            if (channelList === list) rows.updateGuide(guide, host.currentChannel()?.id)
+        }
+    }
+
+    private class ChannelHolder(val button: Button) : RecyclerView.ViewHolder(button)
+
+    private inner class ChannelAdapter(
+        private val channels: List<ChannelEntity>,
+        private var currentId: String?,
+    ) : RecyclerView.Adapter<ChannelHolder>() {
+        private var guide: EpgGuide? = null
+        private var programmeTimeMs = 0L
+
+        fun updateGuide(guide: EpgGuide, currentId: String?) {
+            this.guide = guide
+            this.currentId = currentId
+            programmeTimeMs = System.currentTimeMillis()
+            notifyItemRangeChanged(0, itemCount, ProgrammePayload)
+        }
+
+        override fun getItemCount() = channels.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ChannelHolder {
+            lateinit var button: Button
+            button = ui.tvButton("", onRowFocused = ::rememberRowFocus) {
+                host.play(button.tag as ChannelEntity)
+            }.apply {
+                layoutParams = RecyclerView.LayoutParams(layoutParams as ViewGroup.MarginLayoutParams).apply {
+                    height = ui.dp(84)
+                }
                 maxLines = 2
                 includeFontPadding = false
                 setLineSpacing(ui.dp(3).toFloat(), 1f)
+                ellipsize = TextUtils.TruncateAt.END
             }
-            button.tag = channel
-            if (channel.id == (guideChannelId ?: current?.id)) focusTarget = button
-            rows.addView(button)
-            channelButtons += button
+            return ChannelHolder(button)
         }
-        focusRowKey?.takeIf { it.startsWith("channel:") }?.let { remembered ->
-            focusTarget = channelButtons.firstOrNull { focusKeyOf(it.tag) == remembered }
+
+        override fun onBindViewHolder(holder: ChannelHolder, position: Int) {
+            val channel = channels[position]
+            holder.button.tag = channel
+            bindText(holder.button, channel)
         }
-        val scroll = ScrollView(activity).apply { addView(rows) }
-        linkVerticalFocus(channelButtons, scroll)
-        panel.addView(scroll, LinearLayout.LayoutParams(matchSize, 0, 1f))
-        root.addView(panel, FrameLayout.LayoutParams(ui.channelPanelWidth(), matchSize, Gravity.START))
-        panel.post {
-            (focusTarget ?: rows.getChildAt(0))?.let {
-                it.requestFocus()
-                it.requestRectangleOnScreen(android.graphics.Rect(0, 0, it.width, it.height), false)
-            }
+
+        override fun onBindViewHolder(holder: ChannelHolder, position: Int, payloads: MutableList<Any>) {
+            if (ProgrammePayload in payloads) bindText(holder.button, channels[position])
+            else onBindViewHolder(holder, position)
         }
-        scope.launch {
-            val guide = host.loadEpg(channels.map { it.toEpgChannelRef() })
-            if (!panel.isAttachedToWindow) return@launch
-            val now = System.currentTimeMillis()
-            channelButtons.zip(groupChannels).forEach { (button, channel) ->
-                val schedule = guide.schedules[channel.id]
-            val window = schedule?.window(now)
-            val currentProgramme = window?.current
-            val next = window?.next
-                val programme = when {
-                    currentProgramme != null -> "正在播：${currentProgramme.title}"
-                    next != null -> "接下来：${next.title}"
-                    !schedule?.programmes.isNullOrEmpty() -> "查看节目单"
-                    else -> "暂无节目单"
+
+        private fun bindText(button: Button, channel: ChannelEntity) {
+            val programme = guide?.let { programmeLabel(it.schedules[channel.id], programmeTimeMs) }
+            button.text = channelRowText(channel.name, programme, channel.id == currentId)
+        }
+    }
+
+    private object ProgrammePayload
+
+    // Resolve by position after layout. Key repeats can replace the pending target before the next frame.
+    private fun focusChannel(list: RecyclerView, position: Int) {
+        val row = list.findViewHolderForAdapterPosition(position)?.itemView
+        if (row != null && pendingChannelPosition == null) {
+            val margin = ui.dp(5)
+            val delta = channelScrollDelta(row.top - margin, row.bottom + margin, list.height)
+            if (delta != 0) list.scrollBy(0, delta)
+            row.requestFocus()
+            return
+        }
+        pendingChannelPosition = position
+        if (!focusLayoutListenerArmed) {
+            focusLayoutListenerArmed = true
+            list.doOnNextLayout {
+                focusLayoutListenerArmed = false
+                if (channelList !== list || pendingChannelPosition == null) return@doOnNextLayout
+                list.post {
+                    if (channelList !== list) return@post
+                    val latest = pendingChannelPosition ?: return@post
+                    val item = list.findViewHolderForAdapterPosition(latest)?.itemView
+                    if (item == null) {
+                        focusChannel(list, latest)
+                        return@post
+                    }
+                    pendingChannelPosition = null
+                    val margin = ui.dp(5)
+                    val delta = channelScrollDelta(item.top - margin, item.bottom + margin, list.height)
+                    if (delta != 0) list.scrollBy(0, delta)
+                    item.requestFocus()
                 }
-                button.text = channelRowText(channel.name, programme, channel.id == host.currentChannel()?.id)
-                button.maxLines = 2
-                button.ellipsize = android.text.TextUtils.TruncateAt.END
             }
         }
+        list.scrollToPosition(position)
     }
 
     /** GUIDE 页：底部浮窗节目表（EPG 异步填充，换页/重复进入按代际作废）。 */
@@ -252,6 +313,13 @@ class ChannelBrowsePanel(
 
     /** 上下键焦点移动：焦点优先 + 按需最小滚动（目标已在可视区时列表完全不动）。 */
     fun moveVerticalFocus(offset: Int): Boolean {
+        channelList?.let { list ->
+            val focused = list.focusedChild?.let(list::getChildAdapterPosition) ?: RecyclerView.NO_POSITION
+            val count = list.adapter?.itemCount ?: return false
+            val target = verticalChannelTarget(focused, offset, count, pendingChannelPosition) ?: return false
+            if (target != (pendingChannelPosition ?: focused)) focusChannel(list, target)
+            return true
+        }
         val buttons = verticalFocusButtons
         val currentIndex = buttons.indexOf(activity.currentFocus)
         if (currentIndex < 0) return false
@@ -279,6 +347,9 @@ class ChannelBrowsePanel(
     /** 宿主 clearOverlay 时调用：断开垂直焦点链并作废未完成的 GUIDE EPG 填充。 */
     fun onHidden() {
         showingGuide = false
+        channelList = null
+        pendingChannelPosition = null
+        focusLayoutListenerArmed = false
         verticalFocusButtons = emptyList()
         verticalFocusScroll = null
     }
@@ -307,6 +378,45 @@ class ChannelBrowsePanel(
 
     private companion object {
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
+    }
+}
+
+internal fun initialChannelFocusIndex(
+    channels: List<ChannelEntity>,
+    focusRowKey: String?,
+    guideChannelId: String?,
+    currentId: String?,
+): Int {
+    if (channels.isEmpty()) return -1
+    if (focusRowKey?.startsWith("channel:") == true) {
+        val remembered = focusRowKey.removePrefix("channel:")
+        val index = channels.indexOfFirst { it.id == remembered }
+        if (index >= 0) return index
+    }
+    val anchor = guideChannelId ?: currentId
+    return channels.indexOfFirst { it.id == anchor }.coerceAtLeast(0)
+}
+
+/** null delegates to the host. Returning the current index consumes a boundary key. */
+internal fun verticalChannelTarget(focused: Int, offset: Int, count: Int, pending: Int? = null): Int? {
+    val current = pending ?: focused
+    if (current !in 0 until count) return null
+    return (current.toLong() + offset).coerceIn(0L, count - 1L).toInt()
+}
+
+internal fun channelScrollDelta(top: Int, bottom: Int, height: Int): Int = when {
+    top < 0 -> top
+    bottom > height -> bottom - height
+    else -> 0
+}
+
+internal fun programmeLabel(schedule: EpgChannelSchedule?, nowMs: Long): String {
+    val window = schedule?.window(nowMs)
+    return when {
+        window?.current != null -> "正在播：${window.current.title}"
+        window?.next != null -> "接下来：${window.next.title}"
+        !schedule?.programmes.isNullOrEmpty() -> "查看节目单"
+        else -> "暂无节目单"
     }
 }
 

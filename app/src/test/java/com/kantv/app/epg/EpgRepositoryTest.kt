@@ -3,6 +3,7 @@ package com.kantv.app.epg
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -12,6 +13,21 @@ import java.util.Properties
 
 class EpgRepositoryTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
+
+    @Test fun removesOnlyNestedLegacyCacheOnFirstLoad() = runTest {
+        val files = temporaryFolder.newFolder()
+        val legacy = files.resolve("epg/epg").apply { mkdirs() }
+        val orphan = legacy.resolve("source-old").apply { writeText("old") }
+        val active = files.resolve("epg/source-active").apply { writeText("active") }
+        val repository = repository(files, FakeClient())
+        assertTrue(orphan.exists())
+        repository.load(emptyList())
+        assertFalse(legacy.exists())
+        assertEquals("active", active.readText())
+        assertTrue(legacy.mkdir())
+        repository.load(emptyList(), forceRefresh = true)
+        assertTrue(legacy.exists())
+    }
 
     @Test fun reusesMemoryAndFreshDiskWithoutAnotherRequest() = runTest {
         val client = FakeClient(mutableListOf(modified()))
