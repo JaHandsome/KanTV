@@ -200,7 +200,8 @@ class Database(object):
         with self._lock:
             try:
                 if not self.conn.in_transaction:
-                    self.conn.execute('BEGIN')
+                    # 在首个读快照前等写锁，避免 WAL 读后升级触发 SQLITE_BUSY_SNAPSHOT。
+                    self.conn.execute('BEGIN IMMEDIATE')
                 yield self.conn
                 self.conn.commit()
             except BaseException:

@@ -5,7 +5,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -30,6 +32,34 @@ class TestDb(unittest.TestCase):
         db = Database(self.path)
         db.migrate()
         return db
+
+    def test_read_then_write_waits_for_concurrent_writer_before_snapshot(self):
+        db = self._db()
+        self.addCleanup(db.close)
+        writer = Database(self.path)
+        self.addCleanup(writer.close)
+        beginning, read, committed = threading.Event(), threading.Event(), threading.Event()
+        db.set_meta('counter', 0)
+        db.conn.set_trace_callback(lambda sql: beginning.set() if sql.startswith('BEGIN') else None)
+
+        def increment():
+            with db.transaction() as conn:
+                value = conn.execute("SELECT value FROM meta WHERE key='counter'").fetchone()[0]
+                read.set()
+                self.assertTrue(committed.wait(2))
+                conn.execute("UPDATE meta SET value=? WHERE key='counter'", (int(value) + 1,))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with writer.transaction() as conn:
+                conn.execute("UPDATE meta SET value='1' WHERE key='counter'")
+                pending = pool.submit(increment)
+                self.assertTrue(beginning.wait(2))
+                # Deferred BEGIN can read the old snapshot here, but cannot upgrade it after commit.
+                read_before_commit = read.wait(0.1)
+            committed.set()
+            pending.result(timeout=3)
+        self.assertFalse(read_before_commit)
+        self.assertEqual(db.get_meta('counter'), '2')
 
     def test_released_savepoint_is_private_until_outer_commit(self):
         db = self._db()
