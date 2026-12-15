@@ -2,9 +2,11 @@
 import json
 import random
 import socket
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from app import bitstream, schema
@@ -18,7 +20,8 @@ from app.net import NetClient, _resolve_pinned
 from app.parser import ChannelParser
 from app.status import StatusProvider
 from app.throughput import throughput_factor
-from app.verifier import Verifier, classify_verdict, media_score, probe, probe_m3u8
+from app.verifier import (Verifier, _RoundNet, _sample, classify_verdict, media_score,
+                          probe, probe_m3u8)
 from docker_private_sources_fixture import avc, make_ts_video, packet
 from offline_fixtures import HD_MEDIA, make_config
 from tools import audit_deliverable_quality as audit
@@ -146,6 +149,109 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(net.calls, [ROOT+s for s in ('master', 'uhd', 'a', 'b', 'c')])
         self.assertEqual(self.health.probe_throughput(self.source())[0], 1)
         self.assertEqual(self.health.net.calls, [ROOT+s for s in ('master', 'uhd', 'b', 'c')])
+
+    def test_verification_keeps_playlist_pool_and_limits_only_full_segments(self):
+        limits = self.cfg.settings['limits']
+        self.assertEqual((limits['net_concurrency'], limits['media_concurrency']), (16, 3))
+        net = FakeNet()
+        for requested, expected in ((3, 3), (0, 1), (20, 16)):
+            with self.subTest(requested=requested):
+                limits['media_concurrency'] = requested
+                url = ROOT + 'master' + str(requested)
+                net.data[url.split('/')[-1]] = MASTER
+                self.source(url)
+                gate = Mock(wraps=threading.BoundedSemaphore(expected))
+                with (patch('app.verifier.threading') as threads,
+                      patch('app.verifier.ThreadPoolExecutor', wraps=ThreadPoolExecutor) as pool):
+                    threads.BoundedSemaphore.return_value = gate
+                    stats = Verifier(self.cfg, self.db, net).run()
+                self.assertEqual(stats['ok'], 1)
+                pool.assert_called_once_with(max_workers=16)
+                threads.BoundedSemaphore.assert_called_once_with(expected)
+                self.assertEqual((gate.acquire.call_count, gate.release.call_count), (3, 3))
+
+    def test_dash_video_and_audio_share_the_round_media_gate(self):
+        net = FakeNet()
+        net.data['live.mpd'] = b'''<MPD type="dynamic"><Period>
+            <SegmentTemplate initialization="$RepresentationID$" media="$RepresentationID$$Number$"
+                duration="1" timescale="1"/>
+            <AdaptationSet contentType="video"><Representation id="v"/></AdaptationSet>
+            <AdaptationSet contentType="audio"><Representation id="s"/></AdaptationSet>
+            </Period></MPD>'''
+        net.data.update(v=b'init', s=b'audio', v1=b'one', v2=b'two', v3=b'three', s3=b'sound')
+        gate = Mock(wraps=threading.BoundedSemaphore(1))
+        bounded = _RoundNet(net, time.monotonic() + 60, 8, gate)
+        with (patch.object(bitstream, 'inspect_mp4', return_value=HD_MEDIA),
+              patch.object(bitstream, 'fragment_info', return_value=HD_MEDIA)):
+            result = probe(bounded, ROOT+'live.mpd')
+        self.assertEqual(result['sample_count'], 3)
+        self.assertIn(ROOT+'s3', net.calls)
+        self.assertEqual((gate.acquire.call_count, gate.release.call_count), (4, 4))
+
+    def test_sample_wait_consumes_budget_but_not_ratio_or_first_byte_time(self):
+        gate = Mock()
+        raw = NetClient(self.cfg)
+        net = _RoundNet(raw, 20, 8, gate)
+        now = 1.0
+
+        def wait(timeout):
+            nonlocal now
+            now += 10
+            return True
+
+        def download(url, **kwargs):
+            nonlocal now
+            kwargs['timing']['first_byte'] = now + .125
+            now += .5
+            return 200, b'video', '', url
+
+        gate.acquire.side_effect = wait
+        with patch('app.verifier.time') as clock, patch.object(raw, 'fetch_ex', side_effect=download) as fetch:
+            clock.monotonic.side_effect = lambda: now
+            _, elapsed, first, _ = _sample(net, ROOT+'a', None, 100, 45)
+        gate.acquire.assert_called_once_with(timeout=19)
+        gate.release.assert_called_once_with()
+        self.assertEqual(fetch.call_args.kwargs['budget_s'], 9)
+        self.assertEqual((elapsed / 1000, first), (.5, 125))
+
+    def test_sample_deadlines_and_download_errors_do_not_leak_permits(self):
+        for times, acquired, releases in (([10], None, 0), ([8], False, 0), ([8, 10], True, 1)):
+            with self.subTest(times=times), patch('app.verifier.time') as clock:
+                clock.monotonic.side_effect = times
+                gate = Mock()
+                gate.acquire.return_value = acquired
+                raw = FakeNet()
+                net = _RoundNet(raw, 30, 8, gate)
+                with self.assertRaises(TimeoutError):
+                    _sample(net, ROOT+'a', None, 100, 10)
+                if acquired is None:
+                    gate.acquire.assert_not_called()
+                else:
+                    gate.acquire.assert_called_once_with(timeout=2)
+                self.assertEqual(gate.release.call_count, releases)
+                self.assertFalse(raw.calls)
+        raw.data['a'] = OSError()
+        deadline = time.monotonic() + 10
+        gate = threading.BoundedSemaphore(1)
+        with self.assertRaises(OSError):
+            _sample(_RoundNet(raw, deadline, 8, gate), ROOT+'a', None, 100, deadline)
+        self.assertTrue(gate.acquire(blocking=False))
+
+    def test_both_probes_weight_cold_first_segment_by_total_duration(self):
+        net = self.health.net
+        net.data['uhd'] = b'#EXTM3U\n#EXTINF:0.5,\na\n#EXTINF:1.5,\nb\n'
+        for first, second, ratio in ((1, .25, .625), (1, 1, 1.0)):
+            with self.subTest(ratio=ratio):
+                times = [0, first, first, first + second]
+                with patch('app.verifier.time') as clock:
+                    clock.monotonic.side_effect = [0, *times]
+                    result = probe_m3u8(net, ROOT+'uhd', None)
+                self.assertEqual(result['ratio'], ratio)
+                self.assertEqual(classify_verdict(result, {})[0], 'ok' if ratio < .95 else 'abnormal')
+                with patch('app.health.time') as clock:
+                    clock.monotonic.side_effect = times
+                    checked = self.health.probe_throughput(dict(url=ROOT+'uhd', container='hls'))
+                self.assertEqual(checked, (1, ratio, 2000, ratio * 2000, ''))
 
     def test_large_segments_use_same_default_for_verification_and_throughput(self):
         net = self.health.net
@@ -357,18 +463,92 @@ class TestQuality(unittest.TestCase):
                     self.assertEqual((saved['height'], saved['quality_label']), (720, '720p'))
 
     def test_score_thresholds_and_declared_resolution(self):
-        self.assertEqual([throughput_factor(r) for r in (.34, .35, .55, .75)], [1, .9, .6, .05])
+        self.assertEqual([throughput_factor(r) for r in (.34, .35, .55, .75, .94, .95)],
+                         [1, .9, .75, .55, .55, .05])
         base, score = media_score(dict(HD_MEDIA, ttfb_ms=100, ratio=.55), 'test')
         self.assertEqual(base, 450+30+32+50+50+2)
-        self.assertEqual(score, round(base*.6))
+        self.assertEqual(score, round(base*.75))
+        for ratio in (.75, .86, .94):
+            result = dict(HD_MEDIA, alive=True, av='video', ratio=ratio)
+            self.assertEqual(classify_verdict(result, {})[0], 'ok')
+            base, score = media_score(result, 'test')
+            self.assertEqual(score, round(base*.55))
+            self.assertLess(score, media_score(dict(result, ratio=.34), 'test')[1])
+            self.assertEqual(classify_verdict(result, {}, {'max_deliverable_ratio': .75})[2], 'slow')
         for override, reason in [(dict(declared_height=720), 'below_min_resolution'),
                                  (dict(width=None, height=None, declared_width=1280,
                                        declared_height=720), 'below_min_resolution'),
                                  (dict(height=None, width=None), 'unverified_resolution'),
-                                 (dict(ratio=.75), 'slow')]:
+                                 (dict(ratio=.95), 'slow'), (dict(ratio=1.11), 'slow')]:
             out = dict(HD_MEDIA, alive=True, av='video')
             out.update(override)
             self.assertEqual(classify_verdict(out, {})[2], reason)
+
+    def test_coverage_and_clean_line_count_use_the_same_window_as_lineups(self):
+        row = self.activate(ratio=.33)
+        for ratio in (.34, 2):
+            self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,?,1)',
+                            (row['id'], utcnow(), ratio))
+        self.health.rebuild_lineups()
+        self.assertEqual(self.verifier._clean_line_counts(['CCTV1']), {'CCTV1': 1})
+        channel, = StatusProvider(self.cfg, self.db)._coverage()['channels']
+        self.assertEqual((channel['lines'], channel['ratio']), (1, .34))
+        self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,.95,1)',
+                        (row['id'], utcnow()))
+        self.assertEqual(StatusProvider(self.cfg, self.db)._coverage()['channels'][0]['lines'], 0)
+        self.health.rebuild_lineups()
+        self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
+
+    def test_slow_hd_retries_after_two_hours_before_unverified_in_same_tier(self):
+        self.assertEqual(self.cfg.settings['quality']['min_deliverable_height'], 1080)
+        self.assertEqual(self.cfg.settings['slow_reverify_hours'], 2)
+        unverified = self.source(ROOT+'new')
+        self.db.execute('UPDATE sources SET score=999 WHERE id=?', (unverified['id'],))
+        slow = self.source(ROOT+'slow')
+        short = self.source(ROOT+'short')
+        for row, extra in ((slow, dict(ratio=1.2)),
+                           (short, dict(width=3840, height=2160, verdict_reason='incomplete_samples'))):
+            result = dict(HD_MEDIA, alive=True, av='video', container='hls')
+            result.update(extra)
+            self.assertEqual(self.verifier.record(row, result, 42), 'abnormal')
+
+        def selected():
+            return [r['id'] for r in self.verifier._select_batch(2)]
+
+        self.db.execute('UPDATE sources SET last_verified=? WHERE verdict_reason IS NOT NULL',
+                        (iso_plus_hours(-1),))
+        self.assertEqual(selected(), [unverified['id']])
+        self.db.execute('UPDATE sources SET last_verified=? WHERE verdict_reason IS NOT NULL',
+                        (iso_plus_hours(-2),))
+        self.assertEqual(selected(), [short['id'], slow['id']])
+        self.cfg.settings['slow_reverify_hours'] = 4
+        self.assertEqual(selected(), [unverified['id']])
+        self.cfg.settings['slow_reverify_hours'] = 2
+        self.db.execute('UPDATE sources SET backoff_until=? WHERE id=?', (iso_plus_hours(1), short['id']))
+        self.assertEqual(selected(), [slow['id'], unverified['id']])
+        self.db.execute("UPDATE sources SET channel_key='CCTV2' WHERE id=?", (unverified['id'],))
+        self.activate(ROOT+'active1', ratio=.8)
+        self.activate(ROOT+'active2', ratio=.8)
+        self.assertEqual(selected(), [unverified['id'], slow['id']])
+        self.db.execute("UPDATE sources SET channel_key='CCTV1' WHERE id=?", (unverified['id'],))
+        self.assertEqual(selected(), [slow['id'], unverified['id']])
+
+    def test_fast_retry_requires_verified_height_audio_and_transient_reason(self):
+        cases = [('slow', 720, 1), ('incomplete_samples', None, 1), ('slow', 1080, 0),
+                 ('incomplete_samples', 1080, None), ('below_min_resolution', 720, 1)]
+        cases.extend((reason, 1080, 1) for reason in (
+            'audio_only', 'no_audio', 'static_loop', 'low_bitrate', 'blacklisted'))
+        for i, (reason, height, audio) in enumerate(cases):
+            row = self.source(ROOT+str(i))
+            self.db.execute('UPDATE sources SET last_verified=?,verdict_reason=?,height=?,has_audio=? WHERE id=?',
+                            (iso_plus_hours(-3), reason, height, audio, row['id']))
+        self.assertEqual(self.verifier._select_batch(20), [])
+        self.cfg.settings['quality']['require_audio'] = False
+        self.assertEqual({r['verdict_reason'] for r in self.verifier._select_batch(20)},
+                         {'slow', 'incomplete_samples'})
+        self.cfg.settings['quality']['require_audio'] = True
+        self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-25),))
+        self.assertEqual(len(self.verifier._select_batch(20)), len(cases))
 
     def test_reverify_quota_prioritizes_overdue_lineup_and_withdraws_on_regression(self):
         main = self.activate()
@@ -391,7 +571,7 @@ class TestQuality(unittest.TestCase):
 
     def test_slow_last_route_cannot_return_through_sources_fallback(self):
         self.activate()
-        self.db.execute('UPDATE throughput_checks SET ratio=.75')
+        self.db.execute('UPDATE throughput_checks SET ratio=.95')
         self.health.rebuild_lineups()
         self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
         hub = Hub(self.cfg, self.db)
@@ -402,7 +582,7 @@ class TestQuality(unittest.TestCase):
         rows = [self.activate(ROOT+str(i), host=host, bitrate_kbps=6000-i*100)
                 for i, host in enumerate(['edge', 'edge', 'edge', 'next', 'last', 'slow', 'flv'])]
         self.db.execute("UPDATE sources SET container='flv',score=990 WHERE id=?", (rows[-1]['id'],))
-        self.db.execute('UPDATE throughput_checks SET ratio=.75 WHERE source_id=?', (rows[-2]['id'],))
+        self.db.execute('UPDATE throughput_checks SET ratio=.95 WHERE source_id=?', (rows[-2]['id'],))
         self.health.apply_throughput_scores()
         self.health.rebuild_lineups()
         ids = [r['source_id'] for r in self.db.query('SELECT * FROM lineups ORDER BY rank')]
@@ -710,7 +890,7 @@ class TestQuality(unittest.TestCase):
             payload = Hub(self.cfg, self.db).build_subscription('hls-ts')
             self.assertEqual(payload['channels'][0]['routes'][0]['media']['fps'], fps)
         for changes, note in [(dict(width=1280, height=720), 'below_min_resolution(1280x720)'),
-                              (dict(has_audio=False), 'no_audio'), (dict(ratio=.85), 'slow_throughput'),
+                              (dict(has_audio=False), 'no_audio'), (dict(ratio=.95), 'slow_throughput'),
                               (dict(bitrate_kbps=100), 'low_bitrate'),
                               (dict(verdict_reason='static_loop'), 'static_loop')]:
             result = dict(HD_MEDIA, av='video', alive=True, note='H.264')

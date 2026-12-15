@@ -14,6 +14,7 @@ import threading
 from urllib.parse import urlsplit
 
 from app.logutil import get_logger, redact_exc
+from app.throughput import THROUGHPUT_REALTIME_RATIO
 
 log = get_logger('config')
 
@@ -31,6 +32,7 @@ DEFAULT_SETTINGS = {
     },
     'limits': {
         'net_concurrency': 16,
+        'media_concurrency': 3,  # 验证轮完整分片并发，清单和连接探测仍用 net_concurrency
         'timeout_s': 8,
         'verify_batch': 200,
         'verify_budget_min': 25,
@@ -60,27 +62,27 @@ DEFAULT_SETTINGS = {
         'dead_probe_every_rounds': 4,
         'probe_read_limit': 512,
         'throughput_enabled': True,
+        'throughput_concurrency': 3,       # 吞吐轮独立限流，避免整片下载争抢带宽
         'throughput_every_rounds': 2,
         'throughput_extra_candidates': 2,  # 每频道探测 lineups 名额(3)+2 个候补
         'throughput_segments': 2,          # 每次探测取末尾 N 个分片计时
         'throughput_seg_timeout_s': 15,    # 单分片下载超时
         'throughput_max_bytes': 33554432,  # 单分片下载上限（32 MiB，覆盖 10 秒约 25 Mbps）
-        'throughput_window': 3,            # 折算看最近 3 次检查
-        # 窗口内 ratio>=该值(下载慢于实时)即按该样本折算, 不再取中位:
-        # 一次实测"下不满"就足以判该源不能实时直播, 不允许被好样本稀释
-        'throughput_realtime_ratio': 0.75,
+        'throughput_window': 3,            # 最近 3 次检查取中位数，两次快测即可恢复
+        'throughput_realtime_ratio': THROUGHPUT_REALTIME_RATIO,
     },
     'quality': {
         'min_deliverable_height': 1080,
         'min_video_bitrate_kbps': 450,
         'require_audio': True,
         'require_verified_resolution': True,
-        'max_deliverable_ratio': 0.75,
+        'max_deliverable_ratio': THROUGHPUT_REALTIME_RATIO,
     },
     'active_reverify_hours': 12,
     'active_reverify_per_round': 30,
     'retention_days': 90,
     'verify_cache_hours': 24,
+    'slow_reverify_hours': 2,  # 分辨率和音轨达标、仅慢速或样本不足的候选优先复验
     # 2026-09-25（方案A）：质量弱频道（首发阵容吞吐干净线不足）也获得候选验证预算。
     # 背景："数量够但全是慢线"的频道过去永远排不到验证（翡翠台 9 线在役仅 1 条干净，
     # 21 个候选 4 天未复验）。False 退回"仅数量弱优先"的两层旧行为。

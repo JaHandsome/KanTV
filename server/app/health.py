@@ -1,19 +1,18 @@
 """Tiered liveness probes and throughput-aware Media3 lineup selection."""
 import hashlib
 import xml.etree.ElementTree as ET
-import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 
-from app.config import throughput_max_bytes
+from app.config import DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
 from app.delivery import active_routes, media3_deliverable_route, pending_channels
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.urlkey import host
 from app.logutil import get_logger, redact_exc
 from app.net import NetBodyLimitError, NetClient
-from app.throughput import (THROUGHPUT_REALTIME_RATIO,
+from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_window,
                             is_transport_reason, throughput_window_factor)
 
 log = get_logger('health')
@@ -193,7 +192,7 @@ class HealthMonitor(object):
 
     # ---------- 分片吞吐探测（v10） ----------
     def probe_throughput(self, row):
-        """Time complete HLS or DASH segments, retaining the worst ratio."""
+        """完整 HLS/DASH 分片的总下载耗时除以总播放时长。"""
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
@@ -228,7 +227,6 @@ class HealthMonitor(object):
             return 0, None, None, None, type(exc).__name__
         if not picked:
             return 0, None, None, None, '媒体列表无分片'
-        ratios = []
         durations = []
         download_total = 0
         last_err = ''
@@ -237,8 +235,7 @@ class HealthMonitor(object):
             seg_url = NetClient.enc(urljoin(cur, uri))
             if dur_ms is None:
                 dur_ms = target_ms
-            # 耗时用单调钟。墙上时钟在这一跳里前跳会把 download_ms 撑大，
-            # ratio 越过实时线后按最坏样本折进 score，快线会被当成慢线换下。
+            # 单调钟避免系统校时拉长下载耗时。
             t0 = time.monotonic()
             try:
                 fetch_complete = getattr(self.net, 'fetch_complete', None)
@@ -251,14 +248,12 @@ class HealthMonitor(object):
                         seg_url, ua=ua, limit=max_bytes, timeout=seg_timeout)
                     if len(data) >= max_bytes:
                         raise NetBodyLimitError('segment reached byte limit')
-                dl_ms = int((time.monotonic() - t0) * 1000)
-                download_total += dl_ms
+                download_total += round((time.monotonic() - t0) * 1000)
                 if not data:
                     last_err = '空分片'
                     continue
                 ok = 1
                 if dur_ms and dur_ms > 0:
-                    ratios.append(float(dl_ms) / float(dur_ms))
                     durations.append(dur_ms)
                 last_err = ''
             except Exception as e:  # noqa: BLE001 - 单分片失败不杀整次探测
@@ -267,11 +262,10 @@ class HealthMonitor(object):
                 continue
         if not ok:
             return 0, None, None, download_total, last_err or '全部分片失败'
-        if len(ratios) != len(picked):
+        if len(durations) != len(picked):
             return 0, None, None, download_total, last_err or '不完整分片'
-        ratio = max(ratios)
-        seg_duration = int(statistics.median(durations)) if durations else target_ms
-        return 1, ratio, seg_duration, download_total, ''
+        duration_total = sum(durations)
+        return 1, download_total / duration_total, duration_total, download_total, ''
 
     def _throughput_targets(self):
         """Include the actual lineup first, then the highest scoring alternates."""
@@ -301,7 +295,11 @@ class HealthMonitor(object):
         targets = self._throughput_targets()
         if not targets:
             return {'probed': 0}
-        concurrency = int(self.cfg.settings['limits']['net_concurrency'])
+        # 完整分片默认只并发 3 路，轻量探活仍使用网络并发上限。
+        settings = self.cfg.settings
+        requested = settings['health'].get('throughput_concurrency',
+                                           DEFAULT_SETTINGS['health']['throughput_concurrency'])
+        concurrency = max(1, min(int(requested), int(settings['limits']['net_concurrency'])))
         ok_count = 0
         fail_count = 0
         results = []
@@ -338,10 +336,8 @@ class HealthMonitor(object):
     def apply_throughput_scores(self):
         """按最近 window 次吞吐检查折算 sources.score（值变化才 UPDATE）。
 
-        对每个有吞吐记录的源：取最近 window 次检查，ok=0 的失败检查按 2.0 罚分
-        计入（"下不动"按比"下得慢"更重处理，与全部失败 ratio=NULL 的入库语义
-        区分开 —— NULL 不入窗口，由调用方显式给罚分值）；窗口 ratio 序列 ->
-        throughput_window_factor 折算 -> 新 score = round(base_score x factor)。
+        最近 window 次检查取中位数，ok=0 按 2.0 计入。默认三次窗口内两次
+        达到 0.95 即判慢，两次低于门槛即可恢复。新 score = round(base_score x factor)。
         base_score 是 v10 迁移时从 score 快照的"纯净基线"（防复利漂移），
         为 NULL（迁移后新入库源）时用当前 score 并顺手回填。
         只在 score 实际变化时 UPDATE，避免每轮无意义写放大。
@@ -365,7 +361,7 @@ class HealthMonitor(object):
             new_score = max(0, min(1000, round(float(base) * factor)))
             tier = r['quality_tier']
             if tier not in ('pending', 'rejected'):
-                if max(ratios) >= self._ratio_limit():
+                if is_slow_window(ratios, self._ratio_limit()):
                     tier = 'slow'
                 elif tier == 'slow':
                     tier = 'qualified'
@@ -380,8 +376,7 @@ class HealthMonitor(object):
 
     # ---------- 线路重排 ----------
     def _ratio_limit(self):
-        return min(THROUGHPUT_REALTIME_RATIO, float(self.cfg.settings.get(
-            'quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)))
+        return self.cfg.settings.get('quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)
 
     def rebuild_lineups(self):
         """One smooth route per landing host before filling remaining slots."""
@@ -394,7 +389,7 @@ class HealthMonitor(object):
         for row in active_routes(self.db, channels, window):
             if row['quality_tier'] in ('rejected', 'pending', 'slow'):
                 continue
-            if max(row['ratios'], default=0) >= self._ratio_limit():
+            if is_slow_window(row['ratios'], self._ratio_limit()):
                 slow.append((row['id'],))
                 continue
             key = row['channel_key']

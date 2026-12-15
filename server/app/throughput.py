@@ -39,14 +39,15 @@ def is_transport_reason(reason):
     return bool(reason) and reason in TRANSPORT_REASON_NAMES
 
 
+THROUGHPUT_REALTIME_RATIO = 0.95
 THROUGHPUT_FACTORS = (
     (0.35, 1.0),
     (0.55, 0.9),
-    (0.75, 0.6),
+    (0.75, 0.75),
+    (THROUGHPUT_REALTIME_RATIO, 0.55),
     (float('inf'), 0.05),
 )
 THROUGHPUT_FAIL_RATIO = 2.0
-THROUGHPUT_REALTIME_RATIO = 0.75
 
 
 def throughput_factor(ratio):
@@ -57,10 +58,23 @@ def throughput_factor(ratio):
     return THROUGHPUT_FACTORS[-1][1]
 
 
+def effective_window_ratio(ratios):
+    """最近几次检查的中位数，空窗口没有测速证据。"""
+    return statistics.median(ratios) if ratios else None
+
+
+def is_slow_ratio(ratio, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
+    return ratio is not None and ratio >= min(float(realtime_ratio), THROUGHPUT_REALTIME_RATIO)
+
+
+def is_slow_window(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
+    return is_slow_ratio(effective_window_ratio(ratios), realtime_ratio)
+
+
 def throughput_window_factor(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
-    """窗口内任一超线取最坏样本，否则取中位数。"""
-    realtime_ratio = min(realtime_ratio, THROUGHPUT_REALTIME_RATIO)
-    worst = max(ratios)
-    if worst >= realtime_ratio:
-        return throughput_factor(worst)
-    return throughput_factor(statistics.median(ratios))
+    ratio = effective_window_ratio(ratios)
+    if ratio is None:
+        return 1.0
+    if is_slow_ratio(ratio, realtime_ratio):
+        return THROUGHPUT_FACTORS[-1][1]
+    return throughput_factor(ratio)

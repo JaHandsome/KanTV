@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,7 +15,7 @@ from app.delivery import active_routes, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, utcnow
-from app.throughput import (THROUGHPUT_REALTIME_RATIO,
+from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             is_transport_reason, throughput_factor, throughput_window_factor)
 from app.logutil import get_logger, redact_exc
 from app.net import NetClient, NetBodyLimitError, ipv6_disabled, retryable_status
@@ -72,11 +73,12 @@ def _fetch_ex(net, url, ua, limit, **kwargs):
 class _RoundNet:
     """每次请求都按本轮剩余时间收紧预算，不延长 NetClient 的单次默认预算。"""
 
-    def __init__(self, net, deadline, timeout):
+    def __init__(self, net, deadline, timeout, media_semaphore=None):
         self.net = net
         self.cfg = getattr(net, 'cfg', None)
         self.deadline = deadline
         self.timeout = timeout
+        self.media_semaphore = media_semaphore
         self.request_budget = NetClient._default_budget(timeout)
 
     def enc(self, url):
@@ -556,7 +558,7 @@ def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
 
 def _bounded_net(net, deadline):
     if isinstance(net, _RoundNet):
-        return _RoundNet(net.net, min(deadline, net.deadline), net.timeout)
+        return _RoundNet(net.net, min(deadline, net.deadline), net.timeout, net.media_semaphore)
     if isinstance(net, NetClient):
         return _RoundNet(net, deadline, net.cfg.settings['limits']['timeout_s'])
     return net
@@ -564,20 +566,34 @@ def _bounded_net(net, deadline):
 
 def _sample(net, url, ua, size, deadline):
     """Only full segments count towards bitrate, throughput or equality."""
-    started = time.monotonic()
-    if started >= deadline:
-        raise TimeoutError
-    timing = {}
-    raw = net.net if isinstance(net, _RoundNet) else net
-    if isinstance(raw, NetClient):
-        budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
-        _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
-                                         require_complete=True, timing=timing)
-    else:
-        _, body, _, final = _fetch_ex(net, url, ua, size)
-        if len(body) >= size:
-            raise NetBodyLimitError('partial sample')
-    elapsed = time.monotonic() - started
+    gate = None
+    raw = net
+    if isinstance(net, _RoundNet):
+        gate = net.media_semaphore
+        deadline = min(deadline, net.deadline)
+        raw = net.net
+    # Waiting consumes the probe and round budgets, but is not download time.
+    if gate is not None:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not remaining or not gate.acquire(timeout=remaining):
+            raise TimeoutError
+    try:
+        started = time.monotonic()
+        if started >= deadline:
+            raise TimeoutError
+        timing = {}
+        if isinstance(raw, NetClient):
+            budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
+            _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
+                                             require_complete=True, timing=timing)
+        else:
+            _, body, _, final = _fetch_ex(net, url, ua, size)
+            if len(body) >= size:
+                raise NetBodyLimitError('partial sample')
+        elapsed = time.monotonic() - started
+    finally:
+        if gate is not None:
+            gate.release()
     if not body:
         raise ValueError('empty segment')
     first = timing.get('first_byte')
@@ -610,15 +626,15 @@ def _inspect(data, init):
 
 
 def _metrics(out, samples, expected):
-    """Use the worst adjacent download ratio and duration-weighted bitrate."""
+    """Weight both download ratio and bitrate by playable duration."""
     measured = [s for s in samples if s['ms'] and s['ms'] > 0]
     out['sample_count'] = len(measured)
     if measured:
         out['ttfb_ms'] = max((s['ttfb'] for s in measured if s['ttfb'] is not None), default=None)
         out['host'] = measured[-1]['host']
-        out['ratio'] = max(s['elapsed'] / s['ms'] for s in measured)
-        out['bitrate_kbps'] = int(sum(s['size'] for s in measured) * 8 /
-                                  sum(s['ms'] for s in measured))
+        duration = sum(s['ms'] for s in measured)
+        out['ratio'] = sum(s['elapsed'] for s in measured) / duration
+        out['bitrate_kbps'] = int(sum(s['size'] for s in measured) * 8 / duration)
     for a, b in zip(samples, samples[1:]):
         if a['idx'] + 1 == b['idx'] and a['uri'] != b['uri'] and a['sha'] == b['sha']:
             out.update(verdict='abnormal', verdict_reason='static_loop')
@@ -1048,7 +1064,7 @@ def _quality_reason(result, quality):
         return reason
     if (result.get('bitrate_kbps') or 0) < q['min_video_bitrate_kbps']:
         return 'low_bitrate'
-    if (result.get('ratio') or 0) >= min(q['max_deliverable_ratio'], THROUGHPUT_REALTIME_RATIO):
+    if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio']):
         return 'slow'
     return ''
 
@@ -1415,7 +1431,7 @@ class Verifier(object):
                 positions[key] = positions.get(key, 0) + 1
                 if limit >= 0 and positions[key] > limit:
                     continue
-                if not row['ratios'] or throughput_window_factor(row['ratios'], realtime) == 1:
+                if throughput_window_factor(row['ratios'], realtime) == 1:
                     out[key] += 1
         return out
 
@@ -1452,26 +1468,35 @@ class Verifier(object):
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
 
-        过滤：candidate + 目标频道 + 24h 验证缓存未到期 + 退避冷却未到期（P1-C）；
+        过滤：仅频道非空、缓存与退避都已到期的 candidate。普通缓存 24h，
+        实测分辨率和音轨达标、仅慢速或样本不足的候选默认 2h 后可复验。
         排序（P1-F 弱频道优先，2026-09-25 扩展为三层）：
           tier0 数量弱：有效线路（active+video 且 profile ∈ DELIVERABLE_PROFILES）
                 < _WEAK_MIN_LINES —— 看不了的频道最紧急；
           tier1 质量弱：首发阵容吞吐干净线不足 _WEAK_MIN_LINES —— "数量够但全是
                 慢线"的频道（原两层设计里永远排不到验证预算）；
-          tier2 其他。同级按 score DESC —— 验证预算优先补短板，避免单线路频道被
-                多线路频道的高分源持续挤占（P0 R3：有效线路统计加 profile 过滤，
-                杜绝 DRM 源造成假绿）。
+          tier2 其他。同级优先复验上述短缓存候选，各组按 score DESC。
         开关 settings.verify_quality_weak_enabled=False 时退回两层旧行为。
         """
-        cache_cutoff = iso_plus_hours(-int(self.cfg.settings['verify_cache_hours']))
-        # 排序只需要频道和分数。候选池通常远大于 verify_batch，整行里的
-        # drm_key 留到入选后再取，避免每轮把未探测的密钥读进内存。
-        rows = self.db.query(
-            "SELECT id, channel_key, score FROM sources WHERE status='candidate' "
-            "AND channel_key != '' "
-            'AND (last_verified IS NULL OR last_verified < ?) '
-            'AND (backoff_until IS NULL OR backoff_until < ?)',
-            (cache_cutoff, utcnow()))
+        settings = self.cfg.settings
+        quality = {**DEFAULT_SETTINGS['quality'], **settings.get('quality', {})}
+        cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
+        retry_cutoff = iso_plus_hours(-int(settings.get(
+            'slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours'])))
+        # 只取排序字段，整行（含 drm_key）留到入选后再取。
+        rows = self.db.query("""
+            SELECT id, channel_key, score, fast_retry FROM (
+                SELECT id, channel_key, score, last_verified,
+                       CASE WHEN verdict_reason IN ('slow', 'incomplete_samples')
+                                  AND height >= ? AND (? = 0 OR has_audio = 1)
+                            THEN 1 ELSE 0 END AS fast_retry
+                FROM sources WHERE status='candidate' AND channel_key != ''
+                  AND (backoff_until IS NULL OR backoff_until < ?)
+            )
+            WHERE last_verified IS NULL
+               OR last_verified <= CASE WHEN fast_retry THEN ? ELSE ? END""",
+            (quality['min_deliverable_height'], quality['require_audio'], utcnow(),
+             retry_cutoff, cache_cutoff))
         line_counts = self._line_counts()
         quality_enabled = bool(self.cfg.settings.get(
             'verify_quality_weak_enabled',
@@ -1488,7 +1513,7 @@ class Verifier(object):
                 return 1
             return 2
 
-        rows.sort(key=lambda r: (tier(r['channel_key']),
+        rows.sort(key=lambda r: (tier(r['channel_key']), -r['fast_retry'],
                                  -float(r['score'] or 0.0)))
         picked = [r['id'] for r in rows[:batch_size]]
         if not picked:
@@ -1619,7 +1644,9 @@ class Verifier(object):
                  'unsupported': 0, 'need_key': 0, 'need_client_cap': 0, 'timeout': False,
                  'circuit_open': False}
         ua = self.net.ua
-        net = _RoundNet(self.net, deadline, float(limits['timeout_s']))
+        requested = limits.get('media_concurrency', DEFAULT_SETTINGS['limits']['media_concurrency'])
+        media_gate = threading.BoundedSemaphore(max(1, min(int(requested), concurrency)))
+        net = _RoundNet(self.net, deadline, float(limits['timeout_s']), media_gate)
 
         def work(row):
             t0 = time.monotonic()

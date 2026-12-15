@@ -11,6 +11,7 @@
   },
   "limits": {
     "net_concurrency": 16,
+    "media_concurrency": 3,
     "timeout_s": 8,
     "verify_batch": 200,
     "verify_budget_min": 25,
@@ -40,25 +41,27 @@
     "dead_probe_every_rounds": 4,
     "probe_read_limit": 512,
     "throughput_enabled": true,
+    "throughput_concurrency": 3,
     "throughput_every_rounds": 2,
     "throughput_extra_candidates": 2,
     "throughput_segments": 2,
     "throughput_seg_timeout_s": 15,
     "throughput_max_bytes": 33554432,
     "throughput_window": 3,
-    "throughput_realtime_ratio": 0.75
+    "throughput_realtime_ratio": 0.95
   },
   "quality": {
     "min_deliverable_height": 1080,
     "min_video_bitrate_kbps": 450,
     "require_audio": true,
     "require_verified_resolution": true,
-    "max_deliverable_ratio": 0.75
+    "max_deliverable_ratio": 0.95
   },
   "active_reverify_hours": 12,
   "active_reverify_per_round": 30,
   "retention_days": 90,
   "verify_cache_hours": 24,
+  "slow_reverify_hours": 2,
   "verify_quality_weak_enabled": true,
   "blacklist_recheck_enabled": true,
   "blacklist_recheck_hours": 168,

@@ -21,7 +21,7 @@ from app.db import iso_plus_hours, utcnow
 from app.delivery import active_routes
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
-from app.throughput import THROUGHPUT_REALTIME_RATIO
+from app.throughput import THROUGHPUT_REALTIME_RATIO, effective_window_ratio, is_slow_ratio
 
 log = get_logger('status')
 
@@ -254,9 +254,8 @@ class StatusProvider(object):
     def _coverage(self):
         with self.cfg.lock:
             ch = self.cfg.channels
-            window = self.cfg.settings['health'].get('throughput_window', 3)
-            limit = min(THROUGHPUT_REALTIME_RATIO, self.cfg.settings.get(
-                'quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO))
+            window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
+            limit = self.cfg.settings.get('quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)
         lines, best, qualified = {}, {}, set()
 
         def resolution(row):
@@ -265,7 +264,8 @@ class StatusProvider(object):
 
         targets = [k for k in (ch.get('channels') or []) if k]
         for row in active_routes(self.db, targets, window):
-            if row['quality_tier'] in ('slow', 'pending', 'rejected') or max(row['ratios'], default=0) >= limit:
+            ratio = effective_window_ratio(row['ratios'])
+            if row['quality_tier'] in ('slow', 'pending', 'rejected') or is_slow_ratio(ratio, limit):
                 continue
             key = row['channel_key']
             lines[key] = lines.get(key, 0) + 1
@@ -274,7 +274,7 @@ class StatusProvider(object):
             qualified.add(row['id'])
             if key not in best or resolution(row) > resolution(best[key]):
                 best[key] = {k: row[k] for k in ('width', 'height', 'fps', 'bitrate_kbps', 'quality_label')}
-                best[key]['ratio'] = max(row['ratios'], default=None)
+                best[key]['ratio'] = ratio
         repos = {}
         for item in self.db.query('SELECT origin,source_id FROM source_origins'):
             origin = item['origin']

@@ -7,6 +7,7 @@ import ssl
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -17,7 +18,8 @@ if ROOT not in sys.path:
 from offline_fixtures import make_config  # noqa: E402
 from app.db import Database, utcnow                # noqa: E402
 from app.health import HealthMonitor  # noqa: E402
-from app.throughput import is_transport_reason  # noqa: E402
+from app.throughput import (effective_window_ratio, is_slow_window, is_transport_reason,
+                            throughput_window_factor)  # noqa: E402
 from app.net import NetPolicyError, NetResolveError         # noqa: E402
 
 
@@ -407,6 +409,57 @@ class TestHealth(unittest.TestCase):
             'SELECT source_id, rank FROM lineups WHERE channel_key=? ORDER BY rank',
             ('CCTV1',))
         self.assertEqual([r['source_id'] for r in rows], [s0, s1])   # 按 score 重排
+
+    def test_throughput_pool_is_independent_and_bounded_by_network_limit(self):
+        self.cfg.channels['channels'] = ['CCTV1']
+        health = self.cfg.settings['health']
+        self.assertEqual(health['throughput_concurrency'], 3)
+        urls = ['http://x/%s.m3u8' % i for i in range(5)]
+        for url in urls:
+            self._add(url)
+        monitor = self._monitor(urls)
+        for requested, expected in ((3, 3), (0, 1), (2, 2), (16, 4)):
+            with self.subTest(requested=requested):
+                health['throughput_concurrency'] = requested
+                with patch('app.health.ThreadPoolExecutor', wraps=ThreadPoolExecutor) as pool:
+                    summary = monitor._run_throughput_round(2)
+                pool.assert_called_once_with(max_workers=expected)
+                self.assertEqual(summary, dict(probed=5, ok=5, fail=0))
+
+    def test_median_window_thresholds_and_stricter_limits(self):
+        for ratios, median, slow, factor in (
+                ([], None, False, 1), ([.86], .86, False, .55), ([1.11], 1.11, True, .05),
+                ([.5, 1], .75, False, .55), ([2, .52, .69], .69, False, .75),
+                ([1.8, 2, .52], 1.8, True, .05), ([.34, .37, 2], .37, False, .9)):
+            with self.subTest(ratios=ratios):
+                self.assertEqual(effective_window_ratio(ratios), median)
+                self.assertEqual(is_slow_window(ratios), slow)
+                self.assertEqual(throughput_window_factor(ratios), factor)
+        for ratio, limit in ((.8, .8), (.95, 1.5)):
+            self.assertTrue(is_slow_window([ratio], limit))
+            self.assertEqual(throughput_window_factor([ratio], limit), .05)
+
+    def test_single_timeout_survives_two_slow_checks_evict_two_fast_recover(self):
+        self.cfg.channels['channels'] = ['CCTV1']
+        monitor = self._monitor([])
+        sid = self._add('http://x/live.m3u8', score=100)
+        self.db.execute("UPDATE sources SET quality_tier='qualified' WHERE id=?", (sid,))
+
+        def check(ratio, tier, score):
+            self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,?,?)',
+                            (sid, utcnow(), ratio, ratio is not None))
+            monitor.apply_throughput_scores()
+            monitor.rebuild_lineups()
+            saved = self.db.query_one('SELECT quality_tier,score,base_score FROM sources WHERE id=?', (sid,))
+            self.assertEqual(saved, dict(quality_tier=tier, score=score, base_score=100))
+            self.assertEqual(bool(self.db.query('SELECT 1 FROM lineups')), tier == 'qualified')
+
+        check(.52, 'qualified', 90)
+        check(.69, 'qualified', 75)
+        check(None, 'qualified', 75)
+        check(1.8, 'slow', 5)
+        check(.34, 'slow', 5)
+        check(.37, 'qualified', 90)
 
     def test_throughput_targets_one_query_preserves_channel_order_and_cap(self):
         """吞吐目标一次取回：按清单顺序拼接，频道内 score DESC / id ASC，名额=max_lines+候补。"""

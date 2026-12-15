@@ -187,8 +187,8 @@ DDL_V8 = [
 
 # v10（分片吞吐纳入线路评分）：吞吐探测历史表 + sources.base_score 快照列。
 #
-#   throughput_checks : 每次分片计时探测一条原始记录（health 写，追加不改）；
-#                       ratio = 分片下载耗时 / 分片时长（中位），>1 即"下不满"。
+#   throughput_checks : health 和 verifier 追加探测记录。单次按完整分片总下载耗时
+#                       除以总播放时长。health 的 download_ms 和 seg_duration_ms 均为总量。
 #
 # ⚠️ 为什么必须 bump 到 v10、不能改旧 DDL：migrate() 由 meta.schema_version 守卫，
 #   生产库已记 v9 -> current(9) >= 9 会跳过旧 DDL；任何"顺手改回 v9"永不生效。
@@ -201,12 +201,10 @@ DDL_V8 = [
 #   base_score 列是折算前的"纯净基线"快照（首次运行幂等回填现有 score），
 #   保证吞吐因子只作用于基线、不会把上一次的折算结果再折算一次（防复利漂移）。
 #
-# ⚠️ 为什么窗口内"跑不满"样本必须一票决定因子（throughput.throughput_window_factor）：
-#   中位会把单次实测劣化稀释掉 —— 2026-09-24 TVB 翡翠台 58a87b65 窗口
-#   [1.28, 0.78, 0.27] 中位 0.78 -> 因子 0.9 -> score 81，仍是投递阵容首位，
-#   而 ratio>=1 意味着下载慢于实时（直播必卡），不是待平均的噪声。
+#   最近 3 次检查默认取中位数，达到 0.95 时判慢。一次尖峰不会淘汰两次达标的线路，
+#   两次达标也能让此前的慢线恢复。历史记录保留原值。
 #
-# ⚠️ ratio 的 NULL 语义：全部探测分片下载失败 -> ratio=NULL、ok=0，
+# ⚠️ ratio 的 NULL 语义：health 未能完整测得所选分片 -> ratio=NULL、ok=0，
 #   与"成功但很慢"（ratio 很大）是两件完全不同的事 —— 聚合时必须分开对待
 #   （apply_throughput_scores 把失败按 2.0 罚分计入窗口，而不是忽略）。
 DDL_V10 = [
