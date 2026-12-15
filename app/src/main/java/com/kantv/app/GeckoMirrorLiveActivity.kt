@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import com.kantv.app.catalog.AppPreferences
 import com.kantv.app.catalog.CatalogDatabase
@@ -86,6 +87,7 @@ import org.mozilla.geckoview.WebExtension
  * 最多重建 2 次）。
  */
 open class GeckoMirrorLiveActivity : AppCompatActivity() {
+    private val playbackOwner = "official_web:" + System.identityHashCode(this)
     private lateinit var page: SupportedWebLivePage
     private lateinit var container: FrameLayout
     private lateinit var loadingHint: android.widget.TextView
@@ -233,8 +235,9 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             getSharedPreferences(LOGIN_PREFS, MODE_PRIVATE).getLong(KEY_YICAI_VERIFIED_AT, 0L)
         },
         markYicaiVerifiedNow = {
-            getSharedPreferences(LOGIN_PREFS, MODE_PRIVATE).edit()
-                .putLong(KEY_YICAI_VERIFIED_AT, System.currentTimeMillis()).apply()
+            getSharedPreferences(LOGIN_PREFS, MODE_PRIVATE).edit {
+                putLong(KEY_YICAI_VERIFIED_AT, System.currentTimeMillis())
+            }
         },
         requestPageFocus = { runCatching { geckoView?.requestFocus() } },
         loadingHintOrNull = { if (::loadingHint.isInitialized) loadingHint else null },
@@ -1495,7 +1498,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (savedChannel) return
         savedChannel = true
         intent.getStringExtra("channelId")?.let { id ->
-            getSharedPreferences("opened_channels", MODE_PRIVATE).edit().putBoolean(id, true).apply()
+            getSharedPreferences("opened_channels", MODE_PRIVATE).edit { putBoolean(id, true) }
             lifecycleScope.launch { AppPreferences(this@GeckoMirrorLiveActivity).saveLastChannelId(id) }
         }
     }
@@ -2014,7 +2017,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         com.kantv.app.update.LanUpdateManager.scheduleForegroundAutoUpdate(this)
         // 契约 §6：播放中不得应用新订阅。网页宿主同样要打这个标志，否则后台刷新
         // 会判定"未在播放"，在看直播时当场重建频道目录（用户会看到列表变化/换台丢失）。
-        com.kantv.app.playback.PlaybackActivityFlag.markActive()
+        com.kantv.app.playback.PlaybackActivityFlag.acquire(playbackOwner)
         if (stopped) {
             stopped = false
             diagnosticEvent(com.kantv.app.diagnostics.DiagnosticEntryKind.FOREGROUND)
@@ -2057,7 +2060,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         // 暂存，同一频道再次打开直接复用热会话，不用重新付一遍 WASM 初始化。
         retainSessionForReopen()
         closeWebRuntime()
-        com.kantv.app.playback.PlaybackActivityFlag.markIdle()
+        com.kantv.app.playback.PlaybackActivityFlag.release(playbackOwner)
         super.onStop()
     }
 

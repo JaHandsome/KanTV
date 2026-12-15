@@ -3,7 +3,11 @@ package com.kantv.app.diagnostics
 import com.kantv.app.catalog.FeedbackEngine
 import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.FeedbackOutcome
+import com.kantv.app.catalog.FakeSharedPreferences
 import com.kantv.app.catalog.HubClientIdentity
+import com.kantv.app.catalog.HubNotice
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -282,7 +286,7 @@ class PlaybackFeedbackTest {
         queue.enqueue(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.NETWORK))
         assertEquals(2, queue.size())
         assertTrue(queue.hasPendingFailure())
-        queue.removeAll(queue.pending())
+        queue.removeFirst(queue.size())
         assertEquals(0, queue.size())
         assertFalse(queue.hasPendingFailure())
     }
@@ -417,10 +421,84 @@ class PlaybackFeedbackTest {
         assertEquals(2, FeedbackNoticeQueue(persistence).size())
     }
 
+    @Test fun concurrentAppendsSurviveAcknowledgementAndRestart() {
+        val prefs = FakeSharedPreferences()
+        val queues = HubFeedbackQueues(prefs)
+        queues.results.enqueue(result())
+        queues.notices.enqueue(HubNotice("old", "first"))
+        val snapshot = queues.results.pending()
+        val pool = Executors.newSingleThreadExecutor()
+        val transport = object : FeedbackTransport {
+            override fun post(uri: String, token: String, body: String): FeedbackHttpResponse {
+                pool.submit {
+                    queues.results.enqueue(result())
+                    queues.notices.enqueue(HubNotice("new", "second"))
+                }.get(5, TimeUnit.SECONDS)
+                assertEquals(1, snapshot.size)
+                val competing = uploader(RecordingTransport(202), VALID_TOKEN)
+                assertEquals(FeedbackFlushOutcome.Skipped("BUSY"), competing.flush(queues.results, queues.notices))
+                return FeedbackHttpResponse(202)
+            }
+        }
+        try {
+            val uploaded = uploader(transport, VALID_TOKEN).flush(queues.results, queues.notices)
+            assertEquals(FeedbackFlushOutcome.Uploaded(1, 1), uploaded)
+            val restored = HubFeedbackQueues(prefs)
+            assertEquals(listOf(result()), restored.results.pending())
+            assertEquals(listOf(HubNotice("new", "second")), restored.notices.pending())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun successfulFlushPersistsThrottleAcrossWorkerInstances() {
+        val prefs = FakeSharedPreferences()
+        fun drain(transport: FeedbackTransport): FeedbackFlushOutcome {
+            val queues = HubFeedbackQueues(prefs)
+            return uploader(transport, VALID_TOKEN, queues::lastFlushAtMs, queues::recordFlush)
+                .drain(queues.results, queues.notices)
+        }
+        HubFeedbackQueues(prefs).results.enqueue(result())
+        assertTrue(drain(RecordingTransport(500)) is FeedbackFlushOutcome.Rejected)
+        assertEquals(0L, HubFeedbackQueues(prefs).lastFlushAtMs())
+        val transport = RecordingTransport(202)
+        assertTrue(drain(transport) is FeedbackFlushOutcome.Uploaded)
+        assertEquals(1_000L, HubFeedbackQueues(prefs).lastFlushAtMs())
+        HubFeedbackQueues(prefs).results.enqueue(result())
+        assertEquals(FeedbackFlushOutcome.Skipped("THROTTLED"), drain(transport))
+        assertEquals(1, transport.calls)
+    }
+
+    @Test fun drainStopsAtTenBatchesAndThenIncludesThePartialTail() {
+        val queues = HubFeedbackQueues(FakeSharedPreferences())
+        val transport = RecordingTransport(202)
+        val sender = uploader(transport, VALID_TOKEN, queues::lastFlushAtMs, queues::recordFlush)
+        repeat(11 * FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1) { queues.results.enqueue(result()) }
+        repeat(9) { queues.notices.enqueue(HubNotice("test", it.toString())) }
+        sender.drain(queues.results, queues.notices)
+        assertEquals(10, transport.calls)
+        assertEquals(FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1, queues.results.size())
+        assertEquals(0, queues.notices.size())
+        sender.drain(queues.results, queues.notices)
+        assertEquals(12, transport.calls)
+        assertEquals(0, queues.results.size())
+    }
+
+    @Test fun missingTokenEndsDrainWithoutPosting() {
+        val queue = PlaybackFeedbackQueue()
+        queue.enqueue(result())
+        val transport = RecordingTransport(202)
+        val outcome = uploader(transport, "").drain(queue, FeedbackNoticeQueue())
+        assertEquals(FeedbackFlushOutcome.Skipped("TOKEN_MISSING"), outcome)
+        assertEquals(0, transport.calls)
+        assertEquals(1, queue.size())
+    }
+
     private fun uploader(
         transport: FeedbackTransport,
         token: String,
         lastFlushAtMs: () -> Long = { 0L },
+        recordFlush: (Long) -> Unit = {},
     ) = PlaybackFeedbackUploader(
         endpoint = "http://192.168.1.10:8420",
         token = token,
@@ -432,6 +510,7 @@ class PlaybackFeedbackTest {
         nowMs = { 1_000L },
         zoneOffsetMinutes = { 480 },
         lastFlushAtMs = lastFlushAtMs,
+        recordFlush = recordFlush,
     )
 
     // ---------- 冻结口径（契约两端冻结：阈值 6 秒；段长按"画面恢复推进"计） ----------

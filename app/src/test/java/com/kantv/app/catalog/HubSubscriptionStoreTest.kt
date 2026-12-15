@@ -1,8 +1,10 @@
 package com.kantv.app.catalog
 
+import androidx.core.content.edit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -13,18 +15,42 @@ class HubSubscriptionStoreTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
+    @Test fun failedTemporaryWritePreservesPreviousBodyAndMetadata() {
+        val prefs = FakeSharedPreferences()
+        val payload = File(temporaryFolder.root, "subscription.json")
+        val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payload))
+        val previous = store.recordSuccess(LEGACY_PAYLOAD, "old", 9L, 100L, applied = true)
+        temporaryFolder.newFolder("subscription.json.tmp")
+        assertThrows(java.io.IOException::class.java) {
+            store.recordSuccess("{}", "new", 10L, 200L, applied = false)
+        }
+        assertEquals(previous, store.state())
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+    }
+
+    @Test fun failedRenameDoesNotPublishNewMetadata() {
+        val prefs = FakeSharedPreferences()
+        val payload = temporaryFolder.newFolder("subscription.json")
+        val persistence = SharedPreferencesHubSubscriptionPersistence(prefs, payload)
+        assertThrows(java.io.IOException::class.java) {
+            persistence.write(HubSubscriptionState(seq = 1L, payload = "{}"))
+        }
+        assertTrue(payload.isDirectory)
+        assertTrue(prefs.all.isEmpty())
+    }
+
     @Test fun `legacy inline payload is migrated to the payload file on first read`() {
         // v24 时代的落盘形状：payload 以内联键放在 prefs 里，尚无 payload 文件。
         val prefs = FakeSharedPreferences()
-        prefs.edit()
-            .putString("status", HubSubscriptionStatus.SUCCESS)
-            .putString("etag", "\"v24\"")
-            .putLong("seq", 9L)
-            .putLong("last_attempt_at_ms", 100L)
-            .putLong("last_success_at_ms", 100L)
-            .putLong("last_applied_seq", 9L)
-            .putString("payload", LEGACY_PAYLOAD)
-            .commit()
+        prefs.edit(commit = true) {
+            putString("status", HubSubscriptionStatus.SUCCESS)
+            putString("etag", "\"v24\"")
+            putLong("seq", 9L)
+            putLong("last_attempt_at_ms", 100L)
+            putLong("last_success_at_ms", 100L)
+            putLong("last_applied_seq", 9L)
+            putString("payload", LEGACY_PAYLOAD)
+        }
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
 
         val state = SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile).read()!!
@@ -58,7 +84,10 @@ class HubSubscriptionStoreTest {
 
     @Test fun `payload file takes precedence over a leftover legacy inline key`() {
         val prefs = FakeSharedPreferences()
-        prefs.edit().putString("status", HubSubscriptionStatus.SUCCESS).putString("payload", LEGACY_PAYLOAD).commit()
+        prefs.edit(commit = true) {
+            putString("status", HubSubscriptionStatus.SUCCESS)
+            putString("payload", LEGACY_PAYLOAD)
+        }
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
         payloadFile.writeText("""{"hub_schema":1,"seq":10}""", Charsets.UTF_8)
 

@@ -301,9 +301,9 @@ sealed interface PlaybackEvent {
 }
 
 data class RecoveryPolicy(
-    @IntRange(from = 0) val maxAutomaticReopens: Int = 2,
-    @IntRange(from = 1) val maxActiveRecoveryMs: Long = 30_000,
-    @IntRange(from = 1) val stablePlaybackBeforeResetMs: Long = 60_000,
+    @param:IntRange(from = 0) val maxAutomaticReopens: Int = 2,
+    @param:IntRange(from = 1) val maxActiveRecoveryMs: Long = 30_000,
+    @param:IntRange(from = 1) val stablePlaybackBeforeResetMs: Long = 60_000,
     val retryDelaysMs: List<Long> = listOf(1_000, 2_000),
 )
 

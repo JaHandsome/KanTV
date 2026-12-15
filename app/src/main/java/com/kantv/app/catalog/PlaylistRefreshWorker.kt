@@ -1,6 +1,7 @@
 package com.kantv.app.catalog
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.kantv.app.diagnostics.HubFeedbackUploadWorker
@@ -50,9 +51,11 @@ class PlaylistRefreshWorker(
 
 /** 枢纽相关对象的唯一装配点，保证 Worker / 前台 / 探测程序使用同一套实现。 */
 internal object HubWiring {
+    private val secretBox = SecretBox()
+
     fun repository(context: Context): CatalogRepository = CatalogRepository(
         CatalogDatabase.get(context.applicationContext),
-        SecretBox(),
+        secretBox,
         aliasTableProvider = { ChannelAliasStore.of(context.applicationContext).current() },
         hubRoutes = HubRouteRegistry(HubWiring.store(context)),
     )
@@ -128,7 +131,10 @@ object HubProtocolNotes {
         if (code.isNullOrBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val count = prefs.getInt(KEY_COUNT_PREFIX + code, 0) + 1
-        prefs.edit().putString(KEY_LAST, code).putInt(KEY_COUNT_PREFIX + code, count).apply()
+        prefs.edit {
+            putString(KEY_LAST, code)
+            putInt(KEY_COUNT_PREFIX + code, count)
+        }
     }
 
     fun last(context: Context): String? =

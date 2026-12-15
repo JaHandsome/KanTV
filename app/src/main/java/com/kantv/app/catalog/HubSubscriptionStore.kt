@@ -1,12 +1,17 @@
 package com.kantv.app.catalog
 
 import android.content.Context
+import androidx.core.content.edit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import javax.net.ssl.SSLException
 
 /**
@@ -39,8 +44,6 @@ data class HubSubscriptionState(
     val signedParamsFingerprint: String? = null,
 ) {
     val hasSuccessfulSubscription: Boolean get() = lastSuccessAtMs > 0L && !payload.isNullOrBlank()
-
-    val hasAppliedSubscription: Boolean get() = lastAppliedSeq > 0L
 
     /** 缓存里有一份还没落到目录的订阅。seq 相同而 ETag 不同也算未应用。 */
     val hasPendingApply: Boolean
@@ -100,16 +103,16 @@ class InMemoryHubSubscriptionPersistence(private var state: HubSubscriptionState
 
 class SharedPreferencesHubSubscriptionPersistence internal constructor(
     private val prefs: android.content.SharedPreferences,
-    private val payloadFile: java.io.File,
+    private val payloadFile: File,
 ) : HubSubscriptionPersistence {
     constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-        java.io.File(context.applicationContext.filesDir, PAYLOAD_FILE_NAME),
+        File(context.applicationContext.filesDir, PAYLOAD_FILE_NAME),
     )
 
-    override fun read(): HubSubscriptionState? {
+    override fun read(): HubSubscriptionState? = synchronized(fileLock) {
         if (!prefs.contains(KEY_STATUS)) return null
-        return HubSubscriptionState(
+        HubSubscriptionState(
             etag = prefs.getString(KEY_ETAG, null),
             seq = prefs.getLong(KEY_SEQ, 0L),
             payload = readPayload(),
@@ -123,66 +126,65 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
         )
     }
 
-    override fun write(state: HubSubscriptionState) {
-        prefs.edit()
-            .putString(KEY_STATUS, state.status)
-            .putLong(KEY_SEQ, state.seq)
-            .putLong(KEY_ATTEMPT, state.lastAttemptAtMs)
-            .putLong(KEY_SUCCESS, state.lastSuccessAtMs)
-            .putLong(KEY_APPLIED_SEQ, state.lastAppliedSeq)
-            .apply {
-                if (state.etag == null) remove(KEY_ETAG) else putString(KEY_ETAG, state.etag)
-                if (state.lastAppliedEtag == null) remove(KEY_APPLIED_ETAG) else putString(KEY_APPLIED_ETAG, state.lastAppliedEtag)
-                // 迁移期遗留：老版本曾把 payload 写进 prefs，读到/写到即清除。
-                remove(KEY_PAYLOAD)
-                if (state.signedParamsFingerprint == null) {
-                    remove(KEY_SIGNED_PARAMS_FP)
-                } else {
-                    putString(KEY_SIGNED_PARAMS_FP, state.signedParamsFingerprint)
-                }
+    override fun write(state: HubSubscriptionState) = synchronized(fileLock) {
+        writePayload(state.payload)
+        prefs.edit(commit = true) {
+            putString(KEY_STATUS, state.status)
+            putLong(KEY_SEQ, state.seq)
+            putLong(KEY_ATTEMPT, state.lastAttemptAtMs)
+            putLong(KEY_SUCCESS, state.lastSuccessAtMs)
+            putLong(KEY_APPLIED_SEQ, state.lastAppliedSeq)
+            if (state.etag == null) remove(KEY_ETAG) else putString(KEY_ETAG, state.etag)
+            if (state.lastAppliedEtag == null) remove(KEY_APPLIED_ETAG) else putString(KEY_APPLIED_ETAG, state.lastAppliedEtag)
+            remove(KEY_PAYLOAD)
+            if (state.signedParamsFingerprint == null) {
+                remove(KEY_SIGNED_PARAMS_FP)
+            } else {
+                putString(KEY_SIGNED_PARAMS_FP, state.signedParamsFingerprint)
             }
-            .apply()
-        synchronized(this) {
-            writePayload(state.payload)
         }
     }
 
     private fun readPayload(): String? {
-        synchronized(this) {
-            val fromFile = runCatching {
-                if (payloadFile.isFile) payloadFile.readText(Charsets.UTF_8) else null
-            }.getOrNull()
-            val legacy = prefs.getString(KEY_PAYLOAD, null)
-            if (fromFile == null && legacy != null) writePayload(legacy)
-            if (legacy != null) prefs.edit().remove(KEY_PAYLOAD).apply()
-            return fromFile ?: legacy
-        }
+        val fromFile = runCatching {
+            if (payloadFile.isFile) payloadFile.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+        val legacy = prefs.getString(KEY_PAYLOAD, null)
+        if (fromFile == null && legacy != null) writePayload(legacy)
+        if (legacy != null) prefs.edit { remove(KEY_PAYLOAD) }
+        return fromFile ?: legacy
     }
 
-    /** 临时文件 + rename，避免读到写了一半的 payload。 */
+    /** The previous payload remains readable until the same-directory atomic move succeeds. */
     private fun writePayload(payload: String?) {
-        runCatching {
-            if (payload == null) {
-                payloadFile.delete()
-                return
+        if (payload == null) {
+            Files.deleteIfExists(payloadFile.toPath())
+            return
+        }
+        val tmp = File(payloadFile.parentFile, payloadFile.name + ".tmp")
+        try {
+            tmp.outputStream().use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
             }
-            val tmp = java.io.File(payloadFile.parentFile, payloadFile.name + ".tmp")
-            tmp.writeText(payload, Charsets.UTF_8)
-            if (!tmp.renameTo(payloadFile)) {
-                payloadFile.delete()
-                tmp.renameTo(payloadFile)
+            try {
+                Files.move(tmp.toPath(), payloadFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), payloadFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+        } catch (failure: IOException) {
+            if (tmp.isFile) runCatching { tmp.delete() }
+            throw failure
         }
     }
 
-    override fun clear() {
-        prefs.edit().clear().apply()
-        synchronized(this) {
-            payloadFile.delete()
-        }
+    override fun clear() = synchronized(fileLock) {
+        writePayload(null)
+        prefs.edit { clear() }
     }
 
     private companion object {
+        val fileLock = Any()
         const val PREFS_NAME = "hub_subscription"
         const val PAYLOAD_FILE_NAME = "hub_subscription_payload.json"
         const val KEY_ETAG = "etag"
@@ -279,15 +281,4 @@ class HubSubscriptionStore(
 
     /** 清空订阅元数据与 payload 文件（升级残留防御）；不碰 Room 目录、EPG 与用户订阅。 */
     fun clear() = persistence.clear()
-
-    /** 保留成功结果、仅推进「已应用」水位（用于播放结束后补应用）。 */
-    fun markApplied(seq: Long): HubSubscriptionState {
-        val previous = state()
-        val updated = previous.copy(
-            lastAppliedSeq = seq,
-            lastAppliedEtag = previous.etag ?: previous.lastAppliedEtag,
-        )
-        persistence.write(updated)
-        return updated
-    }
 }

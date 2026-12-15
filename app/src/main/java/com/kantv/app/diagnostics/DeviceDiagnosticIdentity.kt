@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
+import androidx.core.content.edit
 import androidx.webkit.WebViewCompat
 import java.util.UUID
 
@@ -78,7 +79,7 @@ data class DeviceDiagnosticIdentity(
             val model = bounded(Build.MODEL)
             val defaultLabel = "$model · ${installId.take(6)}"
             val label = bounded(prefs.getString(DEVICE_LABEL, null)).takeIf { it != "unknown" }
-                ?: defaultLabel.also { prefs.edit().putString(DEVICE_LABEL, it).apply() }
+                ?: defaultLabel.also { prefs.edit { putString(DEVICE_LABEL, it) } }
             val memory = ActivityManager.MemoryInfo()
             val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             activityManager?.getMemoryInfo(memory)
@@ -123,7 +124,12 @@ data class DeviceDiagnosticIdentity(
                 displayModes = display?.supportedModes.orEmpty().take(32).map {
                     "${it.modeId}:${it.physicalWidth}x${it.physicalHeight}@${"%.3f".format(java.util.Locale.ROOT, it.refreshRate)}"
                 },
-                hdrTypes = if (Build.VERSION.SDK_INT >= 24) display?.hdrCapabilities?.supportedHdrTypes?.toList().orEmpty() else emptyList(),
+                hdrTypes = if (Build.VERSION.SDK_INT >= 34) {
+                    mode?.supportedHdrTypes?.toList().orEmpty()
+                } else {
+                    @Suppress("DEPRECATION")
+                    display?.hdrCapabilities?.supportedHdrTypes?.toList().orEmpty()
+                },
                 networkTransports = networkTransports(capabilities),
                 networkMetered = networkManager?.isActiveNetworkMetered,
                 thermalStatus = if (Build.VERSION.SDK_INT >= 29) power?.currentThermalStatus ?: -1 else -1,
@@ -159,13 +165,13 @@ data class DeviceDiagnosticIdentity(
             val prefs = DiagnosticUploadConfig.preferences(context)
             prefs.getString(INSTALL_ID, null)
                 ?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
-                ?: UUID.randomUUID().toString().also { prefs.edit().putString(INSTALL_ID, it).apply() }
+                ?: UUID.randomUUID().toString().also { prefs.edit { putString(INSTALL_ID, it) } }
         }
 
         fun saveLabel(context: Context, value: String) {
             val label = bounded(value)
             if (label != "unknown") {
-                DiagnosticUploadConfig.preferences(context).edit().putString(DEVICE_LABEL, label).apply()
+                DiagnosticUploadConfig.preferences(context).edit { putString(DEVICE_LABEL, label) }
             }
         }
 
@@ -194,7 +200,7 @@ data class DeviceDiagnosticIdentity(
             if (value.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("CELLULAR")
             if (value.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
             if (value.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) add("BLUETOOTH")
-            if (Build.VERSION.SDK_INT >= 26 && value.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)) add("WIFI_AWARE")
+            if (value.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)) add("WIFI_AWARE")
             if (Build.VERSION.SDK_INT >= 31 && value.hasTransport(NetworkCapabilities.TRANSPORT_USB)) add("USB")
         }
 

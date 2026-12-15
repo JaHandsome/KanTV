@@ -4,9 +4,7 @@ package com.kantv.app.playback
  * 直播清单的「视频变体」门控（fail-closed 纯函数）。
  *
  * 背景（2026-09-12 实证）：TVB 解析 API 在内地出口只返回纯音频主清单
- * （CODECS 仅 mp4a，无 avc/hev1）——直接播会「黑屏有声」。该判定最初写在
- * [TvbLiveResolver] 内，现抽出共享：网页嗅探候选（SniffedStreamGate）与
- * resolver 直连走同一把尺子，避免两处判定漂移。
+ * （CODECS 仅 mp4a，无 avc/hev1）会导致黑屏有声。[TvbLiveResolver] 在选择变体前据此检查。
  *
  * 判定（HLS）：
  * - 文本空白 -> false（什么都没拿到，不放行）；
@@ -33,3 +31,5 @@ object ManifestVideoVariantGate {
         }
     }
 }
+
+enum class SniffedStreamKind { HLS, DASH }

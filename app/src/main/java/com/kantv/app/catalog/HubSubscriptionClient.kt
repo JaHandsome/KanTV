@@ -35,36 +35,40 @@ class HttpUrlConnectionHubTransport(
             cacheValidator(ifNoneMatch)?.let { setRequestProperty("If-None-Match", it) }
         }
         try {
-            val code = connection.responseCode
-            val etag = cacheValidator(connection.getHeaderField("ETag"))
-            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                return HubHttpResponse(code, etag, connection.contentType)
-            }
-            val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
-            if (length != null && length > MAX_PAYLOAD_BYTES) {
-                return HubHttpResponse(code, etag, connection.contentType)
-            }
-            val body = if (code in 200..299) {
-                val output = ByteArrayOutputStream()
-                connection.inputStream.use { input ->
-                    val buffer = ByteArray(16 * 1024)
-                    var total = 0
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > MAX_PAYLOAD_BYTES) break
-                        output.write(buffer, 0, read)
-                    }
-                }
-                output.toByteArray()
-            } else {
-                null
-            }
-            return HubHttpResponse(code, etag, connection.contentType, body)
+            return readResponse(connection)
         } finally {
             connection.disconnect()
         }
+    }
+
+    internal fun readResponse(connection: HttpURLConnection): HubHttpResponse {
+        val code = connection.responseCode
+        val etag = cacheValidator(connection.getHeaderField("ETag"))
+        if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+            return HubHttpResponse(code, etag, connection.contentType)
+        }
+        val length = connection.getHeaderField("Content-Length")?.toLongOrNull()
+        if (length != null && length > MAX_PAYLOAD_BYTES) {
+            return HubHttpResponse(code, etag, connection.contentType)
+        }
+        val body = if (code in 200..299) {
+            val output = ByteArrayOutputStream()
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_PAYLOAD_BYTES) return HubHttpResponse(code, etag, connection.contentType)
+                    output.write(buffer, 0, read)
+                }
+            }
+            output.toByteArray()
+        } else {
+            null
+        }
+        return HubHttpResponse(code, etag, connection.contentType, body)
     }
 
     companion object {
@@ -109,14 +113,13 @@ class HubSubscriptionClient(
         }
         if (response.code == HttpURLConnection.HTTP_NOT_MODIFIED) return HubFetchOutcome.NotModified
         if (response.code !in 200..299) return HubFetchOutcome.Failed(HubSubscriptionStatus.http(response.code))
+        val body = response.body
+        if (body == null || body.size > HttpUrlConnectionHubTransport.MAX_PAYLOAD_BYTES) {
+            return HubFetchOutcome.Failed(HubSubscriptionStatus.TOO_LARGE)
+        }
         val contentType = response.contentType.orEmpty().substringBefore(';').trim().lowercase()
         if (contentType.isNotEmpty() && contentType != "application/json") {
             return HubFetchOutcome.Failed(HubSubscriptionStatus.CONTENT_TYPE_INVALID)
-        }
-        val body = response.body
-        if (body == null) return HubFetchOutcome.Failed(HubSubscriptionStatus.TOO_LARGE)
-        if (body.size > HttpUrlConnectionHubTransport.MAX_PAYLOAD_BYTES) {
-            return HubFetchOutcome.Failed(HubSubscriptionStatus.TOO_LARGE)
         }
         val payload = body.toString(Charsets.UTF_8)
         return when (val parsed = HubSubscriptionParser.parse(payload)) {

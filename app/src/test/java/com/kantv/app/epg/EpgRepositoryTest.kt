@@ -18,6 +18,8 @@ class EpgRepositoryTest {
         val directory = temporaryFolder.newFolder()
         val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
         val first = repository(directory, client).load(listOf(channel), nowMs = 1_000)
+        val cache = directory.resolve("epg")
+        assertTrue(cache.listFiles().orEmpty().any { it.name.startsWith("source-") })
         val secondClient = FakeClient()
         val second = repository(directory, secondClient).load(listOf(channel), nowMs = 2_000)
 

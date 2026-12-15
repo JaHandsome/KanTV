@@ -52,7 +52,7 @@ class NativeDiagnosticsSampler(
     @Volatile
     private var nativeDiagnosticPssKb = -1L
     private var nativeDiagnosticPssAtMs = 0L
-    private var nativeDiagnosticPssSampling = false
+    @Volatile private var nativeDiagnosticPssSampling = false
     // getPss() 要扫 /proc，主线程调用在低端盒上是十 ms 级卡顿源；读数只进诊断报告，异步采样即可。
     private val nativeDiagnosticPssExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "kantv-pss").apply { isDaemon = true }

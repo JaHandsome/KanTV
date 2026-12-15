@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.edit
 import androidx.work.Constraints
 import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
@@ -42,15 +43,13 @@ object LanUpdateConfig {
         ) return
         val prefs = preferences(context)
         if (prefs.getBoolean(DEFAULTS_APPLIED, false)) return
-        if (!prefs.contains("endpoint") && !prefs.contains("token")) {
-            prefs.edit()
-                .putString("endpoint", BuildConfig.UPDATE_DEFAULT_ENDPOINT)
-                .putString("token", BuildConfig.UPDATE_DEFAULT_TOKEN)
-                .putString("status", "已配置 Home NAS 更新服务，尚未检查")
-                .putBoolean(DEFAULTS_APPLIED, true)
-                .apply()
-        } else {
-            prefs.edit().putBoolean(DEFAULTS_APPLIED, true).apply()
+        prefs.edit {
+            if (!prefs.contains("endpoint") && !prefs.contains("token")) {
+                putString("endpoint", BuildConfig.UPDATE_DEFAULT_ENDPOINT)
+                putString("token", BuildConfig.UPDATE_DEFAULT_TOKEN)
+                putString("status", "已配置 Home NAS 更新服务，尚未检查")
+            }
+            putBoolean(DEFAULTS_APPLIED, true)
         }
     }
 
@@ -70,9 +69,10 @@ object LanUpdateStatusStore {
         .getString("status", "未配置 Home NAS 更新服务").orEmpty()
 
     fun record(context: Context, status: String, checkedAtMs: Long = 0L) {
-        LanUpdateConfig.preferences(context).edit().putString("status", status)
-            .apply { if (checkedAtMs > 0) putLong("last_check_at_ms", checkedAtMs) }
-            .apply()
+        LanUpdateConfig.preferences(context).edit {
+            putString("status", status)
+            if (checkedAtMs > 0) putLong("last_check_at_ms", checkedAtMs)
+        }
     }
 }
 
@@ -316,7 +316,7 @@ object LanUpdateManager {
         executor.execute {
             val prepared = prepareArtifact(app, progressReporter)
             mainHandler.post {
-                if (activity.isFinishing || (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed)) return@post
+                if (activity.isFinishing || activity.isDestroyed) return@post
                 val status = when (prepared) {
                     is PreparedArtifact.Failure -> prepared.message
                     is PreparedArtifact.Ready -> when (val result = LanPackageInstaller.submit(activity, prepared.file, prepared.manifest)) {
@@ -337,9 +337,7 @@ object LanUpdateManager {
     private fun runAutomaticUpdate(activity: Activity, returningFromPermission: Boolean) {
         if (!automaticAttempt.begin()) return
         val app = activity.applicationContext
-        if (returningFromPermission && Build.VERSION.SDK_INT >= 26 &&
-            !activity.packageManager.canRequestPackageInstalls()
-        ) {
+        if (returningFromPermission && !activity.packageManager.canRequestPackageInstalls()) {
             automaticAttempt.finish()
             setPermissionPending(app, false)
             LanUpdateStatusStore.record(app, "未获得安装应用权限；可在设置中手动再次安装更新")
@@ -418,12 +416,12 @@ object LanUpdateManager {
     }
 
     private fun setPermissionPending(context: Context, pending: Boolean) {
-        LanUpdateConfig.preferences(context).edit().putBoolean(AUTO_PERMISSION_PENDING, pending).apply()
+        LanUpdateConfig.preferences(context).edit { putBoolean(AUTO_PERMISSION_PENDING, pending) }
     }
 
     private fun isForeground(activity: Activity): Boolean =
         !activity.isFinishing &&
-            (Build.VERSION.SDK_INT < 17 || !activity.isDestroyed) &&
+            !activity.isDestroyed &&
             activity.window.decorView.hasWindowFocus()
 
     /** 本次更新应走的 ABI 通道；null 表示退回 legacy 行为（不带 ABI 头、不校验 ABI）。 */

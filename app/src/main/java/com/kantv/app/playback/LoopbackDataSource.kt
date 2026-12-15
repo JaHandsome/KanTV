@@ -92,7 +92,8 @@ private class NoProxyHttpDataSource : BaseDataSource(true) {
                 }
             }
             val responseCode = http.responseCode
-            responseHeaders = http.headerFields.filterKeys { it != null }
+            // HttpURLConnection may use a null key for the HTTP status line.
+            responseHeaders = http.headerFields.filterKeys { name: String? -> name != null }
             if (responseCode !in 200..299) {
                 val body = http.errorStream?.use { it.readBytes() } ?: ByteArray(0)
                 throw HttpDataSource.InvalidResponseCodeException(

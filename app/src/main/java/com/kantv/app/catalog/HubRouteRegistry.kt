@@ -35,9 +35,6 @@ class HubRouteRegistry(
         return parsed
     }
 
-    fun hasChannel(serverChannelId: String): Boolean =
-        subscription()?.channels?.any { it.channelId == serverChannelId } == true
-
     fun serverChannelIdForInternal(internalChannelId: String): String? =
         subscription()?.channels?.firstOrNull { HubChannelIdentity.internalId(it.channelId) == internalChannelId }?.channelId
 

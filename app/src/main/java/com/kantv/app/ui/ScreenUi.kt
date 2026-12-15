@@ -40,7 +40,7 @@ class ScreenUi(private val activity: Activity) {
         val panel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24))
-            background = rounded(0xE61A1E25.toInt(), dp(18))
+            background = rounded(0xE61A1E25.toInt(), 18)
         }
         panel.addView(title(heading))
         val scroll = ScrollView(activity).apply { addView(panel) }
@@ -96,8 +96,8 @@ class ScreenUi(private val activity: Activity) {
 
     /** 频道列表面板宽度公式（屏宽 42%，夹在 540dp 与 min(720dp, 屏宽) 之间）。 */
     fun channelPanelWidth(): Int {
-        val available = activity.resources.displayMetrics.widthPixels
-        return (available * 0.42f).toInt().coerceIn(dp(540), minOf(dp(720), available))
+        val metrics = activity.resources.displayMetrics
+        return channelPanelWidth(metrics.widthPixels, metrics.density)
     }
 
     private companion object {
@@ -105,3 +105,6 @@ class ScreenUi(private val activity: Activity) {
         const val WHITE = 0xFFF5F7FA.toInt()
     }
 }
+
+internal fun channelPanelWidth(available: Int, density: Float): Int =
+    (available * 0.42f).toInt().coerceIn((540 * density).toInt(), (720 * density).toInt()).coerceAtMost(available)

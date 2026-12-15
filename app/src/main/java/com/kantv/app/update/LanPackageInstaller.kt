@@ -23,7 +23,7 @@ object LanPackageInstaller {
     private var initiatingActivity = WeakReference<Activity>(null)
 
     fun submit(activity: Activity, apk: File, manifest: LanReleaseManifest): InstallSubmission {
-        if (Build.VERSION.SDK_INT >= 26 && !activity.packageManager.canRequestPackageInstalls()) {
+        if (!activity.packageManager.canRequestPackageInstalls()) {
             return InstallSubmission.NeedsUnknownSourcesPermission(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")),
             )
@@ -67,7 +67,7 @@ object LanPackageInstaller {
 
     internal fun foregroundActivity(): Activity? = initiatingActivity.get()?.takeIf { activity ->
         !activity.isFinishing &&
-            (Build.VERSION.SDK_INT < 17 || !activity.isDestroyed) &&
+            !activity.isDestroyed &&
             activity.window.decorView.hasWindowFocus()
     }
 

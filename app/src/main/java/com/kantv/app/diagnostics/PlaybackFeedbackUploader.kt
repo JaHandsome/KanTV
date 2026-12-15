@@ -1,6 +1,8 @@
 package com.kantv.app.diagnostics
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -14,11 +16,13 @@ import com.kantv.app.catalog.FeedbackOutcome
 import com.kantv.app.catalog.HubClientIdentity
 import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubEndpointPolicy
+import com.kantv.app.catalog.HubNotice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** POST 的传输层端口；抽出便于单测节流与失败路径，不依赖真实网络。 */
 interface FeedbackTransport {
@@ -97,13 +101,11 @@ class InMemoryFeedbackQueuePersistence(private var value: String? = null) : Feed
     }
 }
 
-class SharedPreferencesFeedbackQueuePersistence(context: Context) : FeedbackQueuePersistence {
-    private val prefs = context.applicationContext.getSharedPreferences("hub_feedback", Context.MODE_PRIVATE)
-
+private class SharedPreferencesFeedbackQueuePersistence(private val prefs: SharedPreferences) : FeedbackQueuePersistence {
     override fun read(): String? = prefs.getString(KEY, null)
 
     override fun write(value: String) {
-        prefs.edit().putString(KEY, value).apply()
+        prefs.edit { putString(KEY, value) }
     }
 
     private companion object {
@@ -125,13 +127,11 @@ class InMemoryFeedbackNoticePersistence(private var value: String? = null) : Fee
     }
 }
 
-class SharedPreferencesFeedbackNoticePersistence(context: Context) : FeedbackNoticePersistence {
-    private val prefs = context.applicationContext.getSharedPreferences("hub_feedback", Context.MODE_PRIVATE)
-
+private class SharedPreferencesFeedbackNoticePersistence(private val prefs: SharedPreferences) : FeedbackNoticePersistence {
     override fun read(): String? = prefs.getString(KEY, null)
 
     override fun write(value: String) {
-        prefs.edit().putString(KEY, value).apply()
+        prefs.edit { putString(KEY, value) }
     }
 
     private companion object {
@@ -148,52 +148,38 @@ class SharedPreferencesFeedbackNoticePersistence(context: Context) : FeedbackNot
 class FeedbackNoticeQueue(
     private val persistence: FeedbackNoticePersistence = InMemoryFeedbackNoticePersistence(),
 ) {
-    @Volatile private var cached: MutableList<com.kantv.app.catalog.HubNotice>? = null
+    private val items by lazy { FeedbackNoticeCodec.decode(persistence.read()).toMutableList() }
 
-    fun pending(): List<com.kantv.app.catalog.HubNotice> = load()
+    @Synchronized
+    fun pending(limit: Int = Int.MAX_VALUE): List<HubNotice> = items.take(limit)
 
-    fun enqueue(notice: com.kantv.app.catalog.HubNotice) {
-        val current = load()
-        // 同一 code + detail 只保留一条，避免刷屏式重复。
-        if (current.none { it.code == notice.code && it.detail == notice.detail }) {
-            current += notice
-            save(current)
+    @Synchronized
+    fun enqueue(notice: HubNotice) {
+        if (items.none { it.code == notice.code && it.detail == notice.detail }) {
+            items.add(notice)
+            persistence.write(FeedbackNoticeCodec.encode(items))
         }
     }
 
-    fun removeFirst(count: Int) {
-        if (count <= 0) return
-        val current = load()
-        if (count >= current.size) {
-            save(emptyList())
-            return
-        }
-        save(current.subList(count, current.size).toMutableList())
+    @Synchronized
+    internal fun removeFirst(count: Int) {
+        if (count == 0) return
+        items.subList(0, count).clear()
+        persistence.write(FeedbackNoticeCodec.encode(items))
     }
 
-    fun size(): Int = load().size
-
-    private fun load(): MutableList<com.kantv.app.catalog.HubNotice> {
-        cached?.let { return it }
-        val decoded = FeedbackNoticeCodec.decode(persistence.read()).toMutableList()
-        cached = decoded
-        return decoded
-    }
-
-    private fun save(notices: List<com.kantv.app.catalog.HubNotice>) {
-        cached = notices.toMutableList()
-        persistence.write(FeedbackNoticeCodec.encode(notices))
-    }
+    @Synchronized
+    fun size(): Int = items.size
 }
 
 internal object FeedbackNoticeCodec {
-    fun encode(notices: List<com.kantv.app.catalog.HubNotice>): String = JSONArray().also { array ->
+    fun encode(notices: List<HubNotice>): String = JSONArray().also { array ->
         notices.forEach { notice ->
             array.put(JSONObject().put("code", notice.code).put("detail", notice.detail))
         }
     }.toString()
 
-    fun decode(payload: String?): List<com.kantv.app.catalog.HubNotice> {
+    fun decode(payload: String?): List<HubNotice> {
         if (payload.isNullOrBlank()) return emptyList()
         return try {
             val array = JSONArray(payload)
@@ -201,7 +187,7 @@ internal object FeedbackNoticeCodec {
                 val row = array.optJSONObject(index) ?: return@mapNotNull null
                 val code = row.optString("code")
                 if (code.isEmpty()) null
-                else com.kantv.app.catalog.HubNotice(code, row.optString("detail"))
+                else HubNotice(code, row.optString("detail"))
             }
         } catch (_: Exception) {
             emptyList()
@@ -217,54 +203,54 @@ internal object FeedbackNoticeCodec {
 class PlaybackFeedbackQueue(
     private val persistence: FeedbackQueuePersistence = InMemoryFeedbackQueuePersistence(),
 ) {
-    private var cached: MutableList<PlaybackFeedbackResult>? = null
+    private val items by lazy { FeedbackQueueCodec.decode(persistence.read()).toMutableList() }
 
-    fun pending(): List<PlaybackFeedbackResult> = load()
+    // One consumer per process queue, even if a cancelled WorkManager job is still in POST.
+    internal val uploading = AtomicBoolean()
 
+    @Synchronized
+    fun pending(limit: Int = Int.MAX_VALUE): List<PlaybackFeedbackResult> = items.take(limit)
+
+    @Synchronized
     fun enqueue(result: PlaybackFeedbackResult) {
-        val current = load()
-        current += result
-        save(current)
+        items.add(result)
+        persistence.write(FeedbackQueueCodec.encode(items))
     }
 
-    fun removeAll(results: List<PlaybackFeedbackResult>) {
-        val current = load()
-        current.removeAll(results)
-        save(current)
+    /** Only acknowledge the sent prefix. A concurrent append can have identical field values. */
+    @Synchronized
+    internal fun removeFirst(count: Int) {
+        if (count == 0) return
+        items.subList(0, count).clear()
+        persistence.write(FeedbackQueueCodec.encode(items))
     }
 
-    /**
-     * 移除队首的 [count] 条。
-     *
-     * 必须按**位置**而不是按值移除：同一频道的多轮结果字段可能完全相同，
-     * 按值 `removeAll` 会把重复项一起删掉（单测 `batch never exceeds the configured maximum`
-     * 正是覆盖这个缺陷）。
-     */
-    fun removeFirst(count: Int) {
-        if (count <= 0) return
-        val current = load()
-        if (count >= current.size) {
-            save(emptyList())
-            return
+    @Synchronized
+    fun hasPendingFailure(): Boolean = items.any { it.outcome == FeedbackOutcome.FAIL }
+
+    @Synchronized
+    fun size(): Int = items.size
+}
+
+internal class HubFeedbackQueues(private val prefs: SharedPreferences) {
+    val results = PlaybackFeedbackQueue(SharedPreferencesFeedbackQueuePersistence(prefs))
+    val notices = FeedbackNoticeQueue(SharedPreferencesFeedbackNoticePersistence(prefs))
+
+    fun lastFlushAtMs(): Long = prefs.getLong(LAST_FLUSH, 0L)
+
+    fun recordFlush(atMs: Long) {
+        prefs.edit { putLong(LAST_FLUSH, atMs) }
+    }
+
+    companion object {
+        private const val LAST_FLUSH = "last_flush_at_ms"
+        @Volatile private var instance: HubFeedbackQueues? = null
+
+        fun get(context: Context): HubFeedbackQueues = instance ?: synchronized(this) {
+            instance ?: HubFeedbackQueues(
+                context.applicationContext.getSharedPreferences("hub_feedback", Context.MODE_PRIVATE),
+            ).also { instance = it }
         }
-        save(current.subList(count, current.size).toMutableList())
-    }
-
-    /** 是否存在失败结果（决定是否立即上报）。 */
-    fun hasPendingFailure(): Boolean = load().any { it.outcome == FeedbackOutcome.FAIL }
-
-    fun size(): Int = load().size
-
-    private fun load(): MutableList<PlaybackFeedbackResult> {
-        cached?.let { return it }
-        val decoded = FeedbackQueueCodec.decode(persistence.read()).toMutableList()
-        cached = decoded
-        return decoded
-    }
-
-    private fun save(results: List<PlaybackFeedbackResult>) {
-        cached = results.toMutableList()
-        persistence.write(FeedbackQueueCodec.encode(results))
     }
 }
 
@@ -393,20 +379,53 @@ class PlaybackFeedbackUploader(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val zoneOffsetMinutes: () -> Int = { TimeZone.getDefault().rawOffset / 60_000 },
     private val lastFlushAtMs: () -> Long = { 0L },
+    private val recordFlush: (Long) -> Unit = {},
 ) {
+    /** The interval gates the start of a drain, not the tail of an already due batch. */
+    internal fun drain(
+        queue: PlaybackFeedbackQueue,
+        notices: FeedbackNoticeQueue,
+        onUploaded: (FeedbackFlushOutcome.Uploaded) -> Unit = {},
+    ): FeedbackFlushOutcome {
+        var remainingResults = queue.size()
+        var remainingNotices = notices.size()
+        var outcome: FeedbackFlushOutcome
+        var batches = 0
+        do {
+            outcome = flush(queue, notices, force = batches > 0)
+            if (outcome !is FeedbackFlushOutcome.Uploaded) return outcome
+            onUploaded(outcome)
+            remainingResults -= outcome.accepted
+            remainingNotices -= outcome.notices
+            batches++
+        } while (batches < 10 && (remainingResults > 0 || remainingNotices > 0))
+        return outcome
+    }
+
     fun flush(
         queue: PlaybackFeedbackQueue,
         notices: FeedbackNoticeQueue = FeedbackNoticeQueue(),
         force: Boolean = false,
     ): FeedbackFlushOutcome {
-        val pending = queue.pending()
-        val pendingNotices = notices.pending()
-        if (pending.isEmpty() && pendingNotices.isEmpty()) return FeedbackFlushOutcome.Skipped("EMPTY")
+        if (!queue.uploading.compareAndSet(false, true)) return FeedbackFlushOutcome.Skipped("BUSY")
+        return try {
+            flushBatch(queue, notices, force)
+        } finally {
+            queue.uploading.set(false)
+        }
+    }
+
+    private fun flushBatch(
+        queue: PlaybackFeedbackQueue,
+        notices: FeedbackNoticeQueue,
+        force: Boolean,
+    ): FeedbackFlushOutcome {
+        val batch = queue.pending(FeedbackThrottlePolicy.BATCH_MAX_RESULTS)
+        val noticeBatch = notices.pending(FeedbackThrottlePolicy.BATCH_MAX_NOTICES)
+        if (batch.isEmpty() && noticeBatch.isEmpty()) return FeedbackFlushOutcome.Skipped("EMPTY")
         if (!HubEndpointPolicy.validEndpoint(endpoint)) return FeedbackFlushOutcome.Skipped("ENDPOINT_INVALID")
         if (!HubEndpointPolicy.validToken(token)) return FeedbackFlushOutcome.Skipped("TOKEN_MISSING")
         val now = nowMs()
-        val batch = pending.take(FeedbackThrottlePolicy.BATCH_MAX_RESULTS)
-        val noticeBatch = pendingNotices.take(FeedbackThrottlePolicy.BATCH_MAX_NOTICES)
         val immediate = queue.hasPendingFailure() || noticeBatch.isNotEmpty()
         if (!force && !FeedbackThrottlePolicy.shouldFlushNow(immediate, batch.size, lastFlushAtMs(), now)) {
             return FeedbackFlushOutcome.Skipped("THROTTLED")
@@ -432,6 +451,7 @@ class PlaybackFeedbackUploader(
         }
         queue.removeFirst(batch.size)
         notices.removeFirst(noticeBatch.size)
+        recordFlush(nowMs())
         return FeedbackFlushOutcome.Uploaded(
             accepted = batch.size,
             notices = noticeBatch.size,
@@ -449,9 +469,8 @@ class PlaybackFeedbackUploader(
 class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val configuration = HubConfig.read(applicationContext)
-        val queue = PlaybackFeedbackQueue(SharedPreferencesFeedbackQueuePersistence(applicationContext))
-        val notices = FeedbackNoticeQueue(SharedPreferencesFeedbackNoticePersistence(applicationContext))
-        if (queue.size() == 0 && notices.size() == 0) return@withContext Result.success()
+        val queues = HubFeedbackQueues.get(applicationContext)
+        if (queues.results.size() == 0 && queues.notices.size() == 0) return@withContext Result.success()
         val uploader = PlaybackFeedbackUploader(
             endpoint = configuration.endpoint,
             token = configuration.feedbackToken,
@@ -460,21 +479,17 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
             sessionId = HubFeedbackIdentity.sessionId(applicationContext),
             androidApi = android.os.Build.VERSION.SDK_INT,
             abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",
+            lastFlushAtMs = queues::lastFlushAtMs,
+            recordFlush = queues::recordFlush,
         )
-        when (val outcome = uploader.flush(queue, notices, force = queue.hasPendingFailure())) {
-            is FeedbackFlushOutcome.Uploaded -> {
-                // 服务端会回契约自检计数：违反不变式/部分字段缺失时在本机账本留痕，
-                // 便于对照 "最近错误" 定位是我们报错了还是对方理解错了。
-                if (outcome.freezeViolation > 0) {
-                    DiagnosticLedgerHealth.recordError(applicationContext, "FREEZE_CONTRACT_VIOLATION")
-                } else if (outcome.freezePartial > 0) {
-                    DiagnosticLedgerHealth.recordError(applicationContext, "FREEZE_CONTRACT_PARTIAL")
-                }
-                Result.success()
+        val outcome = uploader.drain(queues.results, queues.notices) { batch ->
+            if (batch.freezeViolation > 0) {
+                DiagnosticLedgerHealth.recordError(applicationContext, "FREEZE_CONTRACT_VIOLATION")
+            } else if (batch.freezePartial > 0) {
+                DiagnosticLedgerHealth.recordError(applicationContext, "FREEZE_CONTRACT_PARTIAL")
             }
-            is FeedbackFlushOutcome.Skipped -> Result.success()
-            is FeedbackFlushOutcome.Rejected -> if (runAttemptCount < 3) Result.retry() else Result.success()
         }
+        if (outcome is FeedbackFlushOutcome.Rejected && runAttemptCount < 3) Result.retry() else Result.success()
     }
 
     companion object {
@@ -494,8 +509,8 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
          *
          * `detail` 只允许写入固定说明，**不得**包含 URL、header 或凭据。
          */
-        fun reportNotice(context: Context, notice: com.kantv.app.catalog.HubNotice) {
-            FeedbackNoticeQueue(SharedPreferencesFeedbackNoticePersistence(context)).enqueue(notice)
+        fun reportNotice(context: Context, notice: HubNotice) {
+            HubFeedbackQueues.get(context).notices.enqueue(notice)
             schedule(context)
         }
     }
@@ -517,7 +532,7 @@ object HubFeedbackIdentity {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.getString(KEY_SESSION, null)?.let { return it }
         val generated = java.util.UUID.randomUUID().toString()
-        prefs.edit().putString(KEY_SESSION, generated).apply()
+        prefs.edit { putString(KEY_SESSION, generated) }
         return generated
     }
 }

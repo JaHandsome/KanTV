@@ -21,11 +21,6 @@ import java.io.File
  * 以及「零命中时丢掉 `?` 与空参数段」（应为逐字节原样返回）。
  */
 class UrlKeyTest {
-    private val vectorSource: String by lazy {
-        System.getProperty(VECTOR_OVERRIDE_PROPERTY)?.takeIf { it.isNotBlank() }
-            ?: "test-resources:urlkey_vectors.json"
-    }
-
     /** 名单优先取「服务端 payload 里的 signed_params」（真实权威），其次取仓库内的脱敏基线。 */
     private val signedParams: HubSignedParams by lazy {
         val payloadPath = System.getProperty(PAYLOAD_OVERRIDE_PROPERTY)?.takeIf { it.isNotBlank() }
@@ -69,12 +64,9 @@ class UrlKeyTest {
 
     @Test fun `every vector matches byte for byte`() {
         assertTrue("向量条数必须 >= 40，实际 ${vectors.size}", vectors.size >= 40)
-        vectors.forEach { (url, expected) ->
-            assertEquals(
-                "url_key 不一致（来源=$vectorSource，全局名单 ${signedParams.global.size} 项）：$url",
-                expected,
-                UrlKey.urlKey(url, signedParams),
-            )
+        vectors.forEachIndexed { index, (url, expected) ->
+            val actual = UrlKey.urlKey(url, signedParams)
+            assertEquals("向量 #$index 的 url_key 不一致，期望 $expected，实际 $actual", expected, actual)
         }
     }
 

@@ -57,16 +57,15 @@ class OfficialWebDiagnosticsRecorder(
                 }
             } }
             var scheduledAtMs = SystemClock.elapsedRealtime() + CHECKPOINT_INTERVAL_MS
-            executor?.scheduleAtFixedRate({
-                val enqueuedAtMs = scheduledAtMs
-                scheduledAtMs += CHECKPOINT_INTERVAL_MS
-                timedAction(DiagnosticWriterTaskKind.CHECKPOINT, "CHECKPOINT_TASK_FAILED", enqueuedAtMs) {
+            executor?.scheduleWithFixedDelay({
+                timedAction(DiagnosticWriterTaskKind.CHECKPOINT, "CHECKPOINT_TASK_FAILED", scheduledAtMs) {
                     val session = current ?: return@timedAction
                     if (session.producerWatermark.hasUncheckpointedEntries &&
                         DiagnosticJournalPolicy.checkpointDue(session.lastCheckpointElapsedMs, SystemClock.elapsedRealtime())) {
                         checkpointSession(session)
                     }
                 }.invoke()
+                scheduledAtMs = SystemClock.elapsedRealtime() + CHECKPOINT_INTERVAL_MS
             }, CHECKPOINT_INTERVAL_MS, CHECKPOINT_INTERVAL_MS, TimeUnit.MILLISECONDS)
         }
     }

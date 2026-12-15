@@ -8,7 +8,7 @@ import java.io.File
 
 /**
  * Gecko 镜像桥静态契约：geckoInstallScript 与 bridge.js 的行为不变量。
- * 这些不变量在真机 E2E 前先在 JVM 层锁死（与 OfficialWebRuntimePolicyTest 同思路）。
+ * 这些不变量在真机 E2E 前先在 JVM 层锁死。
  */
 class GeckoMirrorScriptTest {
 

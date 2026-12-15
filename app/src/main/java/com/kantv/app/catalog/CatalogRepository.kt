@@ -3,6 +3,7 @@ package com.kantv.app.catalog
 import androidx.room.withTransaction
 import com.kantv.app.data.ImportSummary
 import com.kantv.app.data.M3uPlaylistImporter
+import com.kantv.app.data.PlaylistChannel
 import com.kantv.app.data.ReadyPlaylistImport
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.HubRouteSelector
@@ -11,7 +12,6 @@ import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
-import org.json.JSONObject
 import java.net.URI
 
 class CatalogRepository(
@@ -35,47 +35,23 @@ class CatalogRepository(
      * The identity-safe variant dedupe always runs afterwards, so pre-existing duplicates converge on
      * every entry point and every source and the earliest position survive.
      */
-    suspend fun ensureOfficialWebChannels(): Int {
-        val added = installOfficialWebChannels()
-        dedupeNameVariants()
-        return added
-    }
-
-    private suspend fun installOfficialWebChannels(): Int = database.withTransaction {
-        val current = dao.allChannels().toMutableList()
-        val removed = current.filter(::isSuppressed).mapTo(mutableListOf()) { it.id }
-        current.removeAll(::isSuppressed)
+    suspend fun ensureOfficialWebChannels(): Int = database.withTransaction {
+        val snapshot = snapshot()
         val candidateUrls = OfficialWebChannelCatalog.pages.mapTo(hashSetOf()) { it.url }.apply {
             addAll(OfficialWebChannelCatalog.retiredOfficialUrls)
         }
         val installedUrls = OfficialWebChannelCatalog.installedPages.mapTo(hashSetOf()) { it.url }
-        val idsBeforeGate = current.mapTo(linkedSetOf()) { it.id }
-        val retained = current.mapNotNull { entity ->
-            val sources = retainInstallableOfficialSources(
-                decodeSources(entity.encryptedRequest), candidateUrls, installedUrls,
-            )
-            entity.copy(encryptedRequest = encodeSources(sources)).takeIf { sources.isNotEmpty() }
+        val retained = snapshot.retained().mapNotNull { row ->
+            val sources = retainInstallableOfficialSources(row.sources, candidateUrls, installedUrls)
+            row.copy(sources = sources).takeIf { sources.isNotEmpty() }
         }
-        current.clear()
-        current += retained
-        removed += idsBeforeGate - current.mapTo(linkedSetOf()) { it.id }
-        var nextPosition = (current.maxOfOrNull { it.position } ?: -1) + 1
-        var added = 0
-        val cursor = MergeCursor(current)
+        val cursor = MergeCursor(retained)
+        val firstNewPosition = cursor.nextPosition
         OfficialWebChannelCatalog.installedPages.forEach { page ->
-            val id = stableId(page)
-            val prototype = webPageEntity(page, id, nextPosition)
-            val existed = cursor.hasMergeTarget(prototype)
-            val merged = mergeInto(cursor, prototype, listOf(webSource(page)), removed)
-            if (!existed) {
-                added++
-                nextPosition++
-            }
-            cursor.replaceWith(merged)
+            cursor.merge(webPageRow(page, cursor.nextPosition))
         }
-        if (removed.isNotEmpty()) dao.deleteChannelsByIds(removed.distinct())
-        dao.insertChannels(current)
-        added
+        save(snapshot.changes(cursor.rows(), aliasTableProvider?.invoke()))
+        cursor.nextPosition - firstNewPosition
     }
 
     /** Add a stable page URL without replacing the user's existing playlist. */
@@ -90,21 +66,12 @@ class CatalogRepository(
 
     private suspend fun mergeWebLivePages(pages: List<SupportedWebLivePage>): List<ChannelEntity> =
         database.withTransaction {
-            val current = dao.allChannels().toMutableList()
-            var nextPosition = (current.maxOfOrNull { it.position } ?: -1) + 1
-            val removed = mutableListOf<String>()
-            val cursor = MergeCursor(current)
-            val selected = pages.map { page ->
-                val prototype = webPageEntity(page, stableId(page), nextPosition)
-                val existed = cursor.hasMergeTarget(prototype)
-                val entity = mergeInto(cursor, prototype, listOf(webSource(page)), removed)
-                cursor.replaceWith(entity)
-                if (!existed) nextPosition++
-                entity
-            }
-            if (removed.isNotEmpty()) dao.deleteChannelsByIds(removed.distinct())
-            dao.insertChannels(current)
-            selected
+            val snapshot = snapshot()
+            val cursor = MergeCursor(snapshot.rows.toList())
+            val selected = pages.map { cursor.merge(webPageRow(it, cursor.nextPosition)) }
+            val changes = snapshot.changes(cursor.rows(), aliases = null, dedupe = false)
+            save(changes)
+            selected.map(changes.saved::getValue)
         }
 
     /** Subscription metadata never exposes its address; only this repository decrypts it for refresh. */
@@ -146,26 +113,22 @@ class CatalogRepository(
     suspend fun ensureBundledPlaylist(sourceText: String): CatalogImportResult {
         val preparation = importer.prepare(sourceText)
         val ready = preparation as? ReadyPlaylistImport
-        val importableChannels = ready?.snapshot?.channels?.filterNot { channel ->
-            ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.tvgName)
-        }.orEmpty()
-        if (ready == null || preparation.summary.rejectedLines > 0 || importableChannels.isEmpty()) {
+        val importableChannels = ready?.importableChannels().orEmpty()
+        if (ready == null || importableChannels.isEmpty()) {
             return CatalogImportResult.Rejected(preparation.summary)
         }
         return database.withTransaction {
             val currentPlaylist = dao.playlist()
-            val current = dao.allChannels()
+            val snapshot = snapshot()
             val shouldSeed = DefaultPlaylistSeedingPolicy.shouldSeed(
                 savedMode = currentPlaylist?.mode,
                 hasPlaylistRecord = currentPlaylist != null,
                 hasSubscriptions = dao.subscriptions().isNotEmpty(),
-                hasNonOfficialSources = current.any { entity ->
-                    decodeSources(entity.encryptedRequest).any { !it.official }
-                },
+                hasNonOfficialSources = snapshot.rows.any { row -> row.sources.any { !it.official } },
             )
             if (!shouldSeed) return@withTransaction CatalogImportResult.Preserved(preparation.summary)
-            applySnapshot(
-                current = current.toMutableList(),
+            val counts = applySnapshot(
+                snapshot = snapshot,
                 channels = importableChannels,
                 owner = BUNDLED_DEFAULT_OWNER,
                 removeOwners = emptySet(),
@@ -180,8 +143,8 @@ class CatalogRepository(
             )
             CatalogImportResult.Imported(
                 summary = preparation.summary,
-                channelCount = dao.allChannels().size,
-                sourceCount = dao.allChannels().sumOf { decodeSources(it.encryptedRequest).size },
+                channelCount = counts.first,
+                sourceCount = counts.second,
             )
         }
     }
@@ -208,23 +171,9 @@ class CatalogRepository(
         val groupTitles = subscription.groups.associate { it.id to it.title }
         val importable = subscription.channels.filter { it.channelId.isNotBlank() }
         val outcome = database.withTransaction {
-            val current = dao.allChannels().toMutableList()
-            val idsBefore = current.mapTo(linkedSetOf()) { it.id }
-            val removed = current.filter(::isSuppressed).mapTo(mutableListOf()) { it.id }
-            current.removeAll(::isSuppressed)
-            val ownersToRemove = setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)
-            val retained = current.map { entity ->
-                entity.copy(
-                    encryptedRequest = encodeSources(
-                        removeOwners(decodeSources(entity.encryptedRequest), ownersToRemove),
-                    ),
-                )
-            }
-            current.clear()
-            current += retained
-            var nextPosition = (current.maxOfOrNull { it.position } ?: -1) + 1
+            val snapshot = snapshot()
+            val cursor = MergeCursor(snapshot.retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)))
             var sourceCount = 0
-            val cursor = MergeCursor(current)
             importable.forEach { hubChannel ->
                 val incoming = hubChannel.routes
                     .filter { HubRouteSelector.supports(it.route, HubCaps.declared) }
@@ -237,41 +186,36 @@ class CatalogRepository(
                             owners = setOf(HUB_SUBSCRIPTION_OWNER),
                         )
                     }
-                val prototype = ChannelEntity(
-                    id = HubChannelIdentity.internalId(hubChannel.channelId),
-                    position = nextPosition,
-                    tvgId = hubChannel.channelId,
-                    name = hubChannel.display,
-                    groupTitle = hubChannel.groupId?.let { groupTitles[it] },
-                    logoUrl = hubChannel.logo,
-                    encryptedRequest = secretBox.encrypt("[]"),
-                    identityKey = HubChannelIdentity.identityKey(hubChannel.channelId),
+                cursor.merge(
+                    ChannelVariantInput(
+                        id = HubChannelIdentity.internalId(hubChannel.channelId),
+                        position = cursor.nextPosition,
+                        tvgId = hubChannel.channelId,
+                        name = hubChannel.display,
+                        groupTitle = hubChannel.groupId?.let { groupTitles[it] },
+                        logoUrl = hubChannel.logo,
+                        sources = incoming,
+                        identityKey = HubChannelIdentity.identityKey(hubChannel.channelId),
+                    ),
+                    fromHub = true,
                 )
-                val existed = cursor.hasMergeTarget(prototype)
-                val merged = mergeHubInto(cursor, prototype, incoming, removed)
-                if (!existed) nextPosition++
                 sourceCount += incoming.size
-                cursor.replaceWith(merged)
             }
             // 兜底来源已被移除、且没有服务端线路的频道不再保留空壳。
             // 例外：本次订阅中的枢纽频道即使没有线路也要保留（服务端 coverage=missing），
             // 它是用户可见的频道条目，播放时由「服务端 fallback / 本地官网内嵌目录」兜底。
-            val hubPlaceholderIds = importable.mapNotNull { HubChannelIdentity.internalId(it.channelId) }.toSet()
-            current.removeAll { entity ->
-                decodeSources(entity.encryptedRequest).isEmpty() && entity.id !in hubPlaceholderIds
-            }
-            val savedIds = current.mapTo(linkedSetOf()) { it.id }
-            val deleteIds = (idsBefore - savedIds) + removed.filterNot(savedIds::contains)
-            if (deleteIds.isNotEmpty()) dao.deleteChannelsByIds(deleteIds.distinct())
-            dao.insertChannels(current)
-            dedupeNameVariants()
+            val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
+            val current = cursor.populated(hubPlaceholderIds)
+            save(snapshot.changes(current, aliasTableProvider?.invoke()))
+            val previousPlaylist = dao.playlist()
             dao.savePlaylist(
                 PlaylistEntity(
                     encryptedOrigin = secretBox.encrypt(HUB_ORIGIN),
-                    encryptedEpgUrls = dao.playlist()?.encryptedEpgUrls ?: secretBox.encrypt("[]"),
+                    // A first hub playlist has no EPG URLs. This is the persisted EPG field.
+                    encryptedEpgUrls = previousPlaylist?.encryptedEpgUrls ?: secretBox.encrypt("[]"),
                     updatedAtMs = startedAtMs,
                     // 枢纽是服务端默认来源，不是用户自建清单：保留既有 mode 语义。
-                    mode = dao.playlist()?.mode,
+                    mode = previousPlaylist?.mode,
                 ),
             )
             CatalogImportResult.Imported(
@@ -283,31 +227,6 @@ class CatalogRepository(
         return outcome
     }
 
-    /**
-     * 枢纽频道的合并：与 [mergeInto] 的唯一差别是**不重命名**服务端下发的 display。
-     * 契约 §1 要求客户端以 channel_id 为主键、display 为服务端口径，因此这里不做本地改名。
-     */
-    private fun mergeHubInto(
-        cursor: MergeCursor,
-        prototype: ChannelEntity,
-        incoming: List<CatalogSource>,
-        removed: MutableList<String>,
-    ): ChannelEntity {
-        val matches = cursor.matchesOf(prototype)
-        val primary = matches.minByOrNull { it.position }
-        matches.filter { it.id != primary?.id }.forEach { removed += it.id }
-        val allSources = matches.flatMap { decodeSources(it.encryptedRequest) }
-        return prototype.copy(
-            id = primary?.id ?: prototype.id,
-            position = primary?.position ?: prototype.position,
-            // 显示名与分组一律以本次服务端下发为准。
-            name = prototype.name,
-            groupTitle = prototype.groupTitle ?: primary?.groupTitle,
-            logoUrl = prototype.logoUrl ?: primary?.logoUrl,
-            encryptedRequest = encodeSources(CatalogSourceMerge.merge(allSources, incoming)),
-        )
-    }
-
     suspend fun import(
         sourceText: String,
         origin: String,
@@ -317,12 +236,10 @@ class CatalogRepository(
         val preparation = importer.prepare(sourceText)
         val subscriptionId = subscriptionIdFor(origin)
         val ready = preparation as? ReadyPlaylistImport
-        val importableChannels = ready?.snapshot?.channels?.filterNot { channel ->
-            ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.tvgName)
-        }.orEmpty()
+        val importableChannels = ready?.importableChannels().orEmpty()
         // A malformed, partial, empty, or wholly suppressed first import must not create a
         // subscription, replace bundled data, or change its persistent mode.
-        if (ready == null || preparation.summary.rejectedLines > 0 || importableChannels.isEmpty()) {
+        if (ready == null || importableChannels.isEmpty()) {
             return database.withTransaction {
                 val previous = subscriptionId?.let { dao.subscription(it) }
                 // A response which began before a later refresh cannot change metadata either.
@@ -343,12 +260,6 @@ class CatalogRepository(
                 } else CatalogImportResult.Rejected(preparation.summary)
             }
         }
-        val groupedChannels = importableChannels.groupBy { channel ->
-            attributedHubChannelId(channel)?.let { "hub:$it" }
-                ?: ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName)?.let { "known:$it" }
-                ?: "id:${ChannelIdentity.storageKey(channel.tvgId, channel.name, channel.tvgName) ?: channel.id}"
-        }
-
         val outcome = database.withTransaction {
             val previousSubscription = subscriptionId?.let { dao.subscription(it) }
             // A worker never creates a subscription incidentally; only an explicit successful
@@ -359,64 +270,16 @@ class CatalogRepository(
             if (previousSubscription != null && refreshStartedAtMs < previousSubscription.lastAttemptAtMs) {
                 return@withTransaction null
             }
-            val current = dao.allChannels().toMutableList()
             val previousPlaylist = dao.playlist()
-            val idsBefore = current.mapTo(linkedSetOf()) { it.id }
-            val removed = current.filter(::isSuppressed).mapTo(mutableListOf()) { it.id }
-            current.removeAll(::isSuppressed)
-            val ownersToRemove = buildSet {
-                subscriptionId?.let(::add)
-                if (userInitiated) add(BUNDLED_DEFAULT_OWNER)
-            }
-            if (ownersToRemove.isNotEmpty()) {
-                val retained = current.map { entity ->
-                    entity.copy(encryptedRequest = encodeSources(removeOwners(decodeSources(entity.encryptedRequest), ownersToRemove)))
-                }
-                current.clear()
-                current += retained
-            }
-            var nextPosition = (current.maxOfOrNull { it.position } ?: -1) + 1
-            val cursor = MergeCursor(current)
-            groupedChannels.values.forEach { channels ->
-                val channel = channels.first()
-                val hubChannelId = attributedHubChannelId(channel)
-                val identityKey = hubChannelId?.let(HubChannelIdentity::identityKey)
-                    ?: ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName)
-                val channelId = hubChannelId?.let(HubChannelIdentity::internalId)
-                    ?: ChannelIdentity.storageKey(channel.tvgId, channel.name, channel.tvgName)
-                        ?.let { com.kantv.app.data.StableChannelId.create(it, null, "") }
-                    ?: channel.id
-                val prototype = ChannelEntity(
-                    id = channelId,
-                    position = nextPosition,
-                    tvgId = channel.tvgId,
-                    name = ChannelIdentity.displayName(channel.tvgId, channel.name, channel.tvgName),
-                    groupTitle = channel.groupTitle,
-                    logoUrl = channel.logoUrl,
-                    encryptedRequest = secretBox.encrypt("[]"),
-                    identityKey = identityKey,
-                )
-                val sources = channels.map {
-                    CatalogSource(
-                        it.request.url,
-                        it.request.headers,
-                        official = false,
-                        owners = subscriptionId?.let(::setOf) ?: setOf(LOCAL_IMPORT_OWNER),
-                    )
-                }
-                val existed = cursor.hasMergeTarget(prototype)
-                val merged = mergeInto(cursor, prototype, sources, removed)
-                if (!existed) nextPosition++
-                cursor.replaceWith(merged)
-            }
-            // Keep now-empty shells until the incoming snapshot has merged.  Otherwise a channel
-            // that remains in this subscription is recreated with a new position every refresh.
-            current.removeAll { decodeSources(it.encryptedRequest).isEmpty() }
-            val savedIds = current.mapTo(linkedSetOf()) { it.id }
-            val deleteIds = (idsBefore - savedIds) + removed.filterNot(savedIds::contains)
-            if (deleteIds.isNotEmpty()) dao.deleteChannelsByIds(deleteIds.distinct())
-            dao.insertChannels(current)
-            dedupeNameVariants()
+            val counts = applySnapshot(
+                snapshot = snapshot(),
+                channels = importableChannels,
+                owner = subscriptionId ?: LOCAL_IMPORT_OWNER,
+                removeOwners = buildSet {
+                    subscriptionId?.let(::add)
+                    if (userInitiated) add(BUNDLED_DEFAULT_OWNER)
+                },
+            )
             dao.savePlaylist(
                 PlaylistEntity(
                     encryptedOrigin = secretBox.encrypt(origin),
@@ -436,7 +299,7 @@ class CatalogRepository(
                     channelCount = importableChannels.size,
                 )
             }
-            current.size to current.sumOf { decodeSources(it.encryptedRequest).size }
+            counts
         }
         if (outcome == null) return CatalogImportResult.Preserved(preparation.summary)
         return CatalogImportResult.Imported(
@@ -450,117 +313,70 @@ class CatalogRepository(
      * 按服务端别名表把导入条目归因到 channel_id（契约 §1.1）。
      * 候选顺序：tvg-id、显示名、tvg-name；别名表为空时恒为 null（行为与过去一致）。
      */
-    private fun attributedHubChannelId(channel: com.kantv.app.data.PlaylistChannel): String? {
-        val aliases = aliasTableProvider?.invoke() ?: return null
-        if (aliases.isEmpty) return null
+    private fun attributedHubChannelId(channel: PlaylistChannel, aliases: ChannelAliasTable?): String? {
+        if (aliases == null || aliases.isEmpty) return null
         return ChannelIdentity.resolveChannelId(channel.tvgId, aliases)
             ?: ChannelIdentity.resolveChannelId(channel.name, aliases)
             ?: ChannelIdentity.resolveChannelId(channel.tvgName, aliases)
     }
 
     private suspend fun applySnapshot(
-        current: MutableList<ChannelEntity>,
-        channels: List<com.kantv.app.data.PlaylistChannel>,
+        snapshot: CatalogSnapshot,
+        channels: List<PlaylistChannel>,
         owner: String,
         removeOwners: Set<String>,
-    ) {
-        val idsBefore = current.mapTo(linkedSetOf()) { it.id }
-        val removed = current.filter(::isSuppressed).mapTo(mutableListOf()) { it.id }
-        current.removeAll(::isSuppressed)
-        if (removeOwners.isNotEmpty()) {
-            val retained = current.map { entity ->
-                entity.copy(encryptedRequest = encodeSources(removeOwners(decodeSources(entity.encryptedRequest), removeOwners)))
-            }
-            current.clear()
-            current += retained
-        }
-        var nextPosition = (current.maxOfOrNull { it.position } ?: -1) + 1
-        val cursor = MergeCursor(current)
+    ): Pair<Int, Int> {
+        val aliases = aliasTableProvider?.invoke()
+        val bundled = owner == BUNDLED_DEFAULT_OWNER
+        val attribution = if (bundled) null else aliases
+        val cursor = MergeCursor(snapshot.retained(removeOwners))
         channels.groupBy { channel ->
-            ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName)?.let { "known:$it" }
+            attributedHubChannelId(channel, attribution)?.let { "hub:$it" }
+                ?: ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName)?.let { "known:$it" }
                 ?: "id:${ChannelIdentity.storageKey(channel.tvgId, channel.name, channel.tvgName) ?: channel.id}"
         }.values.forEach { grouped ->
             val channel = grouped.first()
-            val prototype = ChannelEntity(
-                id = ChannelIdentity.storageKey(channel.tvgId, channel.name, channel.tvgName)
-                    ?.let { com.kantv.app.data.StableChannelId.create(it, null, "") } ?: channel.id,
-                position = nextPosition,
-                tvgId = channel.tvgId,
-                name = ChannelIdentity.displayName(channel.tvgId, channel.name, channel.tvgName),
-                groupTitle = channel.groupTitle,
-                logoUrl = channel.logoUrl,
-                encryptedRequest = secretBox.encrypt("[]"),
-                identityKey = ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName),
+            val hubChannelId = attributedHubChannelId(channel, attribution)
+            val channelId = hubChannelId?.let(HubChannelIdentity::internalId)
+                ?: ChannelIdentity.storageKey(channel.tvgId, channel.name, channel.tvgName)
+                    ?.let { com.kantv.app.data.StableChannelId.create(it, null, "") }
+                ?: channel.id
+            cursor.merge(
+                ChannelVariantInput(
+                    id = channelId,
+                    position = cursor.nextPosition,
+                    tvgId = channel.tvgId,
+                    name = ChannelIdentity.displayName(channel.tvgId, channel.name, channel.tvgName),
+                    groupTitle = channel.groupTitle,
+                    logoUrl = channel.logoUrl,
+                    sources = grouped.map {
+                        CatalogSource(it.request.url, it.request.headers, official = false, owners = setOf(owner))
+                    },
+                    identityKey = hubChannelId?.let(HubChannelIdentity::identityKey)
+                        ?: ChannelIdentity.knownKey(channel.tvgId, channel.name, channel.tvgName),
+                ),
             )
-            val existed = cursor.hasMergeTarget(prototype)
-            val sources = grouped.map {
-                CatalogSource(it.request.url, it.request.headers, official = false, owners = setOf(owner))
-            }
-            val merged = mergeInto(cursor, prototype, sources, removed)
-            if (!existed) nextPosition++
-            cursor.replaceWith(merged)
         }
-        current.removeAll { decodeSources(it.encryptedRequest).isEmpty() }
-        val savedIds = current.mapTo(linkedSetOf()) { it.id }
-        val deleteIds = (idsBefore - savedIds) + removed.filterNot(savedIds::contains)
-        if (deleteIds.isNotEmpty()) dao.deleteChannelsByIds(deleteIds.distinct())
-        dao.insertChannels(current)
-        dedupeNameVariants()
+        val current = cursor.populated()
+        val changes = snapshot.changes(current, aliases)
+        save(changes)
+        // Bundled seeding reports saved totals. User imports historically report pre-dedupe totals.
+        return if (bundled) changes.saved.size to changes.sourceCount
+        else current.size to current.sumOf { it.sources.size }
     }
 
-    /** 名字变体兜底合并（别名表未覆盖的同义频道名，如 CCTV-1 / CCTV1综合）。返回是否发生了合并。 */
     suspend fun dedupeNameVariants(): Boolean = database.withTransaction {
-        val channels = dao.allChannels()
-        if (channels.size < 2) return@withTransaction false
-        val inputs = channels.map { entity ->
-            ChannelVariantInput(
-                id = entity.id,
-                position = entity.position,
-                name = entity.name,
-                tvgId = entity.tvgId,
-                logoUrl = entity.logoUrl,
-                groupTitle = entity.groupTitle,
-                sources = decodeSources(entity.encryptedRequest),
-                // A stored hub identity is authoritative; raw M3U rows carry none. The merger uses
-                // this to keep same-name rows with different tvg-id or hub identity separate.
-                identityKey = entity.identityKey,
-            )
-        }
-        // Prefer the server alias table. For old catalogues whose alias cache predates a hub row,
-        // bridge only a closed, locally-known identity that maps to exactly one authoritative hub
-        // identity in this same catalogue. Unknown or ambiguous names stay separate.
-        val aliases = aliasTableProvider?.invoke()
-        val knownHubIdentities = KnownHubIdentityBridge.uniqueMappings(inputs)
-        val plans = ChannelVariantMerger.plan(inputs) { input ->
-            input.identityKey?.takeIf { HubChannelIdentity.isAuthoritative(it) }
-                ?: (ChannelIdentity.resolveChannelId(input.tvgId, aliases)
-                    ?: ChannelIdentity.resolveChannelId(input.name, aliases))
-                    ?.let(HubChannelIdentity::identityKey)
-                ?: ChannelIdentity.knownKey(input.tvgId, input.name)?.let(knownHubIdentities::get)
-                ?: ChannelVariantMerger.defaultIdentity(input)
-        }
-        if (plans.isEmpty()) return@withTransaction false
-        dao.deleteChannelsByIds(plans.flatMap { it.removeIds }.distinct())
-        dao.insertChannels(
-            plans.map { merge ->
-                val kept = merge.keep
-                ChannelEntity(
-                    id = kept.id,
-                    position = kept.position,
-                    tvgId = kept.tvgId,
-                    name = kept.name,
-                    groupTitle = kept.groupTitle,
-                    logoUrl = kept.logoUrl,
-                    // Official playable sources first; the rest keeps its merged relative order.
-                    encryptedRequest = encodeSources(CatalogSourceOrdering.stable(kept.sources)),
-                    // The merged identity is authoritative when either side had one, so a kept row
-                    // must never lose the hub identity of a removed duplicate.
-                    identityKey = kept.identityKey
-                        ?: channels.firstOrNull { it.id == kept.id }?.identityKey,
-                )
-            },
-        )
-        true
+        val snapshot = snapshot()
+        val changes = snapshot.changes(snapshot.rows, aliasTableProvider?.invoke())
+        save(changes)
+        changes.mergedVariants
+    }
+
+    private suspend fun snapshot() = CatalogSnapshot(dao.allChannels(), secretBox::decrypt, secretBox::encrypt)
+
+    private suspend fun save(changes: CatalogChanges) {
+        for (ids in changes.removedIds.chunked(900)) dao.deleteChannelsByIds(ids)
+        if (changes.changed.isNotEmpty()) dao.insertChannels(changes.changed)
     }
 
     suspend fun playbackRequests(channelId: String): List<PlaybackRequest> {
@@ -641,128 +457,19 @@ class CatalogRepository(
         }
     }
 
-    private fun stableId(page: SupportedWebLivePage): String =
-        com.kantv.app.data.StableChannelId.create(page.tvgId, null, "")
+    private fun webPageRow(page: SupportedWebLivePage, position: Int) = ChannelVariantInput(
+        id = com.kantv.app.data.StableChannelId.create(page.tvgId, null, ""),
+        position = position,
+        tvgId = page.tvgId,
+        name = ChannelIdentity.displayName(page.tvgId, page.name),
+        groupTitle = page.groupTitle,
+        logoUrl = null,
+        sources = listOf(CatalogSource(page.url, emptyMap(), official = true, legacyUnowned = false)),
+        identityKey = ChannelIdentity.knownKey(page.tvgId, page.name),
+    )
 
-    private fun webPageEntity(page: SupportedWebLivePage, channelId: String, position: Int): ChannelEntity {
-        val request = JSONObject().put("url", page.url).put("headers", JSONObject())
-        return ChannelEntity(
-            id = channelId,
-            position = position,
-            tvgId = page.tvgId,
-            name = ChannelIdentity.displayName(page.tvgId, page.name),
-            groupTitle = page.groupTitle,
-            logoUrl = null,
-            encryptedRequest = secretBox.encrypt(JSONArray().put(request).toString()),
-            identityKey = ChannelIdentity.knownKey(page.tvgId, page.name),
-        )
-    }
-
-    private fun webSource(page: SupportedWebLivePage) =
-        CatalogSource(page.url, emptyMap(), official = true, legacyUnowned = false)
-
-    /**
-     * 一次目录重建内的合并键缓存。`matches` 的判定等价于合并键相等（见 [ChannelIdentity.mergeKeyOf]），
-     * 把「每个待并入频道 × 全表扫描 × 名称归一化（含正则）」的 O(N²) 降为每实体一次求键。
-     * 键按对象引用缓存：合并产出的新实体是新对象，不会命中旧键。
-     */
-    private class MergeCursor(val current: MutableList<ChannelEntity>) {
-        private val keys = java.util.IdentityHashMap<ChannelEntity, String>()
-
-        fun keyOf(entity: ChannelEntity): String = keys.getOrPut(entity) {
-            ChannelIdentity.mergeKeyOf(
-                entity.id,
-                entity.identityKey ?: ChannelIdentity.knownKey(entity.tvgId, entity.name),
-            )
-        }
-
-        fun hasMergeTarget(prototype: ChannelEntity): Boolean {
-            val key = keyOf(prototype)
-            return current.any { keyOf(it) == key }
-        }
-
-        fun matchesOf(prototype: ChannelEntity): List<ChannelEntity> {
-            val key = keyOf(prototype)
-            return current.filter { keyOf(it) == key }
-        }
-
-        fun replaceWith(entity: ChannelEntity) {
-            val key = keyOf(entity)
-            current.removeAll { keyOf(it) == key }
-            current += entity
-        }
-    }
-
-    private fun mergeInto(
-        cursor: MergeCursor,
-        prototype: ChannelEntity,
-        incoming: List<CatalogSource>,
-        removed: MutableList<String>,
-    ): ChannelEntity {
-        val matches = cursor.matchesOf(prototype)
-        val primary = matches.minByOrNull { it.position }
-        matches.filter { it.id != primary?.id }.forEach { removed += it.id }
-        val allSources = matches.flatMap { decodeSources(it.encryptedRequest) }
-        val id = primary?.id ?: prototype.id
-        return prototype.copy(
-            id = id,
-            position = primary?.position ?: prototype.position,
-            tvgId = primary?.tvgId ?: prototype.tvgId,
-            name = ChannelIdentity.displayName(
-                primary?.tvgId ?: prototype.tvgId,
-                primary?.name ?: prototype.name,
-            ),
-            groupTitle = primary?.groupTitle ?: prototype.groupTitle,
-            logoUrl = primary?.logoUrl ?: prototype.logoUrl,
-            identityKey = primary?.identityKey ?: prototype.identityKey,
-            encryptedRequest = encodeSources(CatalogSourceMerge.merge(allSources, incoming)),
-        )
-    }
-
-    private fun isSuppressed(channel: ChannelEntity): Boolean =
-        ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.identityKey)
-
-    private fun decodeSources(encryptedRequest: String): List<CatalogSource> {
-        val decrypted = secretBox.decrypt(encryptedRequest)
-        val objects = if (decrypted.trimStart().startsWith("[")) {
-            val array = JSONArray(decrypted)
-            List(array.length()) { array.getJSONObject(it) }
-        } else listOf(JSONObject(decrypted)) // v0.1 compatibility
-        return objects.map { json ->
-            val headersObject = json.optJSONObject("headers") ?: JSONObject()
-            val headers = headersObject.keys().asSequence().associateWith { headersObject.optString(it) }
-            val url = json.getString("url")
-            val legacyOfficial = OfficialWebChannelCatalog.pages.any { it.url == url } ||
-                url in OfficialWebChannelCatalog.retiredOfficialUrls
-            val owners = json.optJSONArray("owners")?.let { array ->
-                buildSet { for (index in 0 until array.length()) add(array.optString(index)) }
-            } ?: emptySet()
-            CatalogSource(
-                url,
-                headers,
-                json.optBoolean("official", legacyOfficial),
-                owners,
-                legacyUnowned = json.optBoolean("legacyUnowned", !json.has("owners")),
-            )
-        }.let { CatalogSourceMerge.merge(emptyList(), it) }
-    }
-
-    private fun encodeSources(sources: List<CatalogSource>): String {
-        val requests = JSONArray()
-        sources.forEach { source ->
-            requests.put(
-                JSONObject().put("url", source.url).put("headers", JSONObject(source.headers)).put("official", source.official)
-                    .also { json ->
-                        if (source.owners.isNotEmpty()) json.put("owners", JSONArray(source.owners.sorted()))
-                        if (source.legacyUnowned) json.put("legacyUnowned", true)
-                    },
-            )
-        }
-        return secretBox.encrypt(requests.toString())
-    }
-
-    private fun removeOwners(sources: List<CatalogSource>, owners: Set<String>): List<CatalogSource> =
-        owners.fold(sources) { remaining, owner -> CatalogSourceMerge.removeOwner(remaining, owner) }
+    private fun decodeSources(encryptedRequest: String) =
+        CatalogSourceCodec.decode(secretBox.decrypt(encryptedRequest))
 
     private fun subscriptionIdFor(origin: String): String? = runCatching { URI(origin).scheme?.lowercase() }
         .getOrNull()?.takeIf { it == "http" || it == "https" }?.let {
@@ -838,10 +545,11 @@ sealed interface CatalogImportResult {
     data class Preserved(val summary: ImportSummary) : CatalogImportResult
 }
 
-object CatalogReplacementGuard {
-    fun shouldPreserveExisting(existingCount: Int, incomingCount: Int, rejectedLines: Int): Boolean =
-        existingCount >= 5 && rejectedLines > 0 && incomingCount * 2 < existingCount
-}
+/** Any malformed line rejects the whole snapshot before any channel owners are removed. */
+internal fun ReadyPlaylistImport.importableChannels(): List<PlaylistChannel> =
+    if (summary.rejectedLines > 0) emptyList() else snapshot.channels.filterNot { channel ->
+        ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.tvgName)
+    }
 
 /** Values persisted in playlist.mode. Do not expose arbitrary database content to the UI. */
 object DefaultPlaylistMode {

@@ -17,16 +17,8 @@ class PlaybackCoordinator(
      * 返回 null 表示没有可用的兜底路线（继续既有的恢复/冷却逻辑）。
      */
     private val hubFallbackRoute: (channelId: String) -> PlaybackRoute.OfficialWeb? = { null },
-    /**
-     * Candidate health history, implemented by the existing source-profile store. `null` keeps the
-     * catalogue order, which is also what happens when no history exists yet. Only SHA-256 digests
-     * are ever read or written through it.
-     */
-    private val profileStore: SourcePlaybackProfileStore? = null,
     /** Native Media3 candidate facts for the existing diagnostics journal. */
     private val onDiagnostic: (PlaybackDiagnosticFact) -> Unit = {},
-    /** Injectable for tests; production uses the wall clock so decay is comparable across restarts. */
-    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     /**
      * 每次观测到画面推进（渲染出新的一帧）时回调。回流用它统计"画面推进事件数"与冻结段
      * （段长按"画面恢复推进"计，见 `PlaybackFeedbackCollector`）。
@@ -70,8 +62,6 @@ class PlaybackCoordinator(
     private val greyScreen = GreyScreenEvidenceTracker(elapsedRealtimeMs = elapsedRealtimeMs)
     /** Increments on every candidate start, reopen, resume, and session teardown. */
     private var sourceGeneration = 0L
-    /** Non-zero while [selectManualSource] pinned a single candidate; health must not reorder it. */
-    private var manualSelectionRequested = 0
     private var sourceStartedAtMs = 0L
     /** One early switch per candidate: the threshold is a level, the switch happens once. */
     private var unstableCandidateHandled = false
@@ -156,13 +146,11 @@ class PlaybackCoordinator(
 
     /** Selects one route; candidate health may reorder the configured list. */
     fun select(requests: List<PlaybackRequest>) {
-        manualSelectionRequested = 0
         selectRoute(PlaybackRouteClassifier.classify(requests))
     }
 
     /** Manual source pick: the user's choice is respected and health history never reorders it. */
     fun selectManualSource(request: PlaybackRequest) {
-        manualSelectionRequested = 1
         selectRoute(PlaybackRouteClassifier.classify(listOf(request)))
     }
 
@@ -189,7 +177,6 @@ class PlaybackCoordinator(
      * first, and candidate health is not allowed to reorder it.
      */
     fun selectManualSource(token: RouteSelectionToken, request: PlaybackRequest): RouteSession? {
-        manualSelectionRequested = 1
         return selectRoute(token, PlaybackRouteClassifier.classify(listOf(request), token.channelId))
     }
 
@@ -247,7 +234,6 @@ class PlaybackCoordinator(
         // the user and to whoever publishes the list, not to a score this app guesses from its own
         // imperfect observations.
         activeRequests = route.requests.toList()
-        manualSelectionRequested = 0
         activeSourceIndex = 0
         paused = false
         pendingRecoveryOnResume = false

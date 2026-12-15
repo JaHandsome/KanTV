@@ -78,14 +78,4 @@ object PlaybackRouteClassifier {
 object PlaybackRouteIntent {
     const val EXTRA_SESSION_ID = "playbackRouteSessionId"
     const val EXTRA_ROUTE_GENERATION = "playbackRouteGeneration"
-
-    /** Tier 1 嗅探换轨：官方页容器验证到可播流后随 RESULT_OK 回传的流地址。 */
-    const val EXTRA_SNIFFED_STREAM_URI = "playbackRouteSniffedStreamUri"
-    const val EXTRA_SNIFFED_STREAM_MIME = "playbackRouteSniffedStreamMime"
-
-    /** 嗅探流的请求头（JSON 对象，仅 Referer/User-Agent 白名单键）。 */
-    const val EXTRA_SNIFFED_STREAM_HEADERS = "playbackRouteSniffedStreamHeaders"
-
-    /** 换轨失败回退时置 true：重开官方页容器但禁用嗅探（防循环）。 */
-    const val EXTRA_DISABLE_SNIFF = "playbackRouteDisableSniff"
 }

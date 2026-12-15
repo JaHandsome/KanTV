@@ -50,7 +50,7 @@ class DefaultEpgRepository(
         fun shared(context: android.content.Context): DefaultEpgRepository =
             shared ?: synchronized(this) {
                 shared ?: DefaultEpgRepository(
-                    File(context.applicationContext.filesDir, "epg"),
+                    context.applicationContext.filesDir,
                 ).also { shared = it }
             }
     }
