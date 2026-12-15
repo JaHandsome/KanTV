@@ -30,6 +30,7 @@ BACKOFF_DAYS = [3, 7, 30]
 COOLDOWN_CODES = (403, 404)
 COOLDOWN_DAYS = 30
 MEDIA_PROBE_SECONDS = 45
+MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS = 2.0
 RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
 RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
 
@@ -578,19 +579,20 @@ class _RoundExpired(TimeoutError):
 def _media_phase(net, round_deadline):
     """每个源只排队一次，拿到名额后再为全部音视频请求计时。"""
     if not isinstance(net, _RoundNet):
-        yield net, round_deadline
+        yield net, round_deadline, 0.0
         return
     gate = net.media_semaphore
+    entered_at = time.monotonic()
     if gate is not None:
-        remaining = round_deadline - time.monotonic()
+        remaining = round_deadline - entered_at
         if remaining <= 0 or not gate.acquire(timeout=remaining):
             raise _RoundExpired
     try:
-        now = time.monotonic()
-        if now >= round_deadline:
+        acquired_at = time.monotonic() if gate is not None else entered_at
+        if acquired_at >= round_deadline:
             raise _RoundExpired
-        deadline = min(now + MEDIA_PROBE_SECONDS, round_deadline)
-        yield _RoundNet(net.net, deadline, net.timeout), deadline
+        deadline = min(acquired_at + MEDIA_PROBE_SECONDS, round_deadline)
+        yield _RoundNet(net.net, deadline, net.timeout), deadline, acquired_at - entered_at
     finally:
         if gate is not None:
             gate.release()
@@ -712,15 +714,16 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             return {'alive': False, 'why': 'master循环'}
         seen.add(cur)
         depth += 1
-    # Resolve the selected audio playlist (including redirects) before taking a media slot.
-    # Only use its result if the video samples have no embedded audio.
-    audio = None
-    if audio_url:
-        try:
-            _, audio_body, _, audio_base = _fetch_ex(net, audio_url, ua, limit)
-        except Exception as exc:
-            audio = _fail_result(exc)
-    with _media_phase(net, round_deadline) as (media, deadline):
+    if b'#EXT-X-ENDLIST' in pl:
+        return {'alive': False, 'why': '点播(ENDLIST)'}
+    with _media_phase(net, round_deadline) as (media, deadline, waited_s):
+        if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
+            try:
+                _, pl, _, cur = _fetch_ex(media, cur, ua, limit)
+            except Exception as exc:
+                if time.monotonic() >= round_deadline:
+                    raise _RoundExpired from exc
+                return _fail_result(exc)
         out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture)
         if not out.get('alive'):
             return out
@@ -729,11 +732,13 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
         out['fps'] = out.get('fps') or variant.get('fps')
         if audio_url and out.get('has_video') and not out.get('has_audio'):
             # Separate audio renditions must also contain live, downloadable media.
-            if audio is None:
-                try:
-                    audio = _hls_samples(media, audio_base, audio_body, ua, deadline, aes_probe_bytes, None)
-                except Exception as exc:
-                    audio = _fail_result(exc)
+            try:
+                _, audio_body, _, audio_base = _fetch_ex(media, audio_url, ua, limit)
+                audio = _hls_samples(media, audio_base, audio_body, ua, deadline, aes_probe_bytes, None)
+            except Exception as exc:
+                if time.monotonic() >= round_deadline:
+                    raise _RoundExpired from exc
+                audio = _fail_result(exc)
             if audio.get('verdict_reason') in ('init_undetermined', 'key_unreachable'):
                 # Keep the video route identity but use the actual audio fetch failure for retry.
                 return dict(out, alive=False, verdict_reason=audio['verdict_reason'],
@@ -869,39 +874,67 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
     返回 dict（键名与 HLS 路径对齐，供 record() 复用）。
     """
     net, round_deadline = _playlist_net(net)
+    root, final, error = _fetch_dynamic_mpd(net, url, ua, limit, round_deadline)
+    if error:
+        return error
+    _, _, out = _dash_tracks(root, final, expect_drm, expect_kid)
+    if not out['alive']:
+        return out
+    with _media_phase(net, round_deadline) as (media, deadline, waited_s):
+        if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
+            root, final, error = _fetch_dynamic_mpd(media, final, ua, limit, round_deadline)
+            if error:
+                return error
+        # Even a short wait can advance a wall-clock SegmentTemplate by one segment.
+        video, audio, out = _dash_tracks(root, final, expect_drm, expect_kid)
+        if not out['alive']:
+            return out
+        return _dash_samples(media, video, audio, out, ua, deadline, capture, _settings_from_net(net))
+
+
+def _fetch_dynamic_mpd(net, url, ua, limit, round_deadline):
+    def invalid(why, **extra):
+        return None, None, dict(alive=False, why=why, container='dash', type='DASH', **extra)
+
     try:
         # MPD 抓取下限 4MB：TVB 某些 MPD（SegmentTimeline 密集）>512KB，按调用方 limit 会截断
         _st, body, _ct, final = _fetch_ex(
             net, net.enc(url) if re.search(r'[^\x00-\x7f]', url) else url, ua,
             max(limit, _MPD_FETCH_LIMIT))
-    except Exception as e:  # noqa: BLE001
-        r = _fail_result(e)
-        r.update(container='dash', type='DASH')
-        return r
+    except Exception as exc:
+        if time.monotonic() >= round_deadline:
+            raise _RoundExpired from exc
+        return None, None, dict(_fail_result(exc), container='dash', type='DASH')
     if b'<MPD' not in body:
-        return {'alive': False, 'why': '非MPD', 'container': 'dash', 'type': 'DASH'}
+        return invalid('非MPD')
     try:
         root = ET.fromstring(body)
-    except ET.ParseError:
-        return {'alive': False, 'why': 'MPD解析失败', 'container': 'dash', 'type': 'DASH'}
+    except (ET.ParseError, LookupError, ValueError):
+        return invalid('MPD解析失败')
 
     mpd_type = (_attr_local(root, 'type') or '').lower()
     if mpd_type != 'dynamic':
         # static（点播）不上线；abnormal（不惩罚源，等同 HLS ENDLIST 拒绝）
-        return {'alive': False, 'why': '点播(%s)' % (mpd_type or 'unknown'),
-                'verdict_reason': 'vod(static)', 'container': 'dash', 'type': 'DASH'}
+        return invalid('点播(%s)' % (mpd_type or 'unknown'), verdict_reason='vod(static)')
 
     periods = list(_iter_local(root, 'Period'))
     if not periods:
-        return {'alive': False, 'why': '无Period', 'verdict_reason': 'no_period',
-                'container': 'dash', 'type': 'DASH'}
+        return invalid('无Period', verdict_reason='no_period')
+    return root, final, None
+
+
+def _dash_tracks(root, final, expect_drm, expect_kid):
     try:
         video = dash_track(root, final)
         audio = dash_track(root, final, 'audio')
     except (ValueError, TypeError, OverflowError):
-        return dict(alive=False, verdict_reason='invalid_mpd')
+        return None, None, dict(alive=False, verdict_reason='invalid_mpd')
     if not video:
-        return dict(alive=False, verdict_reason='audio_only', container='dash', type='DASH')
+        return None, None, dict(alive=False, verdict_reason='audio_only', container='dash', type='DASH')
+    return video, audio, _dash_facts(video, expect_drm, expect_kid)
+
+
+def _dash_facts(video, expect_drm, expect_kid):
     adapt = video['adapt']
 
     # Only the chosen representation and its adaptation set may supply DRM facts.
@@ -949,13 +982,10 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
         else:
             drm, kf = 'cenc-unknown', ''
 
-    out = dict(alive=True, container='dash', type='DASH', encryption=enc_value,
-               drm=drm, keyformat=kf, kid=kid, key_present=bool(drm == 'clearkey' and kid),
-               declared_width=video['width'], declared_height=video['height'],
-               av='未判定(init段未判定)', note='MPD:dynamic')
-    settings = _settings_from_net(net)
-    with _media_phase(net, round_deadline) as (media, deadline):
-        return _dash_samples(media, video, audio, out, ua, deadline, capture, settings)
+    return dict(alive=True, container='dash', type='DASH', encryption=enc_value,
+                drm=drm, keyformat=kf, kid=kid, key_present=bool(drm == 'clearkey' and kid),
+                declared_width=video['width'], declared_height=video['height'],
+                av='未判定(init段未判定)', note='MPD:dynamic')
 
 
 def _dash_samples(net, video, audio, out, ua, deadline, capture, settings):
@@ -1528,8 +1558,8 @@ class Verifier(object):
         settings = self.cfg.settings
         quality = {**DEFAULT_SETTINGS['quality'], **settings.get('quality', {})}
         cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
-        retry_cutoff = iso_plus_hours(-int(settings.get(
-            'slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours'])))
+        slow_hours = int(settings.get('slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours']))
+        retry_cutoff = max(iso_plus_hours(-slow_hours), cache_cutoff)
         channels = self._target_channels()
         scope = 'AND channel_key IN (' + ','.join('?' * len(channels)) + ')' if channels else ''
         minimum = quality['min_deliverable_height']

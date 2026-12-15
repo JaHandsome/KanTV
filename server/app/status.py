@@ -100,7 +100,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
 
 <h2>频道覆盖矩阵（绿 ≥2 线路 ｜ 黄 1 线路 ｜ 红 缺失）</h2>
 <div class="scroll"><table>
-<tr><th>频道</th><th>分组</th><th>有效线路</th><th>最高分辨率</th><th>fps</th><th>kbps</th><th>最慢下载比</th></tr>
+<tr><th>频道</th><th>分组</th><th>有效线路</th><th>最高分辨率</th><th>fps</th><th>kbps</th><th>中位下载比</th></tr>
 {channel_rows}
 </table></div>
 

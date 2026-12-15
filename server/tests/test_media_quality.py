@@ -20,8 +20,8 @@ from app.net import NetClient, _resolve_pinned
 from app.parser import ChannelParser
 from app.status import StatusProvider
 from app.throughput import throughput_factor
-from app.verifier import (Verifier, _RoundNet, _media_phase, _sample, classify_verdict, media_score,
-                          probe, probe_m3u8)
+from app.verifier import (Verifier, _RoundExpired, _RoundNet, _media_phase, _sample, classify_verdict,
+                          media_score, probe, probe_m3u8)
 from docker_private_sources_fixture import avc, make_ts_video, packet
 from offline_fixtures import HD_MEDIA, make_config
 from tools import audit_deliverable_quality as audit
@@ -42,6 +42,12 @@ uhd
 other
 '''
 MEDIA = b'#EXTM3U\n#EXTINF:1,\na\n#EXTINF:1,\nb\n#EXTINF:1,\nc\n'
+DYNAMIC_MPD = b'''<MPD type="dynamic"><Period>
+    <SegmentTemplate initialization="$RepresentationID$" media="$RepresentationID$$Number$"
+        duration="1" timescale="1"/>
+    <AdaptationSet contentType="video"><Representation id="v"/></AdaptationSet>
+    <AdaptationSet contentType="audio"><Representation id="s"/></AdaptationSet>
+    </Period></MPD>'''
 
 
 class FakeNet:
@@ -172,12 +178,7 @@ class TestQuality(unittest.TestCase):
 
     def test_dash_video_and_audio_share_the_round_media_gate(self):
         net = FakeNet()
-        net.data['live.mpd'] = b'''<MPD type="dynamic"><Period>
-            <SegmentTemplate initialization="$RepresentationID$" media="$RepresentationID$$Number$"
-                duration="1" timescale="1"/>
-            <AdaptationSet contentType="video"><Representation id="v"/></AdaptationSet>
-            <AdaptationSet contentType="audio"><Representation id="s"/></AdaptationSet>
-            </Period></MPD>'''
+        net.data['live.mpd'] = DYNAMIC_MPD
         net.data.update(v=b'init', s=b'audio', v1=b'one', v2=b'two', v3=b'three', s3=b'sound')
         gate = Mock(wraps=threading.BoundedSemaphore(1))
         bounded = _RoundNet(net, time.monotonic() + 60, 8, gate)
@@ -187,6 +188,71 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(result['sample_count'], 3)
         self.assertIn(ROOT+'s3', net.calls)
         self.assertEqual((gate.acquire.call_count, gate.release.call_count), (1, 1))
+
+    def test_short_wait_advances_both_dash_tracks_without_refetch(self):
+        from datetime import datetime
+
+        net = FakeNet()
+        net.data['live.mpd'] = DYNAMIC_MPD.replace(b'<MPD ', b'<MPD availabilityStartTime="2026-01-01T00:00:00Z" ')
+        gate = Mock()
+        with (patch('app.verifier.time') as clock, patch('app.manifests.datetime', wraps=datetime) as wall,
+              patch('app.verifier._dash_samples') as sample):
+            clock.monotonic.return_value = 3
+            wall.now.side_effect = lambda tz: datetime(2026, 1, 1, 0, 0, clock.monotonic(), tzinfo=tz)
+
+            def wait(timeout):
+                clock.monotonic.return_value = 4
+                return True
+
+            gate.acquire.side_effect = wait
+            probe(_RoundNet(net, 60, 8, gate), ROOT+'live.mpd')
+        self.assertEqual(net.calls, [ROOT+'live.mpd'])
+        video, audio = sample.call_args.args[1:3]
+        self.assertEqual(video['segments'][-1], (ROOT+'v4', 1000))
+        self.assertEqual(audio['segments'][-1], (ROOT+'s4', 1000))
+
+    def test_refresh_at_two_seconds_revalidates_final_playlist_and_releases_slot(self):
+        for path, initial, refreshed, reason in (
+            ('live.m3u8', MEDIA, MASTER, '非媒体清单'),
+            ('live.m3u8', MEDIA, MEDIA + b'#EXT-X-ENDLIST', '点播(ENDLIST)'),
+            ('live.mpd', DYNAMIC_MPD, b'<MPD', 'MPD解析失败'),
+            ('live.mpd', DYNAMIC_MPD, b'<MPD type="static"/>', '点播(static)'),
+        ):
+            with self.subTest(reason=reason), patch('app.verifier.time') as clock:
+                clock.monotonic.side_effect = [0, 0, 2, 2]
+                net, gate = FakeNet(), Mock()
+                final = ROOT+'redirect/'+path
+                net.fetch_ex = Mock(side_effect=[(200, initial, '', final), (200, refreshed, '', final)])
+                result = probe(_RoundNet(net, 60, 8, gate), ROOT+path)
+                self.assertFalse(result['alive'])
+                self.assertEqual(result['why'], reason)
+                self.assertEqual([c.args[0] for c in net.fetch_ex.call_args_list], [ROOT+path, final])
+                gate.release.assert_called_once_with()
+
+    def test_vod_does_not_take_a_media_slot(self):
+        net, gate = FakeNet(), Mock()
+        net.data['uhd'] = MEDIA + b'#EXT-X-ENDLIST'
+        net.data['live.mpd'] = b'<MPD type="static"/>'
+        bounded = _RoundNet(net, time.monotonic() + 60, 8, gate)
+        self.assertEqual(probe(bounded, ROOT+'master')['why'], '点播(ENDLIST)')
+        self.assertEqual(probe(bounded, ROOT+'live.mpd')['verdict_reason'], 'vod(static)')
+        gate.acquire.assert_not_called()
+
+    def test_refresh_failure_preserves_http_code_unless_round_expired(self):
+        for path, body in (('live.m3u8', MEDIA), ('live.mpd', DYNAMIC_MPD)):
+            for end in (3, 60):
+                with self.subTest(path=path, end=end), patch('app.verifier.time') as clock:
+                    clock.monotonic.side_effect = [0, 0, 2, 2, end]
+                    net, gate = FakeNet(), Mock()
+                    url = ROOT+path
+                    net.fetch = Mock(side_effect=[(200, body, ''), HTTPError(url, 503, 'busy', {}, None)])
+                    bounded = _RoundNet(net, 60, 8, gate)
+                    if end == 60:
+                        with self.assertRaises(_RoundExpired):
+                            probe(bounded, url)
+                    else:
+                        self.assertEqual(probe(bounded, url)['code'], 503)
+                    gate.release.assert_called_once_with()
 
     def test_media_wait_consumes_round_budget_but_not_ratio_or_first_byte_time(self):
         gate = Mock()
@@ -208,7 +274,8 @@ class TestQuality(unittest.TestCase):
         gate.acquire.side_effect = wait
         with patch('app.verifier.time') as clock, patch.object(raw, 'fetch_ex', side_effect=download) as fetch:
             clock.monotonic.side_effect = lambda: now
-            with _media_phase(net, net.deadline) as (media, deadline):
+            with _media_phase(net, net.deadline) as (media, deadline, waited_s):
+                self.assertEqual(waited_s, 10)
                 self.assertEqual(deadline, 20)
                 _, elapsed, first, _ = _sample(media, ROOT+'a', None, 100, deadline)
         gate.acquire.assert_called_once_with(timeout=19)
@@ -237,7 +304,7 @@ class TestQuality(unittest.TestCase):
         deadline = time.monotonic() + 10
         gate = threading.BoundedSemaphore(1)
         with self.assertRaises(OSError):
-            with _media_phase(_RoundNet(raw, deadline, 8, gate), deadline) as (media, end):
+            with _media_phase(_RoundNet(raw, deadline, 8, gate), deadline) as (media, end, _):
                 _sample(media, ROOT+'a', None, 100, end)
         self.assertTrue(gate.acquire(blocking=False))
 
@@ -272,7 +339,8 @@ class TestQuality(unittest.TestCase):
             with self.subTest(gate=gate), patch('app.verifier.time') as clock:
                 net = _RoundNet(FakeNet(), 300, 8, gate)
                 clock.monotonic.return_value = 55
-                with _media_phase(net, net.deadline) as (media, deadline):
+                with _media_phase(net, net.deadline) as (media, deadline, waited_s):
+                    self.assertEqual(waited_s, 0.0)
                     self.assertEqual((deadline, media.deadline), (100, 100))
                     clock.monotonic.return_value = 100
                     with self.assertRaises(TimeoutError):
@@ -305,11 +373,10 @@ class TestQuality(unittest.TestCase):
         net = FakeNet(audio=False, padding=1850)
         net.data['master'] = (b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="en",URI="sound"\n'
                               b'#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO="en",RESOLUTION=1920x1080\nuhd\n')
-        net.data['uhd'] = MEDIA.replace(b'EXTINF:1', b'EXTINF:6')
-        net.data['sound'] = net.data['uhd'].replace(b',\n', b',\ns')
         net.data['live.mpd'] = b'''<MPD type="dynamic"><Period>
-            <SegmentTemplate initialization="$RepresentationID$" media="$RepresentationID$$Number$"
-                duration="6" timescale="1"/>
+            <SegmentTemplate initialization="$RepresentationID$" media="$RepresentationID$$Number$?at=$Time$">
+                <SegmentTimeline><S t="%d" d="6" r="2"/></SegmentTimeline>
+            </SegmentTemplate>
             <AdaptationSet contentType="video">
                 <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011"
                     default_KID="00112233-4455-6677-8899-aabbccddeeff"/>
@@ -320,22 +387,32 @@ class TestQuality(unittest.TestCase):
         for i, name in enumerate('abc'):
             net.data['s'+name] = make_ts_video(video=False, marker=i)
             net.data['v'+str(i+1)] = net.data[name]
-        for i in range(16):
+        route = self.activate(ROOT+'15/master', ratio=None)
+        self.health.rebuild_lineups()
+        self.db.execute('UPDATE sources SET media_verified_at=?', (iso_plus_hours(-13),))
+        lineup = self.db.query('SELECT source_id FROM lineups')
+        self.assertEqual(lineup, [dict(source_id=route['id'])])
+        for i in range(15):
             self.source(ROOT + str(i) + ('/master' if i % 2 else '/live.mpd'))
         self.db.execute("UPDATE sources SET drm='clearkey' WHERE url LIKE '%.mpd'")
 
         # Real workers and semaphore, virtual download times. All manifests start at t=0.
         playlists = threading.Barrier(16, timeout=1)
         first_wave = threading.Barrier(3, timeout=1)
+        last_slot = threading.Event()
         gate = threading.BoundedSemaphore(3)
         local = threading.local()
         lock = threading.Lock()
         phases = []
         waits = []
+        expired = []
         active = peak = 0
 
         def acquire(timeout):
             nonlocal active, peak
+            # Force the in-service route to wait through the entire 20s live window.
+            if local.source == '15' and not last_slot.wait(5):
+                return False
             if not gate.acquire(timeout=min(timeout, 1)):
                 return False
             with lock:
@@ -343,6 +420,8 @@ class TestQuality(unittest.TestCase):
                 waits.append((local.now, timeout))
                 local.requests = []
                 phases.append(local.requests)
+                if len(phases) == 15:
+                    last_slot.set()
                 active += 1
                 peak = max(peak, active)
             if local.now == 0:
@@ -357,16 +436,28 @@ class TestQuality(unittest.TestCase):
             gate.release()
 
         def fetch(url, **kwargs):
-            name = url.rsplit('/', 1)[-1]
-            if name in ('master', 'live.mpd'):
-                playlists.wait()
-            elif name in ('uhd', 'sound'):
-                if getattr(local, 'requests', None) is not None:
-                    raise AssertionError('playlist held the media slot')
+            _, local.source, path = url.rsplit('/', 2)
+            name, _, stamp = path.partition('?at=')
+            now = 120 + getattr(local, 'now', 0)
+            start = int(now // 6) * 6 - 12
+            if getattr(local, 'requests', None) is None:
+                net.calls.append(name)
+                if name in ('master', 'live.mpd'):
+                    playlists.wait()
             else:
                 local.requests.append(name)
-                if name in ('a', 'b', 'c', 'v1', 'v2', 'v3'):
-                    local.now += 3.6
+            if name == 'live.mpd':
+                return 200, net.data[name] % start, ''
+            if name in ('uhd', 'sound'):
+                prefix = 's' if name == 'sound' else ''
+                entries = ''.join(f'#EXTINF:6,\n{prefix}{key}?at={start + 6*i}\n'
+                                  for i, key in enumerate('abc'))
+                return 200, b'#EXTM3U\n' + entries.encode(), ''
+            if stamp and now - int(stamp) >= 20:
+                expired.append(url)
+                raise HTTPError(url, 404, 'outside live window', {}, None)
+            if name in ('a', 'b', 'c', 'v1', 'v2', 'v3'):
+                local.now += 3.6
             return 200, net.data[name], ''
 
         net.fetch = fetch
@@ -382,9 +473,17 @@ class TestQuality(unittest.TestCase):
             stats = Verifier(self.cfg, self.db, net).run()
         threads.BoundedSemaphore.assert_called_once_with(3)
         self.assertEqual((peak, active), (3, 0))
+        self.assertFalse(expired)
         self.assertEqual((stats['batch'], stats['ok'], stats['timeout']), (16, 16, False))
-        self.assertCountEqual(phases, [['a', 'b', 'c', 'sa', 'sb', 'sc'],
-                                      ['v', 'v1', 'v2', 'v3', 's', 's3']] * 8)
+        self.assertCountEqual(net.calls, ['master', 'uhd', 'live.mpd'] * 8)
+        self.assertEqual(self.db.query('SELECT source_id FROM lineups'), lineup)
+        self.assertFalse(self.db.query("SELECT id FROM sources WHERE status!='active' OR backoff_until IS NOT NULL"))
+        hls = ['a', 'b', 'c', 'sound', 'sa', 'sb', 'sc']
+        dash = ['v', 'v1', 'v2', 'v3', 's', 's3']
+        for (wait, _), requests in zip(waits, phases):
+            if wait >= 2:
+                self.assertEqual(requests.pop(0), 'uhd' if 'a' in requests else 'live.mpd')
+        self.assertCountEqual(phases, [hls, dash] * 8)
         self.assertGreater(max(wait for wait, _ in waits), 45)
         self.assertTrue(all(wait < budget for wait, budget in waits))
         checks = self.db.query('SELECT ratio FROM throughput_checks')
@@ -597,6 +696,11 @@ class TestQuality(unittest.TestCase):
         result = probe_m3u8(net, ROOT+'master', None)
         self.assertEqual(result['verdict_reason'], 'no_audio')
 
+        embedded = FakeNet()
+        embedded.data['master'] = net.data['master']
+        self.assertTrue(probe_m3u8(embedded, ROOT+'master', None)['has_audio'])
+        self.assertNotIn(ROOT+'sound', embedded.calls)
+
     def test_downgrades_are_not_deliverable(self):
         for reason, options in [('audio_only', dict(video=False)), ('no_audio', dict(audio=False)),
                                 ('low_bitrate', dict(padding=0)),
@@ -688,6 +792,15 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(selected(), [unverified['id'], slow['id']])
         self.db.execute("UPDATE sources SET channel_key='CCTV1' WHERE id=?", (unverified['id'],))
         self.assertEqual(selected(), [slow['id'], unverified['id']])
+
+    def test_fast_retry_never_outlasts_normal_cache(self):
+        self.cfg.settings.update(verify_cache_hours=1, slow_reverify_hours=4)
+        row = self.source()
+        self.assertEqual(self.verifier.record(row, dict(HD_MEDIA, alive=True, av='video', ratio=1.2), 42),
+                         'abnormal')
+        self.assertEqual(self.verifier._select_batch(1), [])
+        self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-1),))
+        self.assertEqual([r['id'] for r in self.verifier._select_batch(1)], [row['id']])
 
     def test_chronic_slow_retries_leave_room_for_new_source_and_exhaust_once(self):
         self.cfg.settings['limits']['verify_batch'] = 2
@@ -916,7 +1029,9 @@ class TestQuality(unittest.TestCase):
         cov = provider.api_status()['coverage']
         self.assertEqual(cov['1080p_plus'], 1)
         self.assertEqual(cov['repositories'][0]['qualified'], 2)
-        self.assertNotIn(ROOT, provider.render_html())
+        html = provider.render_html()
+        self.assertNotIn(ROOT, html)
+        self.assertIn('<th>中位下载比</th>', html)
 
     def test_ipv4_only(self):
         url = 'http://[2001:db8::1]/live'
