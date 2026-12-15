@@ -88,8 +88,8 @@ android {
         minSdk = 26
         targetSdk = 36
         ndk { abiFilters += targetAbi }
-        versionCode = 55
-        versionName = "0.2.42"
+        versionCode = 56
+        versionName = "0.2.43"
         buildConfigField("String", "DEV_PLAYLIST_URL", "\"\"")
         // 开发包保留诊断能力；正式包在 release 中关闭，上传仍须 endpoint+token 双条件。
         buildConfigField("boolean", "KANTV_DIAGNOSTICS", "true")
