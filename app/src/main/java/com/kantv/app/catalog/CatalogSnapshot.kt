@@ -46,12 +46,12 @@ internal class CatalogSnapshot(
         for ((keep, removeIds) in plans) {
             removeIds.forEach(final::remove)
             final[keep.id] = keep.copy(
-                sources = CatalogSourceOrdering.stable(keep.sources),
                 identityKey = keep.identityKey ?: final.getValue(keep.id).identityKey,
             )
         }
         val changed = mutableListOf<ChannelEntity>()
-        val saved = final.mapValues { (id, row) ->
+        val saved = final.mapValues { (id, merged) ->
+            val row = merged.copy(sources = CatalogSourceOrdering.stable(merged.sources))
             val previous = original[id]
             if (previous == row) return@mapValues stored.getValue(id)
             val encrypted = if (previous?.sources == row.sources) {
@@ -177,7 +177,7 @@ internal object CatalogSourceCodec {
                 owners,
                 legacyUnowned = json.optBoolean("legacyUnowned", !json.has("owners")),
             )
-        }.let { CatalogSourceMerge.merge(emptyList(), it) }
+        }.let { CatalogSourceOrdering.stable(CatalogSourceMerge.merge(emptyList(), it)) }
     }
 
     fun encode(sources: List<CatalogSource>): String {

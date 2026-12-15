@@ -4,7 +4,6 @@ import com.kantv.app.data.ImportSummary
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -269,23 +268,33 @@ class HubRefreshPolicyTest {
         assertTrue(sink.applied.isEmpty())
         // 别名表也不得在播放中改写
         assertTrue(aliasCache.current().isEmpty)
-        assertNotNull(store.state().payload)
+        assertNull(store.state().payload)
+        assertEquals(PAYLOAD, store.state().pendingPayload)
+        assertTrue(store.state().hasSuccessfulSubscription)
+        assertNull(coordinator.applyDeferredIfAny(nowMs = 5_500L, playbackActive = { true }))
+        assertTrue(sink.applied.isEmpty())
+        assertTrue(aliasCache.current().isEmpty)
 
         val applied = coordinator.applyDeferredIfAny(nowMs = 6_000L)
         assertTrue(applied is HubRefreshOutcome.Applied)
+        assertNull(store.state().pendingPayload)
+        assertEquals(PAYLOAD, store.state().payload)
         assertEquals(1, sink.applied.size)
         assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliasCache.current()))
     }
 
     @Test fun `deferred payload is applied when seq stays and the etag changes`() = runBlocking {
-        val updated = PAYLOAD.replace("token=B", "token=C")
+        val updated = PAYLOAD.replace("token=B", "token=C").replace("\"无线新闻\"", "\"新别名\"")
         val transport = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
             HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
         )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val coordinator = coordinator(transport, sink, store)
+        val aliases = ChannelAliasCache(InMemoryChannelAliasPersistence())
+        val coordinator = coordinator(transport, sink, store, aliases)
+        val registry = HubRouteRegistry(store)
+        val id = HubChannelIdentity.internalId("無線新聞台")
 
         assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
         val deferred = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
@@ -294,11 +303,62 @@ class HubRefreshPolicyTest {
         assertEquals(42L, store.state().seq)
         assertEquals(42L, store.state().lastAppliedSeq)
         assertEquals("\"v2\"", store.state().etag)
+        val before = store.state()
+        assertNull(coordinator.applyDeferredIfAny(nowMs = 2_500L, playbackActive = { true }))
+        assertEquals(before, store.state())
+        assertEquals(PAYLOAD, before.payload)
+        assertEquals(updated, before.pendingPayload)
+        assertEquals(1, sink.applied.size)
+        assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliases.current()))
+        assertNull(ChannelIdentity.resolveChannelId("新别名", aliases.current()))
+        assertTrue(registry.plansForInternal(id).single().uri.endsWith("token=B"))
 
-        val applied = coordinator.applyDeferredIfAny(nowMs = 3_000L)
+        val applied = coordinator.applyDeferredIfAny(nowMs = 3_000L, playbackActive = { false })
         assertTrue(applied is HubRefreshOutcome.Applied)
+        assertEquals(updated, store.state().payload)
+        assertNull(store.state().pendingPayload)
+        assertEquals("\"v2\"", store.state().lastAppliedEtag)
+        assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("新别名", aliases.current()))
+        assertTrue(registry.plansForInternal(id).single().uri.endsWith("token=C"))
         assertEquals("https://example.invalid/news.m3u8?sig=A&token=C", sink.applied.last().channels.single().routes.single().url)
         assertNull(coordinator.applyDeferredIfAny(nowMs = 4_000L))
+    }
+
+    @Test fun legacyDeferredBodyIsPromotedOnceWithoutFetching() = runBlocking {
+        val old = HubSubscriptionState(
+            seq = 42L, lastAppliedSeq = 41L, payload = PAYLOAD, lastSuccessAtMs = 1_000L,
+        )
+        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence(old))
+        val sink = RecordingSink()
+        val transport = FakeTransport()
+        val coordinator = coordinator(transport, sink, store)
+
+        assertNull(coordinator.applyDeferredIfAny(1_500L) { true })
+        assertEquals(old, store.state())
+        assertTrue(coordinator.applyDeferredIfAny(2_000L) { false } is HubRefreshOutcome.Applied)
+        assertEquals(42L, sink.applied.single().seq)
+        assertEquals(42L, store.state().lastAppliedSeq)
+        assertEquals(1_000L, store.state().lastSuccessAtMs)
+        assertNull(coordinator.applyDeferredIfAny(3_000L))
+        assertEquals(0, transport.calls)
+    }
+
+    @Test fun firstDeferredFetchUsesItsOwnValidatorAndStaysInvisibleOn304() = runBlocking {
+        val transport = FakeTransport(
+            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+            HubHttpResponse(code = 304),
+        )
+        val store = HubSubscriptionStore()
+        val sink = RecordingSink()
+        val coordinator = coordinator(transport, sink, store)
+        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 1_000L)
+        val result = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
+
+        assertEquals(HubRefreshOutcome.Unchanged, result)
+        assertEquals(listOf(null, "\"v1\""), transport.observedIfNoneMatch)
+        assertTrue(sink.applied.isEmpty())
+        assertEquals(PAYLOAD, store.state().pendingPayload)
+        assertNull(HubRouteRegistry(store).subscription())
     }
 
     @Test fun `idle refresh applies a deferred payload before the next fetch is due`() = runBlocking {

@@ -13,11 +13,12 @@ import java.net.UnknownHostException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.WeakHashMap
 import javax.net.ssl.SSLException
 
 /**
  * 枢纽订阅的本地状态。字段全部是**安全的运行元数据**：etag/seq/时间戳/状态码，
- * 以及最近一次成功解析到的服务端 payload 原文（用于离线兜底与别名表重建）。
+ * 以及已应用和待应用的两份服务端原文。etag / seq 跟随最新成功拉取的版本。
  *
  * payload 只包含频道清单与线路地址，属于项目既有的「不得提交仓库」范畴，
  * 因此只落本机私有存储，绝不写入日志、报告或仓库。
@@ -25,7 +26,9 @@ import javax.net.ssl.SSLException
 data class HubSubscriptionState(
     val etag: String? = null,
     val seq: Long = 0L,
+    /** 与已应用目录对应的快照，供播放路由读取。 */
     val payload: String? = null,
+    val pendingPayload: String? = null,
     val lastAttemptAtMs: Long = 0L,
     val lastSuccessAtMs: Long = 0L,
     /** 最近一次真正应用到目录的 seq；用于「从未成功过」判定。 */
@@ -44,16 +47,14 @@ data class HubSubscriptionState(
      */
     val signedParamsFingerprint: String? = null,
 ) {
-    val hasSuccessfulSubscription: Boolean get() = lastSuccessAtMs > 0L && !payload.isNullOrBlank()
+    val hasSuccessfulSubscription: Boolean
+        get() = lastSuccessAtMs > 0L && (!payload.isNullOrBlank() || !pendingPayload.isNullOrBlank())
 
-    /** 缓存里有一份还没落到目录的订阅。seq 相同而 ETag 不同也算未应用。 */
+    /** 旧版只写一份正文，需通过 seq 和 ETag 识别升级前尚未应用的订阅。 */
     val hasPendingApply: Boolean
-        get() {
-            if (payload.isNullOrBlank()) return false
-            if (seq != lastAppliedSeq) return true
-            val applied = lastAppliedEtag ?: return false
-            return !etag.isNullOrEmpty() && etag != applied
-        }
+        get() = !pendingPayload.isNullOrBlank() ||
+            (!payload.isNullOrBlank() &&
+                (seq != lastAppliedSeq || (lastAppliedEtag != null && !etag.isNullOrEmpty() && etag != lastAppliedEtag)))
 }
 
 object HubSubscriptionStatus {
@@ -86,6 +87,7 @@ object HubSubscriptionStatus {
 
 interface HubSubscriptionPersistence {
     fun read(): HubSubscriptionState?
+    fun readAppliedPayload(): String? = read()?.payload
     fun write(state: HubSubscriptionState)
     fun clear()
 }
@@ -106,10 +108,17 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     private val prefs: android.content.SharedPreferences,
     private val payloadFile: File,
 ) : HubSubscriptionPersistence {
+    private val pendingFile = File(payloadFile.parentFile, PENDING_FILE_NAME)
+
     constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         File(context.applicationContext.filesDir, PAYLOAD_FILE_NAME),
     )
+
+    // 换源和兜底只需已应用的正文，避免在播放时额外读取最多 8 MiB 的待应用文件。
+    override fun readAppliedPayload(): String? = synchronized(fileLock) {
+        if (prefs.contains(KEY_STATUS)) readPayload() else null
+    }
 
     override fun read(): HubSubscriptionState? = synchronized(fileLock) {
         if (!prefs.contains(KEY_STATUS)) return null
@@ -117,6 +126,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             etag = prefs.getString(KEY_ETAG, null),
             seq = prefs.getLong(KEY_SEQ, 0L),
             payload = readPayload(),
+            pendingPayload = readPayloadFile(pendingFile),
             lastAttemptAtMs = prefs.getLong(KEY_ATTEMPT, 0L),
             lastSuccessAtMs = prefs.getLong(KEY_SUCCESS, 0L),
             lastAppliedSeq = prefs.getLong(KEY_APPLIED_SEQ, 0L),
@@ -128,9 +138,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     override fun write(state: HubSubscriptionState) = synchronized(fileLock) {
-        if (state.payload == null || !matchesPayload(state.payload)) {
-            writePayload(state.payload)
-        }
+        writePayload(payloadFile, state.payload)
+        writePayload(pendingFile, state.pendingPayload)
         prefs.edit(commit = true) {
             putString(KEY_STATUS, state.status)
             putLong(KEY_SEQ, state.seq)
@@ -149,54 +158,55 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     // The body can be 8 MiB. Avoid pinning it between store operations.
-    private class StoredPayload(val file: File, payload: String) {
+    private class StoredPayload(file: File, payload: String) {
         val text = WeakReference(payload)
         val size = file.length()
         val modified = file.lastModified()
     }
 
-    private fun matchesPayload(payload: String): Boolean {
-        if (!payloadFile.isFile) return false
-        val known = storedPayload
-        if (known != null && known.file == payloadFile &&
-            known.size == payloadFile.length() && known.modified == payloadFile.lastModified()
-        ) {
+    private fun matchesPayload(file: File, payload: String): Boolean {
+        if (!file.isFile) return false
+        val known = storedPayloads[file]
+        if (known != null && known.size == file.length() && known.modified == file.lastModified()) {
             known.text.get()?.let { return it == payload }
         }
-        return readPayloadFile() == payload
+        return readPayloadFile(file) == payload
     }
 
-    private fun readPayloadFile(): String? = runCatching {
-        if (payloadFile.isFile) payloadFile.readText(Charsets.UTF_8) else null
-    }.getOrNull().also { text -> storedPayload = text?.let { StoredPayload(payloadFile, it) } }
+    private fun readPayloadFile(file: File): String? = runCatching {
+        if (file.isFile) file.readText(Charsets.UTF_8) else null
+    }.getOrNull().also { text ->
+        if (text == null) storedPayloads.remove(file) else storedPayloads[file] = StoredPayload(file, text)
+    }
 
     private fun readPayload(): String? {
-        val fromFile = readPayloadFile()
+        val fromFile = readPayloadFile(payloadFile)
         val legacy = prefs.getString(KEY_PAYLOAD, null) ?: return fromFile
-        if (fromFile == null && runCatching { writePayload(legacy) }.isFailure) return legacy
+        if (fromFile == null && runCatching { writePayload(payloadFile, legacy) }.isFailure) return legacy
         prefs.edit { remove(KEY_PAYLOAD) }
         return fromFile ?: legacy
     }
 
     /** The previous payload remains readable until the same-directory atomic move succeeds. */
-    private fun writePayload(payload: String?) {
+    private fun writePayload(file: File, payload: String?) {
         if (payload == null) {
-            Files.deleteIfExists(payloadFile.toPath())
-            storedPayload = null
+            Files.deleteIfExists(file.toPath())
+            storedPayloads.remove(file)
             return
         }
-        val tmp = File(payloadFile.parentFile, payloadFile.name + ".tmp")
+        if (matchesPayload(file, payload)) return
+        val tmp = File(file.parentFile, file.name + ".tmp")
         try {
             tmp.outputStream().use { output ->
                 output.write(payload.toByteArray(Charsets.UTF_8))
                 output.fd.sync()
             }
             try {
-                Files.move(tmp.toPath(), payloadFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp.toPath(), payloadFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
-            storedPayload = StoredPayload(payloadFile, payload)
+            storedPayloads[file] = StoredPayload(file, payload)
         } catch (failure: IOException) {
             if (tmp.isFile) runCatching { tmp.delete() }
             throw failure
@@ -205,15 +215,17 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
 
     override fun clear() = synchronized(fileLock) {
         prefs.edit(commit = true) { clear() }
-        writePayload(null)
+        writePayload(payloadFile, null)
+        writePayload(pendingFile, null)
     }
 
     private companion object {
         val fileLock = Any()
-        // All instances share the same atomic file. Only skip writes, never cache reads.
-        var storedPayload: StoredPayload? = null
+        // All instances share the same files. Only skip writes, never cache reads.
+        val storedPayloads = WeakHashMap<File, StoredPayload>()
         const val PREFS_NAME = "hub_subscription"
         const val PAYLOAD_FILE_NAME = "hub_subscription_payload.json"
+        const val PENDING_FILE_NAME = "hub_subscription_pending_payload.json"
         const val KEY_ETAG = "etag"
         const val KEY_SEQ = "seq"
         const val KEY_PAYLOAD = "payload"
@@ -236,6 +248,8 @@ class HubSubscriptionStore(
     private val mutation = Mutex()
 
     fun state(): HubSubscriptionState = persistence.read() ?: HubSubscriptionState()
+
+    internal fun appliedPayload(): String? = persistence.readAppliedPayload()
 
     /**
      * 串行化「记下一次尝试」和「把响应写进目录」。
@@ -286,7 +300,8 @@ class HubSubscriptionStore(
         val updated = previous.copy(
             etag = resolvedEtag,
             seq = seq,
-            payload = payload,
+            payload = if (applied) payload else previous.payload,
+            pendingPayload = if (applied) null else payload,
             // 尝试时钟只由 recordAttempt 推进。补应用的墙钟更晚，若写进 lastAttempt，
             // 会把已经在路上的那次刷新判成过期响应丢掉。
             lastAttemptAtMs = previous.lastAttemptAtMs.takeIf { it > 0L } ?: nowMs,

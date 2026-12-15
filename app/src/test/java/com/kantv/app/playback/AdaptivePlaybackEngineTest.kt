@@ -10,7 +10,7 @@ class AdaptivePlaybackEngineTest {
     fun defaultsToMedia3AndTranslatesThePrivateSessionId() {
         val media3 = RecordingEngine()
         val events = mutableListOf<PlaybackEvent>()
-        val engine = AdaptivePlaybackEngine({ media3 }, InMemoryProfileStore())
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.setEventListener(events::add)
 
         engine.play(42L, request())
@@ -28,7 +28,7 @@ class AdaptivePlaybackEngineTest {
     @Test
     fun tryAlternativeAlwaysReturnsFalseInSingleKernelMode() {
         val media3 = RecordingEngine()
-        val engine = AdaptivePlaybackEngine({ media3 }, InMemoryProfileStore())
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.play(42L, request())
 
         assertFalse(engine.tryAlternative(42L, PlaybackErrorKind.DECODER, 7))
@@ -42,30 +42,51 @@ class AdaptivePlaybackEngineTest {
     }
 
     @Test
-    fun stablePlaybackIsRecordedAsLearnedPreferenceEvidence() {
+    fun stablePlaybackDoesNotChangeKernelSelectionAcrossChannelSwitches() {
         val media3 = RecordingEngine()
-        val store = InMemoryProfileStore()
-        val engine = AdaptivePlaybackEngine({ media3 }, store)
+        val events = mutableListOf<PlaybackEvent>()
+        var created = 0
+        val engine = AdaptivePlaybackEngine({ created++; media3 })
+        engine.setEventListener(events::add)
+        assertEquals(0, engine.retainedEngineCountForTest())
         engine.play(42L, request())
+        val oldId = media3.played.single().first
         engine.onPlaybackStable(42L)
+        engine.stopForSelectionChange()
+        media3.emit(PlaybackEvent.FirstFrame(oldId))
+        engine.play(77L, request().copy(channelId = "other"))
+        media3.emit(PlaybackEvent.FirstFrame(oldId))
+        media3.emit(PlaybackEvent.FirstFrame(media3.played.last().first))
 
-        assertEquals(PlaybackKernel.MEDIA3, store.lastSuccessfulKernel)
+        assertEquals(1, created)
+        assertEquals(1, engine.retainedEngineCountForTest())
+        assertEquals(1, media3.selectionStopCount)
+        assertEquals(0, media3.stopCount)
+        assertEquals(0, media3.releaseCount)
+        assertEquals(listOf(PlaybackEvent.FirstFrame(77L)), events.filterIsInstance<PlaybackEvent.FirstFrame>())
+        val selections = events.filterIsInstance<PlaybackEvent.Technical>()
+            .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.KernelSelected>()
+        assertEquals(listOf(KernelSelectionReason.DEFAULT, KernelSelectionReason.DEFAULT), selections.map { it.reason })
+    }
 
-        val secondEvents = mutableListOf<PlaybackEvent>()
-        val second = AdaptivePlaybackEngine({ RecordingEngine() }, store)
-        second.setEventListener(secondEvents::add)
-        second.play(77L, request())
-        assertEquals(
-            PlaybackTechnicalUpdate.KernelSelected(PlaybackKernel.MEDIA3, KernelSelectionReason.LEARNED_PREFERENCE),
-            secondEvents.filterIsInstance<PlaybackEvent.Technical>().first().update,
-        )
+    @Test
+    fun explicitKernelAndRecoveryKeepTheirTechnicalReasons() {
+        val events = mutableListOf<PlaybackEvent>()
+        val engine = AdaptivePlaybackEngine({ RecordingEngine() })
+        engine.setEventListener(events::add)
+        engine.play(42L, request().copy(preferredKernel = PlaybackKernel.MEDIA3))
+        engine.recoverToLive(41L)
+        engine.recoverToLive(42L)
+        val reasons = events.filterIsInstance<PlaybackEvent.Technical>()
+            .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.KernelSelected>().map { it.reason }
+        assertEquals(listOf(KernelSelectionReason.SOURCE_COMPATIBILITY, KernelSelectionReason.MANUAL_REOPEN), reasons)
     }
 
     @Test
     fun reopenUsesANewPrivateSessionAndDropsEventsFromTheOldOpen() {
         val media3 = RecordingEngine()
         val events = mutableListOf<PlaybackEvent>()
-        val engine = AdaptivePlaybackEngine({ media3 }, InMemoryProfileStore())
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.setEventListener(events::add)
         engine.play(42L, request())
         val oldPrivateSession = media3.played.single().first
@@ -99,12 +120,14 @@ class AdaptivePlaybackEngineTest {
         val second = SourcePlaybackProfileStore.fingerprint(request().copy(channelId = "renamed-channel"))
 
         assertEquals(first, second)
+        assertEquals(first, SourcePlaybackProfileStore.sourceHash(request()))
+        assertTrue(first.matches(Regex("[0-9a-f]{64}")))
     }
 
     @Test
     fun trackControlsRouteOnlyToCurrentSession() {
         val media3 = RecordingEngine()
-        val engine = AdaptivePlaybackEngine({ media3 }, InMemoryProfileStore())
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.play(42L, request())
         assertFalse(engine.selectTrack(41L, PlaybackTrackKind.AUDIO, "old"))
         assertTrue(engine.selectTrack(42L, PlaybackTrackKind.AUDIO, "first"))
@@ -118,7 +141,6 @@ class AdaptivePlaybackEngineTest {
         var media3Created = 0
         val engine = AdaptivePlaybackEngine(
             media3Factory = PlaybackEngineFactory { media3Created++; RecordingEngine() },
-            profileStore = InMemoryProfileStore(),
         )
 
         engine.play(42L, request())
@@ -132,7 +154,6 @@ class AdaptivePlaybackEngineTest {
         val events = mutableListOf<PlaybackEvent>()
         val engine = AdaptivePlaybackEngine(
             media3Factory = PlaybackEngineFactory { media3Created++; media3 },
-            profileStore = InMemoryProfileStore(),
         )
         engine.setEventListener(events::add)
 
@@ -154,12 +175,13 @@ class AdaptivePlaybackEngineTest {
     @Test
     fun releasedEngineIsNotReusedAcrossOpens() {
         val media3 = RecordingEngine()
-        val engine = AdaptivePlaybackEngine({ media3 }, InMemoryProfileStore())
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.play(42L, request())
         engine.release()
         engine.release()
 
         assertEquals(1, media3.releaseCount)
+        assertEquals(0, engine.retainedEngineCountForTest())
         val failure = runCatching {
             engine.play(43L, request())
         }.exceptionOrNull()
@@ -180,6 +202,7 @@ private class RecordingEngine : PlaybackEngine {
     val played = mutableListOf<Pair<Long, PlaybackRequest>>()
     val selections = mutableListOf<Triple<Long, PlaybackTrackKind, String?>>()
     var stopCount = 0
+    var selectionStopCount = 0
     var releaseCount = 0
     private var released = false
     override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, selectionId: String?): Boolean {
@@ -197,31 +220,7 @@ private class RecordingEngine : PlaybackEngine {
     override fun pause() = Unit
     override fun resume() = Unit
     override fun stop() { stopCount++ }
+    override fun stopForSelectionChange() { selectionStopCount++ }
     override fun release() { releaseCount++; released = true }
     fun emit(event: PlaybackEvent) = listener(event)
-}
-
-private class InMemoryProfileStore : SourcePlaybackProfileStore {
-    private val profiles = mutableMapOf<String, SourcePlaybackProfile>()
-    var failureCount = 0
-    var lastSuccessfulKernel: PlaybackKernel? = null
-
-    override fun profileFor(sourceFingerprint: String): SourcePlaybackProfile? = profiles[sourceFingerprint]
-
-    override fun recordSuccess(sourceFingerprint: String, kernel: PlaybackKernel) {
-        val previous = profiles[sourceFingerprint] ?: SourcePlaybackProfile(null, 0, 0)
-        profiles[sourceFingerprint] = previous.copy(
-            preferredKernel = kernel,
-            media3SuccessCount = previous.media3SuccessCount + if (kernel == PlaybackKernel.MEDIA3) 1 else 0,
-        )
-        lastSuccessfulKernel = kernel
-    }
-
-    override fun recordFailure(sourceFingerprint: String, kernel: PlaybackKernel) {
-        val previous = profiles[sourceFingerprint] ?: SourcePlaybackProfile(null, 0, 0)
-        profiles[sourceFingerprint] = previous.copy(
-            media3FailureCount = previous.media3FailureCount + if (kernel == PlaybackKernel.MEDIA3) 1 else 0,
-        )
-        failureCount++
-    }
 }

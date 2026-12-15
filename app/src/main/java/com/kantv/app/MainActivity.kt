@@ -57,13 +57,13 @@ import com.kantv.app.playback.PlaybackKernel
 import com.kantv.app.playback.PlaybackCoordinator
 import com.kantv.app.playback.PlaybackRoute
 import com.kantv.app.playback.PlaybackRouteIntent
+import com.kantv.app.playback.RouteSelectionToken
 import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.PlaybackDiagnostics
 import com.kantv.app.playback.PlaybackDiagnosticSnapshot
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackTrackKind
 import com.kantv.app.playback.PlaybackUiState
-import com.kantv.app.playback.SharedPreferencesSourcePlaybackProfileStore
 import com.kantv.app.playback.SupportedWebLivePage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +77,14 @@ import java.io.ByteArrayOutputStream
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : AppCompatActivity() {
+    private data class PendingPlay(
+        val selection: RouteSelectionToken,
+        val channel: ChannelEntity,
+        val sourceIndex: Int?,
+    )
+
+    private var activityStarted = false
+    private var pendingPlayOnStart: PendingPlay? = null
     private val nativePlaybackOwner = "native_playback_" + System.identityHashCode(this)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var root: FrameLayout
@@ -90,7 +98,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlsPanel: PlaybackControlsPanel
     private lateinit var settingsPanel: SettingsOverlayPanel
     private val diagnostics = PlaybackDiagnostics(elapsedRealtimeMs = SystemClock::elapsedRealtime)
-    private val sourceProfileStore by lazy { SharedPreferencesSourcePlaybackProfileStore(this) }
     // 原生播放诊断采样簇整体在 diagnostics/NativeDiagnosticsSampler（只采集/上报，不参与播放决策）；
     // 宿主事实（播放状态、屏幕/菜单、抓帧目标、提示渲染）经构造参数注入，这里只持有并委托。
     // Fixed for this Activity instance; a new test launch is required to change the control.
@@ -182,6 +189,7 @@ class MainActivity : AppCompatActivity() {
         if (!coordinator.acceptsOfficialWebResult(routeSessionId, routeGeneration)) {
             return@registerForActivityResult
         }
+        pendingPlayOnStart = null
         coordinator.stop()
         // 网页播放期间拉到的订阅在这里补应用：原来只有"回主页且原生播放进入 Idle/Failed"
         // 才补，用户一直用网页播放时服务端线路变更会一直不生效。
@@ -261,7 +269,6 @@ class MainActivity : AppCompatActivity() {
                     media3Factory = PlaybackEngineFactory {
                         Media3PlaybackEngine(this, playerView, debugDirectHls = debugDirectHls)
                     },
-                    profileStore = sourceProfileStore,
                     onKernelChanged = ::showPlaybackKernel,
                 ))
             },
@@ -320,10 +327,9 @@ class MainActivity : AppCompatActivity() {
                 feedbackCollector.onRebufferCounted(durationMs)
                 refreshPlaybackCandidates()
             },
-            // 候选线路变化（起播/自动换源/手动选线）→ 切分回流记录，避免两条线的冻结秒数被合并。
+            // 同一会话自动换源时结算上一条线路，切到非 Hub 来源后停止归因。
             onActiveSourceChanged = { request ->
-                val key = request.hubUrlKey
-                if (key != null && key != activeFeedbackUrlKey) {
+                if (request.hubUrlKey != activeFeedbackUrlKey) {
                     finishHubFeedback()
                     activeChannel?.let { beginHubFeedback(it, request) }
                 }
@@ -374,6 +380,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingPlayOnStart = null
         openingHandler.removeCallbacks(openingTick)
         if (::browsePanel.isInitialized) browsePanel.release()
         com.kantv.app.diagnostics.WebPlaybackNotifier.removeListener(webPlaybackFirstFrameListener)
@@ -397,6 +404,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        activityStarted = false
         openingHandler.removeCallbacks(openingTick)
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppBackgrounded()
         if (::coordinator.isInitialized) coordinator.pause()
@@ -407,10 +415,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
         com.kantv.app.update.LanUpdateManager.scheduleForegroundAutoUpdate(this)
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppForegrounded()
         scope.launch { com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity) }
-        if (::coordinator.isInitialized) coordinator.resume()
+        val pending = pendingPlayOnStart
+        pendingPlayOnStart = null
+        if (pending != null && coordinator.isSelectionPending(pending.selection)) {
+            play(pending.channel, pending.sourceIndex)
+        } else if (::coordinator.isInitialized) {
+            coordinator.resume()
+        }
         // 回到前台继续累计"用户在看"的墙钟（无活跃附着时收集器内部直接忽略）。
         feedbackCollector.onWatchingStarted()
         openingHandler.removeCallbacks(openingTick)
@@ -656,7 +671,7 @@ class MainActivity : AppCompatActivity() {
                                 "server url_key semantics switched, next refresh re-fetches payload",
                         )
                     },
-                ).applyDeferredIfAny()
+                ).applyDeferredIfAny(playbackActive = PlaybackActivityFlag::isActive)
             }
         }
     }
@@ -812,10 +827,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun play(channel: ChannelEntity, sourceIndex: Int? = null) {
+        pendingPlayOnStart = null
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         val selection = coordinator.beginSelection(channel.id)
+        finishHubFeedback()
         // 记住"上一个正在看的频道"，供播放宿主自愈失败时自动回退（无感：不把用户丢在黑屏上）。
-        previousChannelIdForFallback = activeChannelId?.takeIf { it != channel.id }
+        // 前台恢复时会为同一频道重新读库，保留第一次选择时记下的回退频道。
+        if (activeChannelId != channel.id) previousChannelIdForFallback = activeChannelId
         activeChannelId = channel.id
         activeChannel = channel
         firstChannelOpening = !openedChannels.getBoolean(channel.id, false)
@@ -823,19 +841,22 @@ class MainActivity : AppCompatActivity() {
         showFullscreen()
         showStatus(if (firstChannelOpening) "${channel.name}\n首次打开，正在读取频道并选择播放方式…" else "${channel.name}\n正在连接频道…")
         scope.launch {
-            val allRequests = withContext(Dispatchers.IO) { repository.playbackRequests(channel.id) }
-            val base = allRequests
-            val selected = base.getOrNull(sourceIndex ?: 0)
-            val requests = if (selected == null) emptyList() else if (sourceIndex != null) listOf(selected)
-                else listOf(selected) + base.filter { it !== selected }
-            selected?.let { beginHubFeedback(channel, it) }
+            val requests = withContext(Dispatchers.IO) { repository.playbackRequests(channel.id) }
+            if (isFinishing || isDestroyed || !coordinator.isSelectionPending(selection)) return@launch
+            if (!activityStarted) {
+                pendingPlayOnStart = PendingPlay(selection, channel, sourceIndex)
+                return@launch
+            }
+            val selected = requests.getOrNull(sourceIndex ?: 0)
             val routeSession = if (sourceIndex != null && selected != null) {
-                // Manual pick: the coordinator is told explicitly so candidate health can never
-                // reorder or override the user's chosen source.
                 coordinator.selectManualSource(selection, selected)
             } else {
-                coordinator.selectRequests(selection, requests)
+                coordinator.selectRequests(selection, if (selected == null) emptyList() else requests)
             } ?: return@launch
+            val started = (routeSession.route as? PlaybackRoute.Native)?.requests?.firstOrNull() ?: selected
+            if (started != null && started.hubUrlKey != activeFeedbackUrlKey) {
+                beginHubFeedback(channel, started)
+            }
             if (routeSession.route is PlaybackRoute.Native) {
                 beginNativeDiagnostics()
             }
@@ -1018,6 +1039,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChannelGroups() {
+        pendingPlayOnStart = null
         val fromBrowseDepth = screen in setOf(Screen.CHANNELS, Screen.GUIDE)
         clearOverlay()
         screen = Screen.GROUPS

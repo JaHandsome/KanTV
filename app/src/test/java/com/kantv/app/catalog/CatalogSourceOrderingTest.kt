@@ -7,19 +7,6 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Focused tests for the ordering the app actually still performs: official playable pages first, then
- * the order the catalogue stored.
- *
- * Reordering from this device's own playback history was removed on purpose (2026-09-15) and its tests
- * went with it: measured against a real channel it ranked a source that only ever showed a frozen test
- * card as the best one and put it first, so the viewer met a dead source on every open. Quality is now
- * whatever the payload says and nothing else.
- *
- * **The upstream's written order is deliberately not preserved anywhere in the client** — the payload is
- * sorted by `score` when it is parsed and by `quality` when the list is read. That is why a source must
- * never be identified to a publisher by its position; see docs/source-audit-2026-09-15.md §6.
- */
 class CatalogSourceOrderingTest {
     private fun request(uri: String, quality: Int = SourceQuality.NONE) = PlaybackRequest(
         channelId = "channel",
@@ -28,7 +15,7 @@ class CatalogSourceOrderingTest {
     )
 
     @Test
-    fun officialSourcesComeFirstAndKeepTheirRelativeOrder() {
+    fun nativeSourcesComeFirstAndBothGroupsKeepTheirRelativeOrder() {
         val sources = listOf(
             CatalogSource("http://a/1", emptyMap(), official = false),
             CatalogSource("http://b/1", emptyMap(), official = true),
@@ -39,7 +26,7 @@ class CatalogSourceOrderingTest {
         val ordered = CatalogSourceOrdering.stable(sources)
 
         assertEquals(
-            listOf("http://b/1", "http://d/1", "http://a/1", "http://c/1"),
+            listOf("http://a/1", "http://c/1", "http://b/1", "http://d/1"),
             ordered.map { it.url },
         )
         // Nothing is dropped and nothing is duplicated.
@@ -48,30 +35,35 @@ class CatalogSourceOrderingTest {
     }
 
     @Test
-    fun playableOfficialWebPageIsFirstEvenWhenNativeCandidatesPrecedeIt() {
-        val native = request("http://a/native")
-        val official = request("https://www.yangshipin.cn/tv/home#kantv-cctv1")
-
-        assertEquals(
-            listOf(official, native),
-            CatalogSourceOrdering.officialWebFirst(listOf(native, official)),
+    fun nativeFirstPreservesAllCandidatesAndRelativeOrderWithinEachGroup() {
+        val nativeA = request("http://a/one")
+        val nativeB = request("http://a/two")
+        val nativeC = request("http://a/three")
+        val first = request("https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        val last = request("https://www.yangshipin.cn/tv/home#kantv-cctv2")
+        val ordered = CatalogSourceOrdering.nativeFirstOfficialWebFallback(
+            listOf(first, nativeA, nativeB, last, nativeC),
         )
+        assertEquals(listOf(nativeA, nativeB, nativeC, first, last), ordered)
+        assertEquals(5, ordered.toSet().size)
+        assertEquals(listOf(first, last), CatalogSourceOrdering.nativeFirstOfficialWebFallback(listOf(first, last)))
     }
 
     @Test
-    fun officialWebFirstNeverDropsOrDuplicatesAndKeepsTheRestInOrder() {
-        // The guarantee the source report relies on: promotion may move an entry, but the list it
-        // produces always contains exactly the entries it was given, in a deterministic order.
-        val nativeA = request("http://a/one")
-        val official = request("https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        val nativeB = request("http://a/two")
-        val nativeC = request("http://a/three")
-
-        val ordered = CatalogSourceOrdering.officialWebFirst(listOf(nativeA, official, nativeB, nativeC))
-
-        assertEquals(listOf(official, nativeA, nativeB, nativeC), ordered)
-        assertEquals(4, ordered.size)
-        assertEquals(ordered.toSet().size, ordered.size)
+    fun hubQualityThenScorePrecedeCustomSourcesAndEachFallbackAppearsOnce() {
+        val highScore = request("http://a/one", SourceQuality.parse("1080p"))
+        val lowScore = request("http://a/two", SourceQuality.parse("1080p"))
+        val uhd = request("http://a/three", SourceQuality.parse("4k"))
+        val hubPage = request("https://www.yangshipin.cn/tv/home#kantv-cctv1").copy(hubRoute = "web-embed")
+        val localPage = request("https://www.yangshipin.cn/tv/home#kantv-cctv2")
+        val custom = listOf(request("http://b/one"), request("http://b/two"))
+        val hub = listOf(hubPage, highScore, lowScore, uhd)
+        val stored = listOf(localPage, hubPage.copy(hubRoute = null), request(uhd.uri)) + custom
+        val expected = listOf(uhd, highScore, lowScore) + custom + listOf(hubPage, localPage)
+        assertEquals(expected, combinePlaybackRequests(hub, stored, hubPage.copy(hubRoute = null)))
+        assertEquals(expected, combinePlaybackRequests(hub, stored, localPage))
+        assertEquals(expected, combinePlaybackRequests(hub, custom, localPage))
+        assertEquals(listOf(localPage), combinePlaybackRequests(emptyList(), emptyList(), localPage))
     }
 
     @Test

@@ -32,10 +32,13 @@ class PlaybackRouteTest {
     fun classifierProducesOneRouteAndNeverPassesOfficialPagesToNative() {
         val native = request("one", "https://media.example.invalid/live.m3u8")
         val official = request("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        val second = request("one", "https://www.yangshipin.cn/tv/home#kantv-cctv2")
 
-        val nativeFirst = PlaybackRouteClassifier.classify(listOf(native, official))
+        val nativeFirst = PlaybackRouteClassifier.classify(listOf(native, official, second))
         assertTrue(nativeFirst is PlaybackRoute.Native)
         assertEquals(listOf(native), (nativeFirst as PlaybackRoute.Native).requests)
+        assertEquals(officialRoute("one"), nativeFirst.fallbackOfficialWeb)
+        assertNull((PlaybackRouteClassifier.classify(listOf(native)) as PlaybackRoute.Native).fallbackOfficialWeb)
 
         val webFirst = PlaybackRouteClassifier.classify(listOf(official, native))
         assertTrue(webFirst is PlaybackRoute.OfficialWeb)
@@ -46,6 +49,28 @@ class PlaybackRouteTest {
             PlaybackRoute.Blocked("missing", PlaybackRouteClassifier.EMPTY_ROUTE_MESSAGE),
             empty,
         )
+    }
+
+    @Test fun manualPicksClassifyOnlyTheSelectedSourceAndOfficialOnlyNeedsNoEngine() {
+        var engines = 0
+        val webSessions = mutableListOf<RouteSession>()
+        val coordinator = coordinator(
+            factory = PlaybackEngineFactory { engines++; RouteRecordingEngine() },
+            onWeb = { session, _ -> webSessions += session },
+        )
+        val page = request("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        coordinator.select(listOf(page))
+        assertEquals(officialRoute("one"), webSessions.single().route)
+        assertEquals(0, engines)
+
+        val native = coordinator.selectManualSource(coordinator.beginSelection("one"), request("one"))!!
+        assertNull((native.route as PlaybackRoute.Native).fallbackOfficialWeb)
+        assertEquals(1, engines)
+        val manualWeb = coordinator.selectManualSource(coordinator.beginSelection("one"), page)!!
+        assertEquals(officialRoute("one"), manualWeb.route)
+        assertEquals(manualWeb, webSessions.last())
+        assertEquals(2, webSessions.size)
+        assertEquals(1, engines)
     }
 
     @Test

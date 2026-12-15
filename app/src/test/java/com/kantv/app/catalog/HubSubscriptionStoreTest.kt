@@ -69,10 +69,61 @@ class HubSubscriptionStoreTest {
         val previous = store.recordSuccess(LEGACY_PAYLOAD, "old", 9L, 100L, applied = true)
         temporaryFolder.newFolder("subscription.json.tmp")
         assertThrows(java.io.IOException::class.java) {
-            store.recordSuccess("{}", "new", 10L, 200L, applied = false)
+            store.recordSuccess("{}", "new", 10L, 200L, applied = true)
         }
         assertEquals(previous, store.state())
         assertEquals(LEGACY_PAYLOAD, payload.readText())
+    }
+
+    @Test fun pendingFileIsAtomicAndSkippedOnMetadataWritesAndDeletedOnPromotion() {
+        val prefs = FakeSharedPreferences()
+        val payload = File(temporaryFolder.root, "hub_subscription_payload.json")
+        val pending = File(temporaryFolder.root, "hub_subscription_pending_payload.json")
+        fun open() = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payload))
+        val store = open()
+        store.recordSuccess(LEGACY_PAYLOAD, "v1", 9L, 100L, applied = true)
+        val next = """{"hub_schema":2,"seq":10,"channels":[]}"""
+        val appliedBlock = temporaryFolder.newFolder(payload.name + ".tmp")
+        val deferred = store.recordSuccess(next, "v2", 10L, 200L, applied = false, signedParamsFingerprint = "fp2")
+        assertEquals(deferred, open().state())
+        assertEquals(LEGACY_PAYLOAD, open().appliedPayload())
+        assertEquals(LEGACY_PAYLOAD, payload.readText())
+        assertEquals(next, pending.readText())
+        assertEquals("fp2", deferred.signedParamsFingerprint)
+        assertEquals(200L, deferred.lastSuccessAtMs)
+        assertEquals(9L, deferred.lastAppliedSeq)
+        assertEquals("v1", deferred.lastAppliedEtag)
+
+        temporaryFolder.newFolder(pending.name + ".tmp")
+        store.recordNotModified(300L)
+        val previous = store.state()
+        assertThrows(java.io.IOException::class.java) {
+            store.recordSuccess("{}", "v3", 11L, 400L, applied = false)
+        }
+        assertEquals(previous, open().state())
+        assertEquals(next, pending.readText())
+        assertThrows(java.io.IOException::class.java) {
+            store.recordSuccess(next, "v2", 10L, 500L, applied = true)
+        }
+        assertEquals(previous, open().state())
+
+        assertTrue(appliedBlock.delete())
+        val promoted = store.recordSuccess(next, "v2", 10L, 600L, applied = true)
+        assertNull(promoted.pendingPayload)
+        assertFalse(promoted.hasPendingApply)
+        assertEquals(promoted, open().state())
+        assertEquals(next, open().appliedPayload())
+        assertEquals(next, payload.readText())
+        assertFalse(pending.exists())
+    }
+
+    @Test fun explicitPendingBodySurvivesIdenticalValidators() {
+        val store = HubSubscriptionStore()
+        store.recordSuccess(LEGACY_PAYLOAD, "v1", 9L, 100L, applied = true)
+        val deferred = store.recordSuccess("{}", "v1", 9L, 200L, applied = false)
+        assertTrue(deferred.hasPendingApply)
+        assertEquals(LEGACY_PAYLOAD, deferred.payload)
+        assertEquals("{}", deferred.pendingPayload)
     }
 
     @Test fun failedRenameDoesNotPublishNewMetadata() {
@@ -116,6 +167,9 @@ class HubSubscriptionStoreTest {
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
         store.recordSuccess(LEGACY_PAYLOAD, "\"v24\"", seq = 9L, nowMs = 1_000L, applied = true)
+        store.recordSuccess("{}", "v25", seq = 10L, nowMs = 2_000L, applied = false)
+        val pending = File(temporaryFolder.root, "hub_subscription_pending_payload.json")
+        assertTrue(pending.isFile)
         assertTrue(payloadFile.isFile)
         assertTrue(prefs.contains("status"))
 
@@ -123,6 +177,7 @@ class HubSubscriptionStoreTest {
 
         assertTrue(prefs.all.isEmpty())
         assertFalse(payloadFile.exists())
+        assertFalse(pending.exists())
         val state = store.state()
         assertFalse(state.hasSuccessfulSubscription)
         assertNull(state.etag)

@@ -31,8 +31,7 @@ class PlaybackCoordinator(
      */
     private val onRebufferCounted: (durationMs: Long) -> Unit = {},
     /**
-     * 当前候选线路发生变化（首次起播、自动换源、手动选线）时回调。
-     * 回流据此把"一次连续附着"切分独立记录，避免两条线的冻结秒数被合并。
+     * 已接受的会话内切换线路时切分回流。首次起播和手动选线由调用方拿到 RouteSession 后开始。
      */
     private val onActiveSourceChanged: (PlaybackRequest) -> Unit = {},
 ) {
@@ -78,15 +77,12 @@ class PlaybackCoordinator(
         if (released || requests.isEmpty() || activeRouteSession?.route !is PlaybackRoute.Native ||
             requests.any { it.channelId != activeChannelId }
         ) return false
-        val playing = activeRequests.getOrNull(activeSourceIndex)
-        if (playing == null) {
-            activeRequests = requests
-            activeSourceIndex = 0
-            return true
-        }
+        // 目录还包括官网兜底，刷新也要经过与首次选择相同的路由隔离。
+        val fresh = PlaybackRouteClassifier.classify(requests) as? PlaybackRoute.Native ?: return false
+        val playing = activeRequests.getOrNull(activeSourceIndex) ?: return false
         val merged = buildList {
             add(playing)
-            requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
+            fresh.requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
         }
         if (merged.map { it.uri } == activeRequests.map { it.uri }) return false
         activeRequests = merged
@@ -144,7 +140,7 @@ class PlaybackCoordinator(
         select(listOf(request))
     }
 
-    /** Selects one route; candidate health may reorder the configured list. */
+    /** Selects one route in catalogue order. */
     fun select(requests: List<PlaybackRequest>) {
         selectRoute(PlaybackRouteClassifier.classify(requests))
     }
@@ -162,10 +158,12 @@ class PlaybackCoordinator(
         return token
     }
 
+    /** beginSelection clears the active channel. Only the current, unconsumed generation can start. */
+    fun isSelectionPending(token: RouteSelectionToken): Boolean =
+        !released && activeRouteSession == null && token.selectionGeneration == selectionGeneration
+
     fun selectRoute(token: RouteSelectionToken, route: PlaybackRoute): RouteSession? {
-        if (released || activeRouteSession != null ||
-            token.selectionGeneration != selectionGeneration || token.channelId != route.channelId
-        ) return null
+        if (!isSelectionPending(token) || token.channelId != route.channelId) return null
         return activateRoute(route)
     }
 
@@ -523,13 +521,11 @@ class PlaybackCoordinator(
      * 只在 Native 路线、且所有线路都已尝试过之后调用。
      */
     private fun activateHubFallback(): Boolean {
-        if (activeRouteSession?.route !is PlaybackRoute.Native) return false
-        val channelId = activeChannelId ?: return false
-        val route = hubFallbackRoute(channelId) ?: return false
+        val nativeRoute = activeRouteSession?.route as? PlaybackRoute.Native ?: return false
+        val route = hubFallbackRoute(nativeRoute.channelId) ?: nativeRoute.fallbackOfficialWeb ?: return false
         scheduler.cancelAll()
         recoveryGeneration++
         terminalFailure = false
-        engine?.stop()
         activateRoute(route)
         return true
     }
@@ -554,7 +550,7 @@ class PlaybackCoordinator(
         diagnostics.record(activeSessionId, request.channelId, DiagnosticType.SELECTED)
         openingStage = if (activeSourceIndex > 0) OpeningStage.TRYING_ALTERNATIVE else OpeningStage.CONNECTING
         onStateChanged(PlaybackUiState.Loading(request.channelId, openingStage))
-        onActiveSourceChanged(request)
+        if (reason != PlaybackDiagnosticReason.SOURCE_START) onActiveSourceChanged(request)
         emitFact(reason)
         ensureEngine().play(activeSessionId, request)
     }
@@ -637,7 +633,6 @@ class PlaybackCoordinator(
         sourceHashOverride: String? = activeRequests.getOrNull(activeSourceIndex)
             ?.let(SourcePlaybackProfileStore::sourceHash),
     ) {
-        val request = activeRequests.getOrNull(activeSourceIndex)
         onDiagnostic(
             PlaybackDiagnosticFact(
                 sessionId = sessionIdOverride,

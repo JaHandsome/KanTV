@@ -25,9 +25,9 @@ class HubRouteRegistry(
     private var memoPayload: String? = null
     private var memoSubscription: HubSubscription? = null
 
-    /** 当前已持久化的订阅；解析失败或从未成功时返回 null。 */
+    /** 仅解析已应用的正文。播放中拉取的新订阅即使已经落盘，也不能用于换源或兜底。 */
     fun subscription(): HubSubscription? {
-        val payload = store.state().payload ?: return null
+        val payload = store.appliedPayload() ?: return null
         if (payload == memoPayload) return memoSubscription
         val parsed = (HubSubscriptionParser.parse(payload) as? HubParseOutcome.Parsed)?.subscription
         memoPayload = payload
@@ -60,7 +60,6 @@ class HubRouteRegistry(
      * 服务端 fallback 若指向本地官网目录之外的地址，则跳过（容器只接受已验收的官网页面）。
      */
     fun fallbackRouteForInternal(internalChannelId: String): PlaybackRoute.OfficialWeb? {
-        val channel = channelForInternal(internalChannelId) ?: return null
         val steps = fallbackStepsForInternal(internalChannelId)
         steps.forEach { step ->
             val url = when (step) {

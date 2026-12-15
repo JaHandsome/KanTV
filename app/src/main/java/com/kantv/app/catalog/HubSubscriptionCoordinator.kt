@@ -120,15 +120,19 @@ class HubSubscriptionCoordinator(
      * 播放停止后补应用：把已缓存但尚未生效的订阅落到目录。
      * 无待应用内容时返回 null。
      */
-    suspend fun applyDeferredIfAny(nowMs: Long = System.currentTimeMillis()): HubRefreshOutcome? = withContext(Dispatchers.IO) {
-        store.mutate { applyDeferredUnlocked(nowMs) }
+    suspend fun applyDeferredIfAny(
+        nowMs: Long = System.currentTimeMillis(),
+        playbackActive: () -> Boolean = { false },
+    ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
+        store.mutate {
+            if (playbackActive()) return@mutate null
+            applyDeferredUnlocked(nowMs)
+        }
     }
 
     private suspend fun applyDeferredUnlocked(nowMs: Long): HubRefreshOutcome? {
         val state = store.state()
-        val payload = state.payload ?: return null
-        // seq 只跟产物 mtime。播放中缓存的新正文可能 seq 不变、ETag 已变，仍须补应用。
-        if (!state.hasPendingApply) return null
+        val payload = state.pendingPayload ?: state.payload.takeIf { state.hasPendingApply } ?: return null
         val parsed = HubSubscriptionParser.parse(payload) as? HubParseOutcome.Parsed ?: return null
         if (parsed.subscription.hubSchema > supportedSchema) {
             onProtocolNote(schemaUnsupportedNotice(parsed.subscription.hubSchema))

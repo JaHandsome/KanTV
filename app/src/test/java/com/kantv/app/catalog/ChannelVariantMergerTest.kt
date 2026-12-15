@@ -292,7 +292,7 @@ class ChannelVariantMergerTest {
         assertEquals(3, merge.keep.sources.size)
     }
 
-    @Test fun `merge preserves every source and the earliest position, then official is ordered first`() {
+    @Test fun `merge preserves every source and the earliest position, then native is ordered first`() {
         val merges = ChannelVariantMerger.plan(
             listOf(
                 input("a", 0, "CCTV-1 综合", "http://a/1.m3u8", official = false),
@@ -304,7 +304,7 @@ class ChannelVariantMergerTest {
         assertEquals(0, keep.position)
         assertEquals(setOf("http://a/1.m3u8", "http://b/official.m3u8"), keep.sources.map { it.url }.toSet())
         val ordered = CatalogSourceOrdering.stable(keep.sources)
-        assertEquals("http://b/official.m3u8", ordered.first().url)
+        assertEquals(listOf("http://a/1.m3u8", "http://b/official.m3u8"), ordered.map { it.url })
         assertEquals(2, ordered.size)
     }
 }

@@ -7,8 +7,12 @@ sealed interface PlaybackRoute {
     data class Native(
         override val channelId: String,
         val requests: List<PlaybackRequest>,
+        val fallbackOfficialWeb: OfficialWeb? = null,
     ) : PlaybackRoute {
         init {
+            require(fallbackOfficialWeb == null || fallbackOfficialWeb.channelId == channelId) {
+                "Official fallback must belong to the native channel"
+            }
             require(requests.isNotEmpty() && requests.all { it.channelId == channelId }) {
                 "Native route requests must belong to one channel"
             }
@@ -66,12 +70,19 @@ object PlaybackRouteClassifier {
         firstPage?.playbackBlockedMessage?.let { return PlaybackRoute.Blocked(channelId, it) }
         if (firstPage?.officialPlayer == true) return PlaybackRoute.OfficialWeb(channelId, firstPage)
 
-        val native = requests.filter { request ->
+        val native = mutableListOf<PlaybackRequest>()
+        var fallback: PlaybackRoute.OfficialWeb? = null
+        for (request in requests) {
             val page = SupportedWebLivePage.from(request.uri)
-            page?.officialPlayer != true && page?.playbackBlockedMessage == null
+            if (page?.playbackBlockedMessage != null) continue
+            if (page?.officialPlayer != true) {
+                native += request
+            } else if (fallback == null) {
+                fallback = PlaybackRoute.OfficialWeb(channelId, page)
+            }
         }
         return if (native.isEmpty()) PlaybackRoute.Blocked(channelId, EMPTY_ROUTE_MESSAGE)
-        else PlaybackRoute.Native(channelId, native)
+        else PlaybackRoute.Native(channelId, native, fallback)
     }
 }
 

@@ -406,41 +406,19 @@ class CatalogRepository(
                 },
             )
         }
-        // Trusted quality from hub metadata only; health-based candidate ordering happens at play
-        // time in the coordinator. The server's score order is the stable tie-break.
-        val orderedHubRequests = hubRequests.withIndex()
-            .sortedWith(
-                compareByDescending<IndexedValue<PlaybackRequest>> { it.value.quality }
-                    .thenBy { it.index },
-            )
-            .map { it.value }
-        val hubUris = hubPlans.mapTo(hashSetOf()) { it.uri }
-        val remaining = stored.filterNot { it.url in hubUris }.map { source ->
-        val url = source.url
-        PlaybackRequest(
-            channelId = channel.id,
-            uri = url,
-            mimeType = inferMimeType(url),
-            requestHeaders = source.headers,
-            preferredKernel = compatibility.preferredKernel,
-        )
-        }
-        // 契约 §3 兜底顺序的第 ①、② 步以「最后一条请求」的形式附加：
-        // - 有原生线路时，官方页面会被 PlaybackRouteClassifier 从 Native 路线中剔除，不产生影响；
-        // - 没有原生线路时（coverage=missing），它成为唯一请求，直接走 WebView 容器。
-        // 「原生线路全部失败」的情形由 PlaybackCoordinator 的 hubFallbackRoute 钩子接管。
-        val fallbackRequest = hubRoutes?.fallbackRouteForInternal(channel.id)?.page?.url?.let { fallbackUrl ->
+        val storedRequests = stored.map { source ->
             PlaybackRequest(
                 channelId = channel.id,
-                uri = fallbackUrl,
-                mimeType = null,
-                requestHeaders = emptyMap(),
+                uri = source.url,
+                mimeType = inferMimeType(source.url),
+                requestHeaders = source.headers,
                 preferredKernel = compatibility.preferredKernel,
             )
         }
-        return CatalogSourceOrdering.officialWebFirst(
-            orderedHubRequests + remaining + listOfNotNull(fallbackRequest),
-        )
+        val fallbackRequest = hubRoutes?.fallbackRouteForInternal(channel.id)?.page?.let { page ->
+            PlaybackRequest(channel.id, page.url, preferredKernel = compatibility.preferredKernel)
+        }
+        return combinePlaybackRequests(hubRequests, storedRequests, fallbackRequest)
     }
 
     /** Number of selectable, de-duplicated sources; neither URLs nor headers are exposed. */
@@ -525,6 +503,22 @@ class CatalogRepository(
             "PLAYLIST_INVALID", "URL_INVALID", "NETWORK_TIMEOUT", "NETWORK_UNAVAILABLE", "NETWORK_IO", "NETWORK_BLOCKED",
         )
     }
+}
+
+/** Hub plans arrive in score order. Stable quality sorting preserves that order for ties. */
+internal fun combinePlaybackRequests(
+    hubRequests: List<PlaybackRequest>,
+    storedRequests: List<PlaybackRequest>,
+    fallbackRequest: PlaybackRequest?,
+): List<PlaybackRequest> {
+    val hubUris = hubRequests.mapTo(hashSetOf()) { it.uri }
+    val remaining = storedRequests.filterNot { it.uri in hubUris }
+    val fallback = fallbackRequest?.takeUnless { page ->
+        page.uri in hubUris || remaining.any { it.uri == page.uri }
+    }
+    return CatalogSourceOrdering.nativeFirstOfficialWebFallback(
+        hubRequests.sortedByDescending { it.quality } + remaining + listOfNotNull(fallback),
+    )
 }
 
 internal fun retainInstallableOfficialSources(

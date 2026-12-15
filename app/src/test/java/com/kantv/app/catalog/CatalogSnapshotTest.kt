@@ -65,7 +65,7 @@ class CatalogSnapshotTest {
         assertEquals(count, changes.saved.getValue("new").position)
     }
 
-    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndOfficialPriority() {
+    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndNativePriority() {
         val official = source("official", "web", official = true)
         val shared = source("shared", "local", "feed")
         val legacy = source("legacy")
@@ -94,7 +94,7 @@ class CatalogSnapshotTest {
         assertEquals("CCTV5", kept.name)
         assertEquals("hub:sports", kept.identityKey)
         assertEquals(
-            listOf(official, source("shared", "hub", "local"), source("new", "hub"), legacy),
+            listOf(source("shared", "hub", "local"), source("new", "hub"), legacy, official),
             CatalogSourceCodec.decode(box.decrypt(kept.encryptedRequest)),
         )
     }

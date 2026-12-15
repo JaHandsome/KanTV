@@ -15,11 +15,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import com.kantv.app.catalog.AppPreferences
-import com.kantv.app.catalog.CatalogDatabase
-import com.kantv.app.catalog.CatalogRepository
 import com.kantv.app.catalog.ChannelDirectory
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.catalog.SecretBox
+import com.kantv.app.catalog.HubWiring
 import com.kantv.app.epg.DefaultEpgRepository
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.epg.EpgGuide
@@ -58,6 +56,9 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
+
+internal fun normalPresentationRestartFlags(existingFlags: Int): Int =
+    (existingFlags or Intent.FLAG_ACTIVITY_FORWARD_RESULT) and Intent.FLAG_ACTIVITY_NEW_TASK.inv()
 
 /**
  * 央视系镜像模式的 GeckoView 解密宿主（2026-09-13，替代 TCL 系统 WebView 83）。
@@ -285,7 +286,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     private var browseCurrent: ChannelEntity? = null
     /** 作废跨轮次的异步频道加载：再次打开/关闭时旧结果不得落屏。 */
     private var browseLoadGeneration = 0L
-    private val browseRepository by lazy { CatalogRepository(CatalogDatabase.get(this), SecretBox()) }
+    private val browseRepository by lazy { HubWiring.repository(this) }
     private val browseShowing: Boolean get() = browseScreen != null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1256,7 +1257,9 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (!intent.getBooleanExtra(GeckoPresentationMode.EXTRA_LOGIN_PENDING, false)) return
         restartedAfterLogin = true
         runCatching {
-            val next = android.content.Intent(intent)
+            // 保留路由会话和代次，登录后的实例直接向原调用方返回结果。
+            val next = Intent(intent)
+            next.flags = normalPresentationRestartFlags(next.flags)
             next.removeExtra(GeckoPresentationMode.EXTRA_LOGIN_PENDING)
             startActivity(next)
             finish()

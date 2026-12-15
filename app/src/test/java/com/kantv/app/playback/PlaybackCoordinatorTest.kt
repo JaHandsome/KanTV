@@ -1,10 +1,119 @@
 package com.kantv.app.playback
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    @Test fun onlyCurrentUnstartedSelectionCanBeResumed() {
+        val engine = FakeEngine()
+        val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())
+        val first = coordinator.beginSelection("one")
+        assertTrue(coordinator.isSelectionPending(first))
+        val other = coordinator.beginSelection("two")
+        assertFalse(coordinator.isSelectionPending(first))
+        assertTrue(coordinator.isSelectionPending(other))
+        val current = coordinator.beginSelection("one")
+        assertFalse(coordinator.isSelectionPending(other))
+        assertNull(coordinator.selectRequests(first, listOf(request("one"))))
+        coordinator.pause()
+        coordinator.resume()
+        assertTrue(coordinator.isSelectionPending(current))
+        assertTrue(engine.playedRequests.isEmpty())
+
+        val started = coordinator.selectRequests(current, listOf(request("one")))
+        assertTrue(started?.route is PlaybackRoute.Native)
+        assertFalse(coordinator.isSelectionPending(current))
+        assertFalse(coordinator.isSelectionPending(requireNotNull(coordinator.currentSelectionToken())))
+        assertNull(coordinator.selectRequests(current, listOf(request("one"))))
+        assertEquals(1, engine.playedRequests.size)
+
+        val stopped = coordinator.beginSelection("two")
+        assertTrue(coordinator.isSelectionPending(stopped))
+        coordinator.stop()
+        assertFalse(coordinator.isSelectionPending(stopped))
+        assertNull(coordinator.selectRequests(stopped, listOf(request("two"))))
+        val released = coordinator.beginSelection("three")
+        assertTrue(coordinator.isSelectionPending(released))
+        coordinator.release()
+        assertFalse(coordinator.isSelectionPending(released))
+        assertNull(coordinator.selectRequests(released, listOf(request("three"))))
+    }
+
+    @Test fun supersededLoadsCannotStartFeedbackAndSwitchesAreReportedOnce() {
+        val engine = FakeEngine()
+        val switches = mutableListOf<PlaybackRequest>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onActiveSourceChanged = switches::add,
+        )
+        val old = coordinator.beginSelection("old")
+        val current = coordinator.beginSelection("one")
+        val primary = request("one")
+        val backup = request("one", "backup")
+        val session = coordinator.selectRequests(current, listOf(primary, backup))!!
+        assertEquals(primary, (session.route as PlaybackRoute.Native).requests.first())
+        assertNull(coordinator.selectRequests(old, listOf(request("old"))))
+        assertTrue(switches.isEmpty())
+        assertTrue(coordinator.switchToNextSource())
+        assertEquals(listOf(backup), switches)
+    }
+
+    @Test fun hubFallbackTakesPrecedenceOverTheRouteOfficialPage() {
+        val engine = FakeEngine()
+        val hub = PlaybackRoute.OfficialWeb(
+            "one", requireNotNull(SupportedWebLivePage.from("https://www.yangshipin.cn/tv/home#kantv-cctv2")),
+        )
+        val launches = mutableListOf<PlaybackRoute.OfficialWeb>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            hubFallbackRoute = { id -> assertEquals("one", id); hub },
+            onOfficialWeb = { _, route -> launches += route },
+        )
+        coordinator.select(listOf(request("one"), PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")))
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertEquals(listOf(hub), launches)
+    }
+
+    @Test fun manualNativePickDoesNotInheritThePreviousStandaloneFallback() {
+        val engine = FakeEngine()
+        val states = mutableListOf<PlaybackUiState>()
+        val coordinator = coordinator(engine, FakeScheduler(), states)
+        coordinator.select(listOf(request("one"), PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")))
+        coordinator.selectManualSource(request("one", "manual"))
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertEquals(PlaybackUiState.Failed("one", PlaybackErrorKind.AUTHORIZATION), states.last())
+    }
+
+    @Test
+    fun nativeExhaustionOpensStandaloneOfficialPageEvenAfterCandidateRefresh() {
+        val engine = FakeEngine()
+        val launches = mutableListOf<RouteSession>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onOfficialWeb = { session, _ -> launches += session },
+        )
+        val first = request("one")
+        val second = request("one", "backup")
+        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
+        coordinator.select(listOf(first, second, page))
+        coordinator.updateCandidates(listOf(first, second, page))
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+        assertTrue(launches.isEmpty())
+        assertEquals(listOf(first, second), engine.playedRequests)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
+
+        assertEquals(listOf(first, second), engine.playedRequests)
+        val web = launches.single()
+        assertEquals(PlaybackRouteClassifier.classify(listOf(page)), web.route)
+        assertTrue(coordinator.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
+    }
+
     @Test
     fun readyWithoutDisplayedFrameKeepsLoadingVisible() {
         val engine = FakeEngine()
