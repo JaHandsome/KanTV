@@ -240,7 +240,12 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                 self._send(413, 'application/json; charset=utf-8',
                            b'{"error":"payload too large"}')
                 return None
-            return self.rfile.read(length)
+            data = self.rfile.read(length)
+            if len(data) != length:
+                self.close_connection = True
+                self._send(400, 'application/json; charset=utf-8', b'{"error":"incomplete body"}')
+                return None
+            return data
 
         # ---------- 既有端点（行为不变） ----------
         def _handle_healthz(self):

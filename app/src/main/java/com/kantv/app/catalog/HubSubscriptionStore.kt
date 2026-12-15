@@ -179,8 +179,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     override fun clear() = synchronized(fileLock) {
+        prefs.edit(commit = true) { clear() }
         writePayload(null)
-        prefs.edit { clear() }
     }
 
     private companion object {

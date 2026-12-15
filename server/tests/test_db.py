@@ -2,6 +2,7 @@
 """db 单测：建表/迁移幂等/去重/清理（临时目录，离线）。"""
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -217,6 +218,34 @@ class TestDb(unittest.TestCase):
         with self.assertRaises(Exception):
             db.execute('INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,1,?)',
                        ('CCTV1', sid, now))  # PK 冲突
+        db.close()
+
+    def test_commit_failure_rolls_back_active_transaction(self):
+        """commit() 自身抛错时显式回滚，不能遗留 in_transaction=True 与未提交脏数据。"""
+        db = self._db()
+        real_conn = db.conn
+
+        class FailingCommitConn:
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+            def commit(self):
+                raise sqlite3.OperationalError('synthetic commit failure')
+
+        db.conn = FailingCommitConn()
+        with self.assertRaises(sqlite3.OperationalError):
+            with db.transaction() as conn:
+                conn.execute("INSERT INTO meta(key, value) VALUES ('dirty_tx', '1')")
+        self.assertFalse(real_conn.in_transaction)
+
+        with self.assertRaises(sqlite3.OperationalError):
+            db.execute("INSERT INTO meta(key, value) VALUES ('dirty_exec', '1')")
+        self.assertFalse(real_conn.in_transaction)
+
+        db.conn = real_conn
+        self.assertIsNone(db.get_meta('dirty_tx'))
+        self.assertIsNone(db.get_meta('dirty_exec'))
+        self.assertIsNotNone(db.change_token())
         db.close()
 
 

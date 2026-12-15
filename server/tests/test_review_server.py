@@ -508,6 +508,19 @@ class TestInboundBoundary(unittest.TestCase):
                 self.assertEqual(response.status, 202)
                 response.read()
                 conn.close()
+                # 声明 Content-Length 但提前半关闭（EOF）时必须拒收 400，不得把截断流交给 Hub。
+                received = []
+                provider.feedback_response = lambda auth, body: (received.append(body) or (202, {}, b'accepted'))
+                with socket.create_connection(server.server_address, timeout=1) as sock:
+                    sock.sendall(
+                        b'POST /api/hub/v1/feedback HTTP/1.0\r\n'
+                        b'Authorization: Bearer synthetic-two\r\n'
+                        b'Content-Length: 50\r\n\r\n{"short":1'
+                    )
+                    sock.shutdown(socket.SHUT_WR)
+                    reply = sock.recv(4096)
+                    self.assertIn(b'400', reply)
+                self.assertEqual(received, [])
             finally:
                 server.shutdown()
                 server.server_close()

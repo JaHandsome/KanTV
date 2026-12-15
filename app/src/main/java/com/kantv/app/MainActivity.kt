@@ -309,6 +309,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onBlocked = { _, route ->
+                PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
                 stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
                 playerView.visibility = View.GONE
                 val name = activeChannel?.name ?: route.channelId
@@ -388,6 +389,7 @@ class MainActivity : AppCompatActivity() {
             nativeDiagnostics.close()
             nativeDiagnostics.shutdown()
         }
+        PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
         coordinator.release()
         scope.cancel()
         super.onDestroy()
@@ -849,6 +851,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchOfficialWeb(session: RouteSession, route: PlaybackRoute.OfficialWeb) {
         android.util.Log.i("KanTvRoute", "launchOfficialWeb provider=${route.page.provider}")
+        PlaybackActivityFlag.release(NATIVE_PLAYBACK_OWNER)
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         playerView.visibility = View.GONE
         if (screen != Screen.FULLSCREEN) {
@@ -1230,6 +1233,8 @@ class MainActivity : AppCompatActivity() {
         if (screen == origin && (origin == Screen.SETTINGS || origin == Screen.OFFICIAL_CHANNELS)) {
             showSettings(message)
         } else {
+            if (screen == Screen.FULLSCREEN) renderPlaybackState(currentPlaybackState)
+            else status.visibility = View.GONE
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }

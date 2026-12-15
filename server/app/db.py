@@ -162,15 +162,31 @@ class Database(object):
                 log.info('schema 迁移到 v%d', version)
 
     # ---------- 读写 ----------
+    def _rollback_quiet(self):
+        if self.conn.in_transaction:
+            self.conn.rollback()
+
     def execute(self, sql, params=()):
         """单条写（带锁短事务），返回 cursor。"""
-        with self._lock, self.conn:
-            return self.conn.execute(sql, params)
+        with self._lock:
+            try:
+                cur = self.conn.execute(sql, params)
+                self.conn.commit()
+                return cur
+            except BaseException:
+                self._rollback_quiet()
+                raise
 
     def executemany(self, sql, seq_of_params):
         """批量写（带锁短事务）。"""
-        with self._lock, self.conn:
-            return self.conn.executemany(sql, seq_of_params)
+        with self._lock:
+            try:
+                cur = self.conn.executemany(sql, seq_of_params)
+                self.conn.commit()
+                return cur
+            except BaseException:
+                self._rollback_quiet()
+                raise
 
     @contextlib.contextmanager
     def transaction(self):
@@ -180,11 +196,16 @@ class Database(object):
         不能再调 self.execute/self.query（Lock 不可重入会死锁）。
         """
         # sqlite3 不会在 SAVEPOINT 前隐式 BEGIN，否则第一次 RELEASE 就会提交。
-        # 连接上下文在正常退出时提交，异常（含提交失败）时回滚。
-        with self._lock, self.conn:
-            if not self.conn.in_transaction:
-                self.conn.execute('BEGIN')
-            yield self.conn
+        # commit() 本身抛错时 CPython __exit__ 不会自动回滚，这里显式回滚清理事务态。
+        with self._lock:
+            try:
+                if not self.conn.in_transaction:
+                    self.conn.execute('BEGIN')
+                yield self.conn
+                self.conn.commit()
+            except BaseException:
+                self._rollback_quiet()
+                raise
 
     def change_token(self):
         """同一连接的 DML/DDL 与其他连接的提交共同决定缓存有效性。"""
