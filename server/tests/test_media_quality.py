@@ -142,6 +142,30 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.health.probe_throughput(self.source())[0], 1)
         self.assertEqual(self.health.net.calls, [ROOT+s for s in ('master', 'uhd', 'b', 'c')])
 
+    def test_health_encodes_relative_variant_and_segment_paths(self):
+        net = self.health.net
+        net.enc = NetClient.enc
+        net.data['master'] = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n高清.m3u8\n'.encode()
+        variant = '%E9%AB%98%E6%B8%85.m3u8'
+        segment = '%E7%89%87.ts?part=1%2F2'
+        net.data[variant] = '#EXTM3U\n#EXTINF:2,\n片.ts?part=1%2F2\n'.encode()
+        net.data[segment] = b'segment'
+        self.assertTrue(self.health.probe_alive(ROOT+'master')[0])
+        self.assertEqual(self.health.probe_throughput(self.source())[0], 1)
+        self.assertEqual(net.calls, [ROOT+s for s in ('master', variant, 'master', variant, segment)])
+
+    def test_hls_uses_target_duration_only_for_missing_extinf(self):
+        net = FakeNet(padding=600)
+        net.data['uhd'] = b'#EXTM3U\n#EXT-X-TARGETDURATION:2\na\n#EXTINF:1,\nb\nc\n'
+        result = probe_m3u8(net, ROOT+'master', None)
+        self.assertEqual(result['sample_count'], 3)
+        self.assertEqual(result['bitrate_kbps'], sum(len(net.data[k]) for k in 'abc')*8//5000)
+        self.assertEqual(classify_verdict(result, {})[0], 'ok')
+        net.data['uhd'] = b'#EXTM3U\na\n#EXTINF:1,\nb\nc\n'
+        result = probe_m3u8(net, ROOT+'master', None)
+        self.assertEqual(result['sample_count'], 1)
+        self.assertEqual(result['verdict_reason'], 'incomplete_samples')
+
     def test_ttfb_and_completeness_reach_the_real_client_interface(self):
         client = NetClient(self.cfg)
         data = FakeNet().data
@@ -267,8 +291,30 @@ class TestQuality(unittest.TestCase):
             self.assertLess(state['dead_backoff_until'], iso_plus_hours(hours+1))
         self.db.execute("UPDATE sources SET dead_since='2001',last_seen=? WHERE id=?",
                         (utcnow(), row['id']))
+        for prefix in ('landing:', 'verify_fail_streak:'):
+            for source in rows[:2]:
+                self.db.set_meta(prefix + str(source['id']), '1')
         self.db.cleanup()
         self.assertIsNone(self.db.query_one('SELECT id FROM sources WHERE id=?', (row['id'],)))
+        for prefix in ('landing:', 'verify_fail_streak:'):
+            self.assertIsNone(self.db.get_meta(prefix + str(row['id'])))
+            self.assertEqual(self.db.get_meta(prefix + str(rows[1]['id'])), '1')
+
+    def test_recovery_prioritizes_media_recheck_only_after_dead(self):
+        for status in ('flaky', 'dead'):
+            with self.subTest(status=status):
+                row = self.activate(ROOT+status)
+                self.db.execute('UPDATE sources SET status=? WHERE id=?', (status, row['id']))
+                for _ in range(self.cfg.settings['health']['recover_ok_streak']):
+                    current = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
+                    self.assertEqual(current['media_verified_at'], row['media_verified_at'])
+                    self.health.on_check(current, True, 1, '')
+                recovered = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
+                self.assertEqual(recovered['status'], 'active')
+                self.assertEqual(recovered['media_verified_at'],
+                                 None if status == 'dead' else row['media_verified_at'])
+                self.assertEqual([r['id'] for r in self.verifier._active_reverify()],
+                                 [row['id']] if status == 'dead' else [])
 
     def test_v11_idempotence_and_origins(self):
         row = self.source()
@@ -398,6 +444,7 @@ class TestQuality(unittest.TestCase):
 
     def test_active_transient_keeps_verified_facts_and_queues_retry(self):
         row = self.activate()
+        key = 'verify_fail_streak:' + str(row['id'])
         self.health.rebuild_lineups()
         for failure in (dict(alive=True, av='video', verdict_reason='incomplete_samples'),
                         dict(alive=False, why='TimeoutError'),
@@ -409,8 +456,70 @@ class TestQuality(unittest.TestCase):
                 self.assertEqual(saved[field], row[field])
             self.assertEqual([r['id'] for r in self.verifier._active_reverify()], [row['id']])
             self.assertTrue(self.db.query('SELECT * FROM lineups'))
+            self.assertEqual(saved['fail_streak'], 0)
+            self.assertEqual(self.db.get_meta(key), '1')
+            row = self.activate()
+            self.assertIsNone(self.db.get_meta(key))
+        self.verifier.record(row, dict(alive=False, why='TimeoutError'), 300)
         self.verifier.record(row, dict(HD_MEDIA, alive=True, av='video', has_audio=False), 1)
         self.assertFalse(self.db.query('SELECT * FROM lineups'))
+        self.assertIsNone(self.db.get_meta(key))
+
+    def test_health_failure_does_not_spend_media_retry_and_nonactive_records_clear_it(self):
+        for status in ('candidate', 'blacklisted'):
+            with self.subTest(status=status):
+                row = self.activate(ROOT+status)
+                sid = row['id']
+                key = f'verify_fail_streak:{sid}'
+                self.health.on_check(row, False, 1, 'timeout')
+                current = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                failure = dict(alive=False, why='TimeoutError')
+                self.verifier.record(current, failure, 1)
+                self.assertEqual(self.db.query_one('SELECT status,fail_streak FROM sources WHERE id=?', (sid,)),
+                                 dict(status='active', fail_streak=1))
+                self.assertEqual(self.db.get_meta(key), '1')
+                self.db.execute('UPDATE sources SET status=? WHERE id=?', (status, sid))
+                self.verifier.record(self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,)), failure, 1)
+                self.assertIsNone(self.db.get_meta(key))
+
+    def test_playlist_success_between_incomplete_verifications_does_not_reset_media_retry(self):
+        for case in ('single_segment', 'broken_audio'):
+            with self.subTest(case=case):
+                net = FakeNet(audio=case != 'broken_audio')
+                if case == 'single_segment':
+                    net.data['uhd'] = b'#EXTM3U\n#EXTINF:1,\na\n'
+                else:
+                    net.data['master'] = MASTER.replace(b'FRAME-RATE=50', b'AUDIO="main",FRAME-RATE=50') + (
+                        b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",URI="missing"\n')
+                health = HealthMonitor(self.cfg, self.db, net)
+                row = self.activate()
+                sid = row['id']
+                key = 'verify_fail_streak:' + str(sid)
+                self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?',
+                                (iso_plus_hours(-13), sid))
+                health.rebuild_lineups()
+                for attempt in (1, 2):
+                    current = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                    alive, latency, reason = health.probe_alive(current['url'])
+                    self.assertTrue(alive)
+                    health.on_check(current, alive, latency, reason)
+                    queued, = self.verifier._active_reverify()
+                    self.assertEqual(queued['fail_streak'], 0)
+                    self.assertEqual(self.db.get_meta(key), None if attempt == 1 else '1')
+                    result = probe_m3u8(net, queued['url'], None)
+                    self.assertEqual(result['verdict_reason'], 'incomplete_samples')
+                    self.assertEqual(self.verifier.record(queued, result, 1), 'abnormal')
+                    saved = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                    if attempt == 1:
+                        self.assertEqual(saved['status'], 'active')
+                        self.assertIsNone(saved['media_verified_at'])
+                        self.assertEqual(saved['fail_streak'], 0)
+                        self.assertEqual(self.db.get_meta(key), '1')
+                        self.assertTrue(self.db.query('SELECT 1 FROM lineups WHERE source_id=?', (sid,)))
+                        health.on_check(saved, False, 1, 'timeout')
+                self.assertEqual(saved['status'], 'candidate')
+                self.assertFalse(self.db.query('SELECT 1 FROM lineups WHERE source_id=?', (sid,)))
+                self.assertIsNone(self.db.get_meta(key))
 
     def test_sample_aes_survives_unreadable_and_encrypted_transport_streams(self):
         for key, enc, drm, verdict in (

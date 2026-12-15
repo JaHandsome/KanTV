@@ -28,7 +28,7 @@ import com.kantv.app.catalog.ChannelSearchEngine
 import com.kantv.app.catalog.ChannelSearchHit
 import com.kantv.app.catalog.ChannelSearchItem
 import com.kantv.app.catalog.ChannelSearchPreset
-import com.kantv.app.catalog.HubRoute
+import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.catalog.SearchMatchReason
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.epg.EpgGuide
@@ -138,9 +138,9 @@ internal fun searchStatusText(query: String, preset: ChannelSearchPreset, count:
 internal fun aliasesByChannelId(table: ChannelAliasTable): Map<String, List<String>> =
     table.aliases.groupBy({ it.channelId }, { it.name }).mapValues { entry -> entry.value.distinct() }
 
-/** 当前已应用订阅里该频道主线（score 最高线路）的画质徽章。 */
-internal fun hubBadgeLabel(routes: List<HubRoute>): String? =
-    routes.maxByOrNull { it.score }?.media?.badgeLabel()
+/** 与播放选线共用能力过滤和排序，只显示首条可播线路的画质。 */
+internal fun HubRouteRegistry.hubBadgeLabel(channelId: String): String? =
+    plansForInternal(channelId).firstOrNull()?.media?.badgeLabel()
 
 /**
  * 电视端零输入法极速搜索面板（主界面与官网播放页共用同一份）。
@@ -201,19 +201,26 @@ class ChannelSearchPanel(
 
     val isShowing: Boolean get() = container?.isAttachedToWindow == true
 
-    /** 打开面板：重置输入与筛选，先渲染即时列表，再在后台批量加载画质元数据、别名与 EPG。 */
-    fun show() {
+    /** 从节目单返回时沿用原搜索条件和结果元数据，重新打开搜索时清空。 */
+    fun show(restoreChannelId: String? = null) {
         hide()
         val opened = ++generation
-        query = ""
-        preset = ChannelSearchPreset.ALL
-        guide = null
-        aliasByServerId = emptyMap()
-        badgeByChannelId = emptyMap()
-        serverIdByChannelId = emptyMap()
+        if (restoreChannelId == null) {
+            query = ""
+            preset = ChannelSearchPreset.ALL
+            guide = null
+            aliasByServerId = emptyMap()
+            badgeByChannelId = emptyMap()
+            serverIdByChannelId = emptyMap()
+        }
         build()
         rebuildItems()
         renderResults(resetScroll = true)
+        container?.post {
+            if (opened != generation) return@post
+            val result = restoreChannelId?.let { id -> resultButtonFor(id) }
+            (result ?: presetButtons.firstOrNull())?.requestFocus()
+        }
         loadMetadataAndEpg(opened)
     }
 
@@ -286,7 +293,6 @@ class ChannelSearchPanel(
         overlay.addView(columns, FrameLayout.LayoutParams(matchSize, matchSize))
         root.addView(overlay, FrameLayout.LayoutParams(matchSize, matchSize))
         container = overlay
-        overlay.post { presetButtons.firstOrNull()?.requestFocus() }
     }
 
     private fun buildInputColumn(): LinearLayout {
@@ -621,10 +627,11 @@ class ChannelSearchPanel(
         }
         presetButtons.lastOrNull()?.let { it.nextFocusRightId = firstResult?.id ?: presetButtons.first().id }
         actionButtons.lastOrNull()?.let { it.nextFocusRightId = firstResult?.id ?: it.id }
-        focusedChannelId?.let { id ->
-            resultButtons.firstOrNull { (it.tag as ChannelSearchHit).item.channel.id == id }?.requestFocus()
-        }
+        focusedChannelId?.let { resultButtonFor(it)?.requestFocus() }
     }
+
+    private fun resultButtonFor(channelId: String): Button? =
+        resultButtons.firstOrNull { (it.tag as ChannelSearchHit).item.channel.id == channelId }
 
     private fun resultButton(row: SearchRowText, action: () -> Unit): Button = Button(activity).apply {
         text = rowText(row, focused = false)

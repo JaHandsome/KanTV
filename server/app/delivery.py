@@ -167,18 +167,21 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
       LIMIT（否则高分无效 route 会先占满名额、遮挡后续低分有效源；数据规模
       有限，全量取回后 Python 过滤是最小正确实现）。
 
-    `channels` 只控制 fallback 轮询的键集合；JOIN 路径始终覆盖库内全部频道
-    （与重构前 builder/hub 各自实现一致）。row 取列见 `_LINE_COLS`。
+    JOIN 与 fallback 只取非空目标频道。row 取列见 `_LINE_COLS`。
     """
+    channels = tuple(dict.fromkeys(k for k in channels if k))
+    if not channels:
+        return {}
+    channel_marks = ','.join('?' * len(channels))
     marks = ','.join('?' * len(profiles))
     lines_by_key = {}
     slot_count = lineup_slot_counts(db, channels) if max_lines > 0 else {}
     for r in db.query(
             'SELECT l.channel_key AS k, l.rank AS rank, ' + _fields('s.') +
-            ' FROM lineups l JOIN sources s ON s.id = l.source_id '
+            ' FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
-            'AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % marks,
-            tuple(profiles)):
+            'AND l.channel_key IN (%s) AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % (channel_marks, marks),
+            channels + tuple(profiles)):
         if media3_deliverable_route(r.get('container'), r.get('encryption'),
                                     r.get('drm'), r.get('url')) is None:
             continue
@@ -188,14 +191,12 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
     # 快照已满但可投变少，或一条可投的都没有：按分数重选。
     # 快照没排满：保持 rank，不把线外的源插进来。
     short = []
-    seen_short = set()
     for key in channels:
         have = lines_by_key.get(key)
-        if max_lines <= 0 or (have and len(have) >= max_lines) or key in seen_short:
+        if max_lines <= 0 or (have and len(have) >= max_lines):
             continue
         if have and slot_count.get(key, 0) < max_lines:
             continue
-        seen_short.add(key)
         short.append(key)
     if short:
         key_marks = ','.join('?' * len(short))
@@ -242,24 +243,38 @@ def deliverable_container(container, url):
     return container or infer_container_from_url(url)
 
 
-def pending_channels(db):
-    """Only migrated active sources carry this marker. Feedback also clears verified_at."""
+def _channel_scope(channels):
+    """None covers all named channels. An explicit empty target set covers none."""
+    scope = "channel_key IS NOT NULL AND channel_key != ''"
+    if channels is None:
+        return scope, ()
+    params = tuple(dict.fromkeys(k for k in channels if k))
+    if not params:
+        return None, ()
+    return scope + ' AND channel_key IN (' + ','.join('?' * len(params)) + ')', params
+
+
+def pending_channels(db, channels=None):
+    """Only migrated active sources in the reverify scope can block publication."""
+    scope, params = _channel_scope(channels)
+    if scope is None:
+        return set()
     return {r['channel_key'] for r in db.query(
-        "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND quality_tier='pending'")}
+        "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND quality_tier='pending' AND "
+        + scope, params)}
 
 
 def migration_waiting(db, channels):
     """Do not publish a new snapshot until at least one usable route passes v11."""
-    return bool(pending_channels(db)) and not any(
+    return bool(pending_channels(db, channels)) and not any(
         r['quality_tier'] == 'qualified' for r in active_routes(db, channels))
 
 
 def active_routes(db, channels=None, window=0):
     """Narrow rows for ranking. Filter routes before any per-channel limit."""
-    params = tuple(dict.fromkeys(channels)) if channels is not None else ()
-    if channels is not None and not params:
+    scope, params = _channel_scope(channels)
+    if scope is None:
         return
-    restriction = " AND channel_key IN (" + ','.join('?' * len(params)) + ")" if params else ''
     samples = ''
     if window:
         samples = """, (SELECT group_concat(value) FROM (
@@ -272,8 +287,8 @@ def active_routes(db, channels=None, window=0):
                (SELECT rank FROM lineups l WHERE l.source_id=s.id AND l.channel_key=s.channel_key) AS rank,
                (SELECT value FROM meta WHERE key='landing:' || s.id) AS landing
         """ + samples + """
-        FROM sources s WHERE status='active' AND av LIKE 'video%' AND channel_key != ''
-        """ + restriction + ' ORDER BY channel_key, score DESC, id ASC', params)
+        FROM sources s WHERE status='active' AND av LIKE 'video%' AND
+        """ + scope + ' ORDER BY channel_key, score DESC, id ASC', params)
     for row in rows:
         if row['profile'] not in DELIVERABLE_PROFILES:
             continue

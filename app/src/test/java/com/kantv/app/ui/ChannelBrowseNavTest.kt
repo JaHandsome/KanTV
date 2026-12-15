@@ -22,6 +22,19 @@ class ChannelBrowseNavTest {
     }
 
     @Test
+    fun guideFromSearchReturnsToSearchWithoutChangingSubsequentBackTargets() {
+        assertEquals(
+            ChannelBrowseNav.Retreat.RETURN_TO_SEARCH,
+            ChannelBrowseNav.retreat(ChannelBrowseNav.Page.GUIDE, guideFromSearch = true),
+        )
+        assertEquals(ChannelBrowseNav.Retreat.LEAVE_SEARCH, ChannelBrowseNav.retreat(ChannelBrowseNav.Page.SEARCH))
+        assertEquals(
+            ChannelBrowseNav.Retreat.BROWSE_CHANNELS,
+            ChannelBrowseNav.retreat(ChannelBrowseNav.Page.GUIDE, guideFromSearch = false),
+        )
+    }
+
+    @Test
     fun groupsPageRetreatDismissesBrowsing() {
         assertEquals(ChannelBrowseNav.Retreat.DISMISS, ChannelBrowseNav.retreat(ChannelBrowseNav.Page.GROUPS))
     }

@@ -153,7 +153,7 @@ class Scheduler(threading.Thread):
         fns = self._tick_fns()
         due = [t for t in TASK_ORDER if self._is_due(t, now)]
         if ('verify' in due and 'probe' in due and not self.last_run['verify']
-                and pending_channels(self.db)):
+                and pending_channels(self.db, self.cfg.channels.get('channels') or [])):
             due.remove('verify')
             due.insert(0, 'verify')
         changed = False

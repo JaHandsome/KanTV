@@ -259,8 +259,12 @@ def _apply_ddl_v11(conn):
         PRIMARY KEY(source_id, origin))""")
     conn.execute("""INSERT OR IGNORE INTO source_origins
                     SELECT id, origin, first_seen, last_seen FROM sources WHERE origin != ''""")
+    conn.execute("""DELETE FROM lineups WHERE source_id IN (
+                    SELECT id FROM sources WHERE channel_key='' AND status IN ('active','flaky','dead'))""")
+    conn.execute("""UPDATE sources SET status='candidate', quality_tier='unverified', media_verified_at=NULL
+                    WHERE channel_key='' AND status IN ('active','flaky','dead')""")
     conn.execute("""UPDATE sources SET quality_tier='pending' WHERE status IN ('active','flaky','dead')
-                    AND quality_tier IS NULL AND media_verified_at IS NULL""")
+                    AND channel_key!='' AND quality_tier IS NULL AND media_verified_at IS NULL""")
     conn.execute("""UPDATE sources SET dead_since=last_seen
                     WHERE status='dead' AND dead_since IS NULL""")
 

@@ -307,8 +307,9 @@ class Database(object):
                     "DELETE FROM sources WHERE channel_key = '' AND status IN "
                     "('blacklisted','candidate') AND last_seen < ?", (ocutoff,)).rowcount
             if c4 or c5:
-                conn.execute("""DELETE FROM meta WHERE key LIKE 'landing:%' AND NOT EXISTS (
-                    SELECT 1 FROM sources WHERE id=CAST(substr(meta.key,9) AS INTEGER))""")
+                conn.execute("""DELETE FROM meta
+                    WHERE (key GLOB 'landing:*' OR key GLOB 'verify_fail_streak:*') AND NOT EXISTS (
+                        SELECT 1 FROM sources WHERE id=CAST(substr(meta.key,instr(meta.key,':')+1) AS INTEGER))""")
             # v7/v8：客户端回流记录与协议级事件（旧库无该表 -> 跳过，不打断其余裁剪）
             c6 = 0
             if 'playback_reports' in tables:

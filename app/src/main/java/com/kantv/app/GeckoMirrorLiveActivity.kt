@@ -1776,21 +1776,21 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         override suspend fun loadEpg(refs: List<EpgChannelRef>) =
             DefaultEpgRepository.shared(this@GeckoMirrorLiveActivity).load(refs)
         override fun qualityBadge(channelId: String): String? =
-            searchHubRoutes.channelForInternal(channelId)?.let { hubBadgeLabel(it.routes) }
+            searchHubRoutes.hubBadgeLabel(channelId)
         override fun aliasTable() = searchAliasCache.current()
         override fun serverChannelId(channelId: String): String? =
             searchHubRoutes.serverChannelIdForInternal(channelId)
     }
 
     /** 打开搜索面板：锁住底层 GeckoView/镜像层焦点，杜绝按键穿透到网页。 */
-    private fun showBrowseSearch(fromGroups: Boolean = false) {
+    private fun showBrowseSearch(fromGroups: Boolean = false, restoreChannelId: String? = null) {
         menu?.dismiss()
         searchFromGroups = fromGroups
         clearBrowseOverlay()
         setUnderlyingSurfacesFocusable(false)
         browseRoot.bringToFront()
         browseScreen = ChannelBrowseNav.Page.SEARCH
-        searchPanel.show()
+        searchPanel.show(restoreChannelId)
     }
 
     /** 返回键落点：GROUPS 进搜索 → 回 GROUPS；菜单/搜索键进搜索 → 关浮层回网页画面。 */
@@ -1856,11 +1856,22 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     }
 
     private fun showBrowseGuide(channel: ChannelEntity) {
+        val fromSearch = browseScreen == ChannelBrowseNav.Page.SEARCH
         clearBrowseOverlay()
         setUnderlyingSurfacesFocusable(false)
         browseRoot.bringToFront()
         browseScreen = ChannelBrowseNav.Page.GUIDE
-        browsePanel.showGuide(channel)
+        browsePanel.showGuide(channel, fromSearch, ::retreatBrowse)
+    }
+
+    private fun retreatBrowse() {
+        when (browsePanel.retreat(browseScreen ?: return)) {
+            ChannelBrowseNav.Retreat.BROWSE_GROUPS -> showBrowseGroups()
+            ChannelBrowseNav.Retreat.BROWSE_CHANNELS -> showBrowseChannels(browsePanel.currentGroupTitle)
+            ChannelBrowseNav.Retreat.RETURN_TO_SEARCH -> showBrowseSearch(searchFromGroups, browsePanel.guideSearchChannelId)
+            ChannelBrowseNav.Retreat.DISMISS -> dismissChannelBrowse()
+            ChannelBrowseNav.Retreat.LEAVE_SEARCH -> dismissChannelSearch()
+        }
     }
 
     /**
@@ -1946,12 +1957,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             }
             ChannelBrowseNav.Decision.CONSUME -> return true
             ChannelBrowseNav.Decision.RETREAT -> {
-                when (ChannelBrowseNav.retreat(browseScreen ?: return true)) {
-                    ChannelBrowseNav.Retreat.BROWSE_GROUPS -> showBrowseGroups()
-                    ChannelBrowseNav.Retreat.BROWSE_CHANNELS -> showBrowseChannels(browsePanel.currentGroupTitle)
-                    ChannelBrowseNav.Retreat.DISMISS -> dismissChannelBrowse()
-                    ChannelBrowseNav.Retreat.LEAVE_SEARCH -> dismissChannelSearch()
-                }
+                retreatBrowse()
                 return true
             }
             ChannelBrowseNav.Decision.DISMISS -> {

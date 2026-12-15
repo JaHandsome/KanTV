@@ -11,7 +11,7 @@ from app.delivery import active_routes, media3_deliverable_route, pending_channe
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.urlkey import host
 from app.logutil import get_logger, redact_exc
-from app.net import NetBodyLimitError
+from app.net import NetBodyLimitError, NetClient
 from app.throughput import (THROUGHPUT_REALTIME_RATIO,
                             is_transport_reason, throughput_window_factor)
 
@@ -63,7 +63,8 @@ class HealthMonitor(object):
                     if not selected or depth == 3:
                         return False, int((time.monotonic() - t0) * 1000), '无可用变体'
                     limit = 393216
-                    st, data, ct, cur = _fetch_playlist(self.net, urljoin(cur, selected['uri']), ua)
+                    variant = NetClient.enc(urljoin(cur, selected['uri']))
+                    st, data, ct, cur = _fetch_playlist(self.net, variant, ua)
             latency = int((time.monotonic() - t0) * 1000)
             if data[:3] == b'FLV':
                 return True, latency, ''
@@ -110,7 +111,9 @@ class HealthMonitor(object):
             fail_streak = 0
             if status in ('flaky', 'dead') and ok_streak >= recover_at:
                 conn.execute(
-                    "UPDATE sources SET status='active', dead_since=NULL, dead_backoff_until=NULL, ok_streak=?, fail_streak=0 WHERE id=?",
+                    "UPDATE sources SET status='active', dead_since=NULL, dead_backoff_until=NULL, "
+                    "media_verified_at=CASE WHEN status='dead' THEN NULL ELSE media_verified_at END, "
+                    "ok_streak=?, fail_streak=0 WHERE id=?",
                     (ok_streak, sid))
                 conn.execute(
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
@@ -212,7 +215,8 @@ class HealthMonitor(object):
                     selected = best_variant(pl.decode('utf-8', 'ignore'))
                     if not selected:
                         return 0, None, None, None, 'master无变体'
-                    _, pl, _, cur = _fetch_playlist(self.net, urljoin(cur, selected['uri']), ua)
+                    variant = NetClient.enc(urljoin(cur, selected['uri']))
+                    _, pl, _, cur = _fetch_playlist(self.net, variant, ua)
                 if not pl.startswith(b'#EXTM3U') or b'#EXT-X-ENDLIST' in pl or b'#EXT-X-STREAM-INF' in pl:
                     return 0, None, None, None, '非直播'
                 extinf_ms, target_ms, uris = parse_media_playlist(pl.decode('utf-8', 'ignore'))
@@ -229,7 +233,7 @@ class HealthMonitor(object):
         last_err = ''
         ok = 0
         for uri, dur_ms in picked:
-            seg_url = urljoin(cur, uri)
+            seg_url = NetClient.enc(urljoin(cur, uri))
             if dur_ms is None:
                 dur_ms = target_ms
             # 耗时用单调钟。墙上时钟在这一跳里前跳会把 download_ms 撑大，
@@ -385,7 +389,7 @@ class HealthMonitor(object):
         channels = self.cfg.channels.get('channels') or []
         window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
         grouped, overflow, hosts, slow = {}, {}, {}, []
-        preserve = pending_channels(self.db)
+        preserve = pending_channels(self.db, channels)
         for row in active_routes(self.db, channels, window):
             if row['quality_tier'] in ('rejected', 'pending', 'slow'):
                 continue

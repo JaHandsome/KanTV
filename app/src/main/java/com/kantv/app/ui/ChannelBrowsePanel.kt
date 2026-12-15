@@ -82,6 +82,13 @@ class ChannelBrowsePanel(
     val currentGroupTitle: String?
         get() = selectedGroupTitle
 
+    /** 仅在搜索结果打开的节目单中保留焦点落点。 */
+    var guideSearchChannelId: String? = null
+        private set
+
+    fun retreat(page: ChannelBrowseNav.Page) =
+        ChannelBrowseNav.retreat(page, guideFromSearch = guideSearchChannelId != null)
+
     /**
      * GROUPS 页。[resetGroupMemory] 由宿主按"进入本页前的屏幕"传入：
      * 从 CHANNELS/GUIDE 回退进来时保留组记忆，从其他页进来时清零。
@@ -270,8 +277,9 @@ class ChannelBrowsePanel(
     }
 
     /** GUIDE 页：底部浮窗节目表（EPG 异步填充，换页/重复进入按代际作废）。 */
-    fun showGuide(channel: ChannelEntity) {
-        guideChannelId = channel.id
+    fun showGuide(channel: ChannelEntity, fromSearch: Boolean, onBack: () -> Unit) {
+        guideSearchChannelId = if (fromSearch) channel.id else null
+        if (!fromSearch) guideChannelId = channel.id
         val generation = ++guideGeneration
         showingGuide = true
         val panel = ui.playbackPanel("${channel.name} · 节目表", root)
@@ -282,7 +290,7 @@ class ChannelBrowsePanel(
         panel.addView(message)
         val programmes = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         panel.addView(programmes)
-        panel.addView(ui.tvButton("返回频道") { host.showGroupChannels(selectedGroupTitle) })
+        panel.addView(ui.tvButton(if (fromSearch) "返回搜索" else "返回频道", action = onBack))
         panel.post { live.requestFocus() }
         scope.launch {
             val guide = host.loadEpg(host.channels().map { it.toEpgChannelRef() })
@@ -358,6 +366,7 @@ class ChannelBrowsePanel(
     /** 宿主 clearOverlay 时调用：断开垂直焦点链并作废未完成的 GUIDE EPG 填充。 */
     fun onHidden() {
         showingGuide = false
+        guideSearchChannelId = null
         channelList = null
         pendingChannelPosition = null
         focusLayoutListenerArmed = false

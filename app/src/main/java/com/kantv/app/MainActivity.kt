@@ -590,14 +590,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleBack(): Boolean {
-        // 浏览页回退链委托给纯状态机：CHANNELS→GROUPS，GUIDE→所选组频道，GROUPS→回全屏。
-        when (val retreat = screen.browsePage()?.let { ChannelBrowseNav.retreat(it) }) {
+        when (screen.browsePage()?.let { browsePanel.retreat(it) }) {
             ChannelBrowseNav.Retreat.BROWSE_GROUPS -> {
                 showChannelGroups()
                 return true
             }
             ChannelBrowseNav.Retreat.BROWSE_CHANNELS -> {
                 showGroupChannels(browsePanel.currentGroupTitle)
+                return true
+            }
+            ChannelBrowseNav.Retreat.RETURN_TO_SEARCH -> {
+                showSearch(searchOrigin, browsePanel.guideSearchChannelId)
                 return true
             }
             ChannelBrowseNav.Retreat.DISMISS -> {
@@ -1097,17 +1100,17 @@ class MainActivity : AppCompatActivity() {
         override fun dismissSearch() = leaveSearch()
         override suspend fun loadEpg(refs: List<EpgChannelRef>) = epgRepository.load(refs)
         override fun qualityBadge(channelId: String): String? =
-            hubRoutes.channelForInternal(channelId)?.let { hubBadgeLabel(it.routes) }
+            hubRoutes.hubBadgeLabel(channelId)
         override fun aliasTable() = hubAliasCache.current()
         override fun serverChannelId(channelId: String): String? =
             hubRoutes.serverChannelIdForInternal(channelId)
     }
 
-    private fun showSearch(origin: Screen) {
+    private fun showSearch(origin: Screen, restoreChannelId: String? = null) {
         clearOverlay()
         searchOrigin = origin
         screen = Screen.SEARCH
-        searchPanel.show()
+        searchPanel.show(restoreChannelId)
     }
 
     /** 返回键：从搜索回到来源页（GROUPS 进则回 GROUPS，菜单/全屏进则回全屏）。 */
@@ -1233,9 +1236,10 @@ class MainActivity : AppCompatActivity() {
     private fun showGuide() = showChannelGroups()
 
     private fun showChannelGuide(channel: ChannelEntity) {
+        val fromSearch = screen == Screen.SEARCH
         clearOverlay()
         screen = Screen.GUIDE
-        browsePanel.showGuide(channel)
+        browsePanel.showGuide(channel, fromSearch) { handleBack() }
     }
 
     private fun showSettingsResult(message: String, origin: Screen = Screen.SETTINGS) {

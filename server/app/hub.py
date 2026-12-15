@@ -139,7 +139,7 @@ class Hub(object):
     def channel_ids(self):
         """服务端权威 channel_id 集合（= channels.json 的 channels 目标键，简体）。"""
         with self.cfg.lock:
-            return [str(k) for k in (self.cfg.channels.get('channels') or [])]
+            return [str(k) for k in (self.cfg.channels.get('channels') or []) if k]
 
     def alias_table(self):
         """别名表 name -> channel_id（契约 §1.1 的 1/2/3 步**预展开**）。
@@ -419,7 +419,7 @@ class Hub(object):
         return False
 
     def _subscription_snapshot(self, caps_set, seq, generated):
-        if migration_waiting(self.db, self.cfg.channels.get('channels')):
+        if migration_waiting(self.db, self.channel_ids()):
             return None
         return self.encode(self._build_subscription(caps_set, seq, generated))
 

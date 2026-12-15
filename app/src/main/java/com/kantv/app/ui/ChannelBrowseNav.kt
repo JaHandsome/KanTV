@@ -42,7 +42,7 @@ object ChannelBrowseNav {
     }
 
     /** 页回退链的落点。 */
-    enum class Retreat { BROWSE_GROUPS, BROWSE_CHANNELS, DISMISS, LEAVE_SEARCH }
+    enum class Retreat { BROWSE_GROUPS, BROWSE_CHANNELS, RETURN_TO_SEARCH, DISMISS, LEAVE_SEARCH }
 
     /** 打开浏览的落点：当前频道存在 → 其所在组的 CHANNELS；否则 → GROUPS。 */
     sealed interface Landing {
@@ -99,11 +99,11 @@ object ChannelBrowseNav {
         }
     }
 
-    /** 页回退链：CHANNELS→GROUPS；GUIDE→所选组的 CHANNELS；GROUPS→离开浏览。 */
-    fun retreat(page: Page): Retreat = when (page) {
+    /** 节目单退回打开它的搜索结果或频道列表，其余页面按原层级回退。 */
+    fun retreat(page: Page, guideFromSearch: Boolean = false): Retreat = when (page) {
         Page.GROUPS -> Retreat.DISMISS
         Page.CHANNELS -> Retreat.BROWSE_GROUPS
-        Page.GUIDE -> Retreat.BROWSE_CHANNELS
+        Page.GUIDE -> if (guideFromSearch) Retreat.RETURN_TO_SEARCH else Retreat.BROWSE_CHANNELS
         // 搜索页由宿主决定回到哪个来源页（GROUPS 或全屏）。
         Page.SEARCH -> Retreat.LEAVE_SEARCH
     }

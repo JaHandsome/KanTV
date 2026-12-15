@@ -48,7 +48,7 @@ class OutputBuilder(object):
         render_txt/render_m3u 调用方默认只传 ('direct',) —— DRM 源物理隔离在 live.txt 外。
         """
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
-        channels = self.cfg.channels.get('channels') or []
+        channels = [key for key in (self.cfg.channels.get('channels') or []) if key]
         groups = self.cfg.channels.get('channel_groups') or {}
         marks = ','.join('?' * len(profiles))
 
@@ -58,7 +58,7 @@ class OutputBuilder(object):
         # 先看全部 profile 的 lineups，才能分辨「名额被其它画像占满」和「本来就没排满」。
         rows = self.db.query(
             'SELECT l.channel_key AS k, s.url AS url, s.profile AS profile '
-            'FROM lineups l JOIN sources s ON s.id = l.source_id '
+            'FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'ORDER BY l.channel_key, l.rank')
         for r in rows:
@@ -292,7 +292,7 @@ class OutputBuilder(object):
         追加第 4 件套 live.media3.json（全部可投递线路，含元数据，原子写）。
         """
         # Hub derives seq from artifact mtimes. Even an empty first write advances it.
-        if migration_waiting(self.db, self.cfg.channels.get('channels')):
+        if migration_waiting(self.db, self.cfg.channels.get('channels') or []):
             log.info('迁移复验中，保留原有订阅产物')
             return {'channels': 0, 'files': [], 'built_at': None}
         items = self._collect_items()

@@ -738,7 +738,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     if not segs:
         return {'alive': False, 'why': '媒体列表无分片'}
     out = dict(alive=True, container='hls', kid='', **_hls_key_facts(kv['keys'][-1]))
-    durations, _, _ = parse_media_playlist(text)
+    durations, target_ms, _ = parse_media_playlist(text)
     size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
     probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
     init = None
@@ -768,7 +768,8 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
             data, elapsed, first, final = _sample(net, uri, ua, size, deadline)
-            measurement = _measurement(idx, uri, data, durations[idx], elapsed, first, final)
+            duration = durations[idx] if durations[idx] is not None else target_ms
+            measurement = _measurement(idx, uri, data, duration, elapsed, first, final)
             if aes:
                 cipher = data
                 if len(data) % 16:
@@ -1254,19 +1255,22 @@ class Verifier(object):
         ok_tail = (container, encryption, drm, keyformat, kid, caps_json, verdict_reason or None)
 
         sid = source['id']
+        retry_key = f'verify_fail_streak:{sid}'
         if verdict != 'ok' and _src('status') == 'active':
             why = (result.get('why') or '').rsplit(':', 1)[-1]
             if verdict_reason == 'incomplete_samples' or (verdict == 'fail' and (
                     is_transport_reason(why) or retryable_status(result.get('code')))):
-                streak = int(_src('fail_streak') or 0) + 1
+                # Playlist liveness resets sources.fail_streak independently of media quality.
+                saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
+                streak = int(saved[0] if saved and saved[0] else 0) + 1
                 if streak < 2:
-                    # Retain once on transient jitter; persistent broken audio/window demotes on retry.
-                    conn.execute(
-                        'UPDATE sources SET media_verified_at=NULL, fail_streak=? WHERE id=?',
-                        (streak, sid))
+                    conn.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
+                    conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
+                                 (retry_key, str(streak)))
                     return verdict
             conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
+        conn.execute('DELETE FROM meta WHERE key=?', (retry_key,))
         if alive:
             label = quality_label_for(result.get('width'), result.get('height'))
             host = result.get('host') or urlkey.host(source['url'])
@@ -1409,27 +1413,33 @@ class Verifier(object):
 
     def _active_reverify(self):
         settings = self.cfg.settings
+        targets = self.cfg.channels.get('channels') or []
+        channels = tuple(dict.fromkeys(k for k in targets if k))
+        if not channels:
+            return []
+        marks = ','.join('?' * len(channels))
         cutoff = iso_plus_hours(-int(settings.get('active_reverify_hours', 12)))
         quota = max(0, int(settings.get('active_reverify_per_round', 30)))
-        pending = pending_channels(self.db)
+        pending = pending_channels(self.db, channels)
         if pending:
-            primary = self.db.query_one("""
+            primary = self.db.query_one(f"""
                 SELECT COUNT(*) AS n FROM lineups l JOIN sources s ON s.id=l.source_id
-                WHERE l.rank=0 AND s.status='active' AND l.channel_key=s.channel_key""")['n']
+                WHERE l.rank=0 AND s.status='active' AND l.channel_key=s.channel_key
+                  AND s.channel_key IN ({marks})""", channels)['n']
             quota = max(quota, int(settings['limits']['verify_batch']), primary, len(pending))
-        return self.db.query("""
+        return self.db.query(f"""
             WITH due AS (
                 SELECT s.id, l.rank, ROW_NUMBER() OVER (
                     PARTITION BY s.channel_key, l.rank
                     ORDER BY s.media_verified_at, s.score DESC, s.id) AS turn
                 FROM sources s LEFT JOIN lineups l
                   ON s.id=l.source_id AND l.channel_key=s.channel_key
-                WHERE s.status='active' AND s.channel_key!=''
+                WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
                   AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
             ORDER BY (due.rank IS NULL), due.rank, due.turn, s.media_verified_at,
-                     s.score DESC, s.id LIMIT ?""", (cutoff, quota))
+                     s.score DESC, s.id LIMIT ?""", channels + (cutoff, quota))
 
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。

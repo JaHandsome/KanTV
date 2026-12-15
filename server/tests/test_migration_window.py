@@ -9,6 +9,7 @@ from unittest.mock import patch
 from app import main, schema, urlkey
 from app.builder import OutputBuilder
 from app.db import Database, utcnow
+from app.delivery import active_routes, collect_deliverable_lines, migration_waiting, pending_channels
 from app.health import HealthMonitor
 from app.hub import Hub
 from app.scheduler import Scheduler
@@ -116,6 +117,71 @@ class TestMigrationWindow(unittest.TestCase):
         self.db.execute("UPDATE sources SET status='candidate'")
         self.db.migrate()
         self.assertEqual(Hub(self.cfg, self.db).subscription_response('hls-ts')[0], 200)
+
+    def test_seeds_and_removed_channels_cannot_hold_migration_open_after_rejection(self):
+        targets = self.cfg.channels['channels'] = ['CCTV1']
+        self.cfg.settings['active_reverify_per_round'] = 1
+        self.cfg.settings['limits']['verify_batch'] = 2
+        self.db.execute("UPDATE sources SET status='candidate' WHERE id IN (2,3)")
+        for sid, status in enumerate(('active', 'flaky', 'dead'), 4):
+            self.db.execute("UPDATE sources SET channel_key='',origin='seed',status=? WHERE id=?",
+                            (status, sid))
+        self.db.execute("UPDATE sources SET channel_key='J2',score=999 WHERE id >= 7")
+        self.db.execute('UPDATE lineups SET channel_key=(SELECT channel_key FROM sources WHERE id=source_id)')
+        self.db.migrate()
+        self.assertEqual(self.db.get_meta('schema_version'), '11')
+        self.assertEqual(self.db.query("SELECT status,quality_tier,media_verified_at FROM sources WHERE channel_key=''"),
+                         [dict(status='candidate', quality_tier='unverified', media_verified_at=None)] * 3)
+        self.assertFalse(self.db.query('SELECT 1 FROM lineups WHERE source_id BETWEEN 4 AND 6'))
+        verifier = Verifier(self.cfg, self.db, None)
+        hub = Hub(self.cfg, self.db)
+        self.assertEqual(pending_channels(self.db, targets), {'CCTV1'})
+        self.assertEqual(hub.subscription_response('hls-ts')[0], 503)
+        first, = verifier._active_reverify()
+        self.assertEqual(first['id'], 1)
+        rejected = dict(HD_MEDIA, alive=True, av='video', has_audio=False)
+        self.assertEqual(verifier.record(first, rejected, 1), 'abnormal')
+        self.assertEqual(pending_channels(self.db), {'J2'})
+        self.assertEqual(pending_channels(self.db, targets), set())
+        self.assertFalse(migration_waiting(self.db, targets))
+        self.assertEqual(hub.subscription_response('hls-ts')[0], 200)
+        self.assertTrue(OutputBuilder(self.cfg, self.db).build()['files'])
+        self.assertEqual(verifier._active_reverify(), [])
+        self.db.execute("UPDATE sources SET status='active',quality_tier='qualified' WHERE id IN (2,3)")
+        self.assertEqual([r['id'] for r in verifier._active_reverify()], [2])
+
+    def test_existing_v11_scopes_pending_and_delivery_to_nonempty_targets(self):
+        self.db.migrate()
+        self.db.execute("UPDATE sources SET channel_key='' WHERE id=1")
+        self.db.execute("UPDATE lineups SET channel_key='' WHERE source_id=1")
+        self.assertEqual(pending_channels(self.db), set(self.keys))
+        self.db.execute("UPDATE sources SET quality_tier='qualified'")
+        verifier = Verifier(self.cfg, self.db, None)
+        for targets in ([], set(), [''], ['CCTV2', '']):
+            with self.subTest(targets=targets):
+                self.cfg.channels['channels'] = targets
+                expected = {'CCTV2'} if 'CCTV2' in targets else set()
+                self.assertEqual({r['channel_key'] for r in active_routes(self.db, targets)}, expected)
+                self.assertEqual(set(collect_deliverable_lines(self.db, targets, 3)), expected)
+                self.assertEqual({i['name'] for i in OutputBuilder(self.cfg, self.db)._collect_items()}, expected)
+                self.assertEqual(set(Hub(self.cfg, self.db).channel_ids()), expected)
+                self.assertEqual({r['channel_key'] for r in verifier._active_reverify()}, expected)
+        self.db.execute("UPDATE sources SET quality_tier='pending'")
+        self.assertEqual(pending_channels(self.db, []), set())
+        self.assertEqual(pending_channels(self.db, set()), set())
+        self.assertFalse(migration_waiting(self.db, ['']))
+
+    def test_removed_primaries_do_not_expand_quota_or_reorder_startup_tasks(self):
+        self.cfg.channels['channels'] = ['CCTV1']
+        self.cfg.settings['active_reverify_per_round'] = 1
+        self.cfg.settings['limits']['verify_batch'] = 1
+        scheduler = Scheduler(self.cfg.root, cfg=self.cfg)
+        self.addCleanup(scheduler.db.close)
+        self.assertEqual([r['id'] for r in scheduler.verifier._active_reverify()], [1])
+        self.db.execute("UPDATE sources SET status='candidate' WHERE channel_key='CCTV1'")
+        with patch.object(self.cfg, 'reload'), patch.object(scheduler, '_run_task', return_value=False) as run:
+            scheduler.tick()
+        self.assertEqual([call.args[0] for call in run.call_args_list[:2]], ['probe', 'verify'])
 
     def test_unranked_sources_also_rotate_by_channel(self):
         self.db.migrate()
