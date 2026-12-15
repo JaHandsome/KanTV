@@ -51,3 +51,8 @@ def make_config():
     config = Config(temporary_root.name)
     config._offline_temporary_root = temporary_root
     return config
+
+
+# A measured success for tests isolating DRM, transaction or retry semantics.
+HD_MEDIA = dict(width=1920, height=1080, bitrate_kbps=3200, has_audio=True, has_video=True,
+                video_codec='H.264', audio_codec='AAC', fps=25, ratio=0.2)

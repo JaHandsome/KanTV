@@ -1,6 +1,7 @@
 package com.kantv.app.catalog
 
 import com.kantv.app.BuildConfig
+import com.kantv.app.playback.PlaybackActivityFlag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -59,7 +60,7 @@ class HubSubscriptionCoordinator(
 ) {
     suspend fun refresh(
         force: Boolean = false,
-        playbackActive: () -> Boolean = { false },
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
     ): HubRefreshOutcome = withContext(Dispatchers.IO) {
         val prefetched = store.mutate {
@@ -67,7 +68,7 @@ class HubSubscriptionCoordinator(
             if (!HubRefreshPolicy.shouldRefresh(state, nowMs, force)) {
                 // 未到点不访问网络，但停播后的待应用订阅已经在本地，直接补上。
                 val outcome = if (HubRefreshPolicy.shouldApplyPending(state, playbackActive())) {
-                    applyDeferredUnlocked(nowMs) ?: HubRefreshOutcome.Skipped("NOT_DUE")
+                    applyDeferredUnlocked(nowMs, playbackActive) ?: HubRefreshOutcome.Skipped("NOT_DUE")
                 } else {
                     HubRefreshOutcome.Skipped("NOT_DUE")
                 }
@@ -101,7 +102,7 @@ class HubSubscriptionCoordinator(
                         // 304 / 失败都不带新正文。若播放已停、缓存里仍有未应用订阅，
                         // 这次响应不能把目录留在更旧的已应用版本上。
                         if (HubRefreshPolicy.shouldApplyPending(store.state(), playbackActive())) {
-                            applyDeferredUnlocked(nowMs) ?: kept
+                            applyDeferredUnlocked(nowMs, playbackActive) ?: kept
                         } else {
                             kept
                         }
@@ -109,7 +110,7 @@ class HubSubscriptionCoordinator(
                     HubApplyAction.APPLY -> apply(decision, nowMs, countCatalog = true)
                     HubApplyAction.DEFER_UNTIL_PLAYBACK_STOPPED -> {
                         val deferred = apply(decision, nowMs, countCatalog = false)
-                        if (playbackActive()) deferred else applyDeferredUnlocked(nowMs) ?: deferred
+                        if (playbackActive()) deferred else applyDeferredUnlocked(nowMs, playbackActive) ?: deferred
                     }
                 }
             }
@@ -120,21 +121,26 @@ class HubSubscriptionCoordinator(
      * 播放停止后补应用：把已缓存但尚未生效的订阅落到目录。
      * 无待应用内容时返回 null。
      */
-    suspend fun applyDeferredIfAny(nowMs: Long = System.currentTimeMillis()): HubRefreshOutcome? = withContext(Dispatchers.IO) {
-        store.mutate { applyDeferredUnlocked(nowMs) }
+    suspend fun applyDeferredIfAny(
+        nowMs: Long = System.currentTimeMillis(),
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+    ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
+        store.mutate { applyDeferredUnlocked(nowMs, playbackActive) }
     }
 
-    private suspend fun applyDeferredUnlocked(nowMs: Long): HubRefreshOutcome? {
+    private suspend fun applyDeferredUnlocked(nowMs: Long, playbackActive: () -> Boolean): HubRefreshOutcome? {
+        if (playbackActive()) return null
         val state = store.state()
-        val payload = state.payload ?: return null
-        // seq 只跟产物 mtime。播放中缓存的新正文可能 seq 不变、ETag 已变，仍须补应用。
-        if (!state.hasPendingApply) return null
+        if (nowMs < state.lastAttemptAtMs) return null
+        val payload = state.pendingPayload ?: return null
         val parsed = HubSubscriptionParser.parse(payload) as? HubParseOutcome.Parsed ?: return null
         if (parsed.subscription.hubSchema > supportedSchema) {
             onProtocolNote(schemaUnsupportedNotice(parsed.subscription.hubSchema))
             store.recordFailure(HubSubscriptionStatus.SCHEMA_UNSUPPORTED, nowMs)
             return HubRefreshOutcome.SchemaUnsupported(parsed.subscription.hubSchema)
         }
+        // 等待锁或解析大订阅期间，另一宿主可能已开始播放。
+        if (playbackActive()) return null
         return applyDecision(
             parsed.subscription,
             payload,

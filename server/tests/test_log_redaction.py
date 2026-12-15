@@ -220,12 +220,13 @@ class TestRedactUrl(unittest.TestCase):
             "Found - Redirection to url '%s' is not allowed" % secret_url,
             None, None)
         safe = redact_exc(err)
-        self.assertIn('http://cdn.example/live.m3u8', safe)
+        self.assertNotIn('cdn.example', safe)
+        self.assertIn('<redacted-url>', safe)
         self.assertNotIn(SECRET, safe)
         self.assertNotIn('token=', safe)
         self.assertNotIn('?', safe)
         stream = redact_exc("probe failed\r\nrtmp://edge.example/live?sign=%s" % SECRET)
-        self.assertEqual(stream, 'probe failed  rtmp://edge.example/live')
+        self.assertEqual(stream, 'probe failed  <redacted-url>')
         self.assertNotIn('\n', redact_exc('a\nb'))
         self.assertNotIn(SECRET, stream)
 

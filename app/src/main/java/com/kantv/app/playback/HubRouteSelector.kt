@@ -4,6 +4,7 @@ import com.kantv.app.catalog.HubCaps
 import com.kantv.app.catalog.HubChannel
 import com.kantv.app.catalog.HubClearKey
 import com.kantv.app.catalog.HubRoute
+import com.kantv.app.catalog.HubRouteMedia
 import com.kantv.app.catalog.HubRouteType
 
 /** 契约 §3.1 表格里「期望客户端引擎」的两类落点。 */
@@ -36,6 +37,7 @@ data class HubRoutePlan(
     /** [SourceQuality.NONE] when the server declared no usable label; never inferred locally. */
     val qualityRank: Int,
     val score: Int,
+    val media: HubRouteMedia? = null,
 ) {
     val requiresClearKey: Boolean get() = route == HubRouteType.DASH_CLEARKEY
 
@@ -111,6 +113,7 @@ object HubRouteSelector {
         quality = route.quality,
         qualityRank = SourceQuality.parse(route.quality),
         score = route.score,
+        media = route.media,
     )
 
     /**

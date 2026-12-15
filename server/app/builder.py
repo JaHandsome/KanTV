@@ -59,7 +59,7 @@ class OutputBuilder(object):
         rows = self.db.query(
             'SELECT l.channel_key AS k, s.url AS url, s.profile AS profile '
             'FROM lineups l JOIN sources s ON s.id = l.source_id '
-            "WHERE s.status='active' AND s.av LIKE 'video%%' "
+            "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'ORDER BY l.channel_key, l.rank')
         for r in rows:
             if r['profile'] in allowed:
@@ -84,7 +84,7 @@ class OutputBuilder(object):
             key_marks = ','.join('?' * len(short))
             rows = self.db.query(
                 'SELECT channel_key, url FROM sources WHERE channel_key IN (%s) '
-                "AND status='active' AND av LIKE 'video%%' AND profile IN (%s) "
+                "AND status='active' AND av LIKE 'video%%' AND COALESCE(quality_tier,'') NOT IN ('pending','slow','rejected') AND profile IN (%s) "
                 'ORDER BY channel_key, score DESC, id ASC' % (key_marks, marks),
                 tuple(short) + tuple(profiles))
             grouped = {}

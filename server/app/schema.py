@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 迁移 DDL 与迁移钩子（schema v1..v10 的唯一事实来源）。
+"""sqlite 迁移 DDL 与迁移钩子（schema v1..v11 的唯一事实来源）。
 
 url_key 计算统一调用 app.urlkey。
 """
@@ -10,7 +10,7 @@ from app.logutil import get_logger
 
 log = get_logger('schema')
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # v2（P1）：失败候选退避截止时间 + status/channel_key 复合索引（探活查询走索引）
 DDL_V2 = [
@@ -240,6 +240,30 @@ def _apply_ddl_v10(conn):
         if not _column_exists(conn, 'sources', col):
             conn.execute(stmt)
     conn.execute('UPDATE sources SET base_score=score WHERE base_score IS NULL')
+
+_V11_COLUMNS = {
+    'width': 'INTEGER', 'height': 'INTEGER', 'fps': 'REAL', 'bitrate_kbps': 'INTEGER',
+    'video_codec': 'TEXT', 'audio_codec': 'TEXT', 'has_audio': 'INTEGER',
+    'quality_label': 'TEXT', 'quality_tier': 'TEXT', 'ttfb_ms': 'INTEGER',
+    'media_verified_at': 'TEXT', 'dead_since': 'TEXT', 'dead_backoff_until': 'TEXT',
+}
+
+
+def _apply_ddl_v11(conn):
+    for name, datatype in _V11_COLUMNS.items():
+        if not _column_exists(conn, 'sources', name):
+            conn.execute(f'ALTER TABLE sources ADD COLUMN {name} {datatype}')
+    conn.execute("""CREATE TABLE IF NOT EXISTS source_origins (
+        source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        origin TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+        PRIMARY KEY(source_id, origin))""")
+    conn.execute("""INSERT OR IGNORE INTO source_origins
+                    SELECT id, origin, first_seen, last_seen FROM sources WHERE origin != ''""")
+    conn.execute("""UPDATE sources SET quality_tier='pending' WHERE status IN ('active','flaky','dead')
+                    AND quality_tier IS NULL AND media_verified_at IS NULL""")
+    conn.execute("""UPDATE sources SET dead_since=last_seen
+                    WHERE status='dead' AND dead_since IS NULL""")
+
 
 # v9（枢纽：回流「画面冻结」字段组，HUB_CONTRACT_CHANGELOG 2026-09-18「两端冻结」）：
 #   playback_reports 加 7 列，**全部 ADD COLUMN、无回填**。

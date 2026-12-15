@@ -16,9 +16,7 @@ import org.junit.Test
  * card as the best one and put it first, so the viewer met a dead source on every open. Quality is now
  * whatever the payload says and nothing else.
  *
- * **The upstream's written order is deliberately not preserved anywhere in the client** — the payload is
- * sorted by `score` when it is parsed and by `quality` when the list is read. That is why a source must
- * never be identified to a publisher by its position; see docs/source-audit-2026-09-15.md §6.
+ * Hub candidates keep descending score order, including the server order within each tie.
  */
 class CatalogSourceOrderingTest {
     private fun request(uri: String, quality: Int = SourceQuality.NONE) = PlaybackRequest(

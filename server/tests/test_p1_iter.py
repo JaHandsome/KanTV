@@ -30,6 +30,7 @@ if ROOT not in sys.path:
 from app import __version__                       # noqa: E402
 import app.logutil as logutil                     # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
+from offline_fixtures import HD_MEDIA
 from app.config import Config                     # noqa: E402
 from app.db import Database, iso_plus_hours, utcnow  # noqa: E402
 from app.health import HealthMonitor              # noqa: E402
@@ -246,7 +247,7 @@ class TestFailBackoff(unittest.TestCase):
         self.db.execute('UPDATE sources SET fail_streak=3, backoff_until=? WHERE id=?',
                         (iso_plus_hours(72), sid))
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)',
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
                             'note': 'video', 'type': 'HLS'}, 100)
         cur = self.db.query_one('SELECT status, backoff_until, fail_streak FROM sources WHERE id=?',
                                 (sid,))
@@ -346,7 +347,7 @@ class TestProbeAliveHtmlSniff(unittest.TestCase):
         self.assertTrue(alive)
 
     def test_m3u8_header_still_alive(self):
-        net = LiveNet({'http://x/e': (200, b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n',
+        net = LiveNet({'http://x/e': (200, b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\ns.ts\n',
                                       'application/vnd.apple.mpegurl')})
         self.m.net = net
         alive, _lat, _r = self.m.probe_alive('http://x/e')
@@ -549,7 +550,7 @@ class TestProbeFetchLimitWiring(unittest.TestCase):
         Verifier(self.cfg, self.db, net).run()
         fetched = dict(net.fetched)
         self.assertEqual(fetched.get('http://x/live.m3u8'), 12345)
-        self.assertEqual(fetched.get('http://x/seg.ts'), 12345)
+        self.assertEqual(fetched.get('http://x/seg.ts'), self.cfg.settings['health']['throughput_max_bytes'])
 
     def test_sniff_segment_respects_limit_param(self):
         from app.verifier import sniff_segment

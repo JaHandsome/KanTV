@@ -21,6 +21,7 @@ builder/hub 各自只做输出投影；`parse_clearkey` / `deliverable_container
 import json
 
 from app.db import DELIVERABLE_PROFILES, infer_container_from_url
+from app.throughput import THROUGHPUT_FAIL_RATIO
 
 # route 枚举与 caps 枚举 v1 为**同一封闭集合**（契约 §3.1 / §5.1 逐字一致）。
 # 任何新增必须两端同步（视为破坏性变更，记 HUB_CONTRACT_CHANGELOG）。
@@ -51,7 +52,10 @@ _LINE_COLS = (('url', 'url'), ('url_key', 'url_key'), ('container', 'container')
               ('encryption', 'encryption'), ('drm', 'drm'),
               ('keyformat', 'keyformat'), ('kid', 'kid'), ('drm_key', 'drm_key'),
               ('score', 'score'), ('last_verified', 'verified_at'),
-              ('profile', 'profile'))
+              ('profile', 'profile'), ('width', 'width'), ('height', 'height'),
+              ('fps', 'fps'), ('bitrate_kbps', 'bitrate_kbps'), ('video_codec', 'video_codec'),
+              ('has_audio', 'has_audio'), ('quality_label', 'quality_label'),
+              ('media_verified_at', 'media_verified_at'))
 
 
 def _fields(prefix=''):
@@ -172,7 +176,7 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
     for r in db.query(
             'SELECT l.channel_key AS k, l.rank AS rank, ' + _fields('s.') +
             ' FROM lineups l JOIN sources s ON s.id = l.source_id '
-            "WHERE s.status='active' AND s.av LIKE 'video%%' "
+            "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % marks,
             tuple(profiles)):
         if media3_deliverable_route(r.get('container'), r.get('encryption'),
@@ -198,7 +202,7 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
         cands = db.query(
             'SELECT channel_key AS k, ' + _fields('') +
             ' FROM sources WHERE channel_key IN (%s) AND '
-            "status='active' AND av LIKE 'video%%' AND profile IN (%s) "
+            "status='active' AND av LIKE 'video%%' AND COALESCE(quality_tier,'') NOT IN ('pending','slow','rejected') AND profile IN (%s) "
             'ORDER BY channel_key, score DESC, id ASC' % (key_marks, marks),
             tuple(short) + tuple(profiles))
         by_key = {}
@@ -236,3 +240,32 @@ def parse_clearkey(drm_key):
 def deliverable_container(container, url):
     """container 为 NULL/空时按 URL 后缀兜底推断（两端投影共用，绝不留空 container）。"""
     return container or infer_container_from_url(url)
+
+
+def active_routes(db, channels=None, window=0):
+    """Narrow rows for ranking. Filter routes before any per-channel limit."""
+    params = tuple(dict.fromkeys(channels)) if channels is not None else ()
+    if channels is not None and not params:
+        return
+    restriction = " AND channel_key IN (" + ','.join('?' * len(params)) + ")" if params else ''
+    samples = ''
+    if window:
+        samples = """, (SELECT group_concat(value) FROM (
+            SELECT CASE WHEN ok=0 THEN %f ELSE ratio END AS value
+            FROM throughput_checks t WHERE t.source_id=s.id
+            ORDER BY ts DESC, id DESC LIMIT %d)) AS samples""" % (THROUGHPUT_FAIL_RATIO, max(1, int(window)))
+    rows = db.query("""
+        SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,
+               width, height, fps, bitrate_kbps, quality_label, quality_tier, media_verified_at,
+               (SELECT rank FROM lineups l WHERE l.source_id=s.id AND l.channel_key=s.channel_key) AS rank,
+               (SELECT value FROM meta WHERE key='landing:' || s.id) AS landing
+        """ + samples + """
+        FROM sources s WHERE status='active' AND av LIKE 'video%' AND channel_key != ''
+        """ + restriction + ' ORDER BY channel_key, score DESC, id ASC', params)
+    for row in rows:
+        if row['profile'] not in DELIVERABLE_PROFILES:
+            continue
+        if not media3_deliverable_route(row['container'], row['encryption'], row['drm'], row['url']):
+            continue
+        row['ratios'] = [float(x) for x in (row.pop('samples', '') or '').split(',') if x]
+        yield row

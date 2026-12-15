@@ -2,8 +2,8 @@
 """Read-only DASH addressing probe for a user-supplied local playlist.
 
 Run from the configured server root: python3 tools/nas_probe_real.py <playlist.m3u> --channel <name>
-This diagnostic may emit real media URLs and redirect information. Keep its output
-private; never commit, attach to public issues, or run against an unapproved instance.
+Output is limited to numeric observations and status flags, in the order requested.
+Never run against an unapproved instance.
 It does not contain an SSH target, deploy files, or write the database.
 """
 import argparse
@@ -28,6 +28,8 @@ from app.config import Config          # noqa: E402
 from app.net import NetClient          # noqa: E402
 from app.parser import ChannelParser   # noqa: E402
 from app import verifier               # noqa: E402
+
+from app.manifests import direct_baseurl
 
 ET = verifier.ET
 
@@ -174,15 +176,14 @@ def report_one(cfg, p, net, entry, kodiprop, probe_limit):
     out['redirect_trace'] = trace_redirects(net, url)
     fin = out['redirect_trace'].get('final_url') or url
     out['final_has_query'] = ('?' in fin)
-    out['final_query'] = urlsplit(fin).query[:80]
 
     # 2) 真实 probe_dash 路径（包装 fetch_ex 记录每一步）
     calls = []
     orig = net.fetch_ex
 
-    def logged(u, ua=None, limit=None, timeout=None):
+    def logged(u, ua=None, limit=None, timeout=None, **kwargs):
         try:
-            st, body, ct, f = orig(u, ua=ua, limit=limit, timeout=timeout)
+            st, body, ct, f = orig(u, ua=ua, limit=limit, timeout=timeout, **kwargs)
             calls.append({'url': u, 'status': st, 'bytes': len(body), 'final': f,
                           'final_has_query': ('?' in (f or ''))})
             return st, body, ct, f
@@ -222,13 +223,13 @@ def report_one(cfg, p, net, entry, kodiprop, probe_limit):
                 rep = rp
                 break
         base = final
-        chain = [verifier._direct_baseurl(root)]
+        chain = [direct_baseurl(root)]
         if period is not None:
-            chain.append(verifier._direct_baseurl(period))
+            chain.append(direct_baseurl(period))
         if adapt is not None:
-            chain.append(verifier._direct_baseurl(adapt))
+            chain.append(direct_baseurl(adapt))
         if rep is not None:
-            chain.append(verifier._direct_baseurl(rep))
+            chain.append(direct_baseurl(rep))
         for b in chain:
             if b:
                 base = urljoin(base, b)
@@ -308,6 +309,16 @@ def report_one(cfg, p, net, entry, kodiprop, probe_limit):
     return out
 
 
+def _measurements(value):
+    """Never print input strings, response data, redirect locations or error messages."""
+    if isinstance(value, dict):
+        return {key: _measurements(item) for key, item in value.items()
+                if isinstance(item, (dict, list, int, float)) and key not in ('boxes', 'names_sample')}
+    if isinstance(value, list):
+        return [_measurements(item) for item in value if isinstance(item, dict)]
+    return value
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument('playlist', help='User-supplied local M3U file')
@@ -323,21 +334,18 @@ def main():
     entries = p.parse_m3u(text)
     kodiprop = p.parse_kodiprop(text)
 
-    wanted = [(name, [name]) for name in options.channel]
-    rep = {'root': ROOT, 'm3u': m3u, 'entries': len(entries),
-           'probe_limit': probe_limit, 'probe_fetch_limit_src': 'settings.network',
-           'channels': []}
-    for label, keys in wanted:
-        e = _pick(entries, keys)
+    rep = {'entries': len(entries), 'probe_limit': probe_limit, 'channels': []}
+    for index, name in enumerate(options.channel, 1):
+        e = _pick(entries, [name])
         if e is None:
-            rep['channels'].append({'label': label, 'error': 'not_found',
-                                    'names_sample': [x.name for x in entries][:40]})
+            rep['channels'].append({'index': index, 'found': False})
             continue
         try:
-            rep['channels'].append(report_one(cfg, p, net, e, kodiprop, probe_limit))
-        except Exception as ex:  # noqa: BLE001
-            rep['channels'].append({'label': label, 'error': type(ex).__name__ + ': ' + str(ex)[:160]})
-    print(json.dumps(rep, ensure_ascii=False, indent=2))
+            channel = report_one(cfg, p, net, e, kodiprop, probe_limit)
+        except Exception:
+            channel = {'failed': True}
+        rep['channels'].append(dict(channel, index=index, found=True))
+    print(json.dumps(_measurements(rep), ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

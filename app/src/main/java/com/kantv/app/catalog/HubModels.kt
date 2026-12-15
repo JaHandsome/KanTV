@@ -122,6 +122,26 @@ enum class FeedbackEngine(val wireName: String) {
 
 data class HubClearKey(val key: String, val kid: String)
 
+data class HubRouteMedia(
+    val width: Int? = null,
+    val height: Int? = null,
+    val fps: Int? = null,
+    val bitrateKbps: Int? = null,
+    val videoCodec: String? = null,
+    val hasAudio: Boolean? = null,
+    val label: String? = null,
+    val verifiedAt: String? = null,
+) {
+    /** 只允许契约中的画质档与整数帧率进入菜单，其他元数据不参与拼接。 */
+    fun badgeLabel(): String? {
+        val resolution = when (label) {
+            "4K", "1080p", "720p", "SD" -> label
+            else -> return null
+        }
+        return if (fps != null && fps > 0) "$resolution · ${fps}fps" else resolution
+    }
+}
+
 data class HubRoute(
     val route: HubRouteType,
     /** 服务端原始 route 字段，仅在 route 未知时用于诊断（不上报、不落库为可播放源）。 */
@@ -144,6 +164,7 @@ data class HubRoute(
     val quality: String?,
     val score: Int,
     val verifiedAt: String?,
+    val media: HubRouteMedia? = null,
 ) {
     /** 是否可归因（可参与回流）。以服务端下发的 `url_key` 为非空作为唯一判据。 */
     val attributable: Boolean get() = !urlKey.isNullOrBlank()

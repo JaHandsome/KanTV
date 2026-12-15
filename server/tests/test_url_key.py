@@ -187,7 +187,7 @@ class TestV5Migration(unittest.TestCase):
         insert_v4(db, 'http://a/1.m3u8')
         db.migrate(SETTINGS)
         cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
-        self.assertEqual(len(cols), 28)          # v5 26 列 + v6 drm_key + v10 base_score
+        self.assertEqual(len(cols), 41)          # v5 26 列 + v6 drm_key + v10 base_score + v11 13 列
         for c in ('url_key', 'key_source', 'url_observed_at', 'drm_key'):
             self.assertIn(c, cols)
         idx = {r['name'] for r in db.query(

@@ -144,7 +144,14 @@ def _validate_url(url):
     return scheme, host, port
 
 
-def _resolve_pinned(host, port):
+def ipv6_disabled(url, settings):
+    try:
+        return settings.get('network', {}).get('ipv4_only', True) and ':' in (urlsplit(url).hostname or '')
+    except ValueError:
+        return False
+
+
+def _resolve_pinned(host, port, ipv4_only=True):
     """解析 host:port 一次并校验全部结果，返回已校验的 getaddrinfo 元组列表。
 
     任一结果为非公网单播地址即整体拒绝；连接阶段只使用本函数返回的 sockaddr，
@@ -153,7 +160,8 @@ def _resolve_pinned(host, port):
     getaddrinfo 失败仍抛普通 URLError。
     """
     try:
-        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, socket.AF_INET if ipv4_only else socket.AF_UNSPEC,
+                                   socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise urllib.error.URLError(exc) from exc
     addrs = []
@@ -165,6 +173,8 @@ def _resolve_pinned(host, port):
                 'unparsable resolved address: %r' % (sockaddr[0],)) from None
         if not _is_public_ip(ip):
             raise NetResolveError('blocked non-public address: %s' % (ip,))
+        if ipv4_only and family != socket.AF_INET:
+            continue
         addrs.append((family, socktype, proto, canonname, sockaddr))
     if not addrs:
         raise NetResolveError('no address resolved for host: %r' % (host,))
@@ -486,7 +496,8 @@ class NetClient(object):
         self._ssl_ctx = ssl.create_default_context()
         # DNS 解析 + 公网地址校验：实例级注入点，生产默认策略为 _resolve_pinned，
         # 只有测试实例可以替换（不允许在默认策略中放行回环/私网）。
-        self._resolver = _resolve_pinned
+        self.ipv4_only = cfg.settings.get('network', {}).get('ipv4_only', True)
+        self._resolver = lambda host, port: _resolve_pinned(host, port, self.ipv4_only)
         # 关闭环境代理（ProxyHandler({})），避免代理端再次解析目标绕过本地绑定；
         # 自定义 http/https/redirect handler 保证每个 hop 重新校验并绑定地址。
         self._opener = urllib.request.build_opener(
@@ -509,6 +520,8 @@ class NetClient(object):
         return origin if origin in self._private_source_origins else None
 
     def _resolve_target(self, scheme, host, port):
+        if self.ipv4_only and ':' in host:
+            raise NetPolicyError('ipv6_disabled')
         origin = self._private_origin(scheme, host, port)
         if origin is None:
             return self._resolver(host, port or _DEFAULT_PORTS[scheme])
@@ -585,7 +598,7 @@ class NetClient(object):
             return True
         return getattr(r, 'length', None) == 0
 
-    def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False):
+    def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False, timing=None):
         """响应体分块读取：每次阻塞读前把 socket 超时收紧到剩余预算内。"""
         read1 = getattr(r, 'read1', None)
         if not callable(read1) or self._response_socket(r) is None:
@@ -620,6 +633,8 @@ class NetClient(object):
             if not chunk:
                 eof = True
                 break
+            if timing is not None and not total:
+                timing['first_byte'] = time.monotonic()
             chunks.append(chunk)
             total += len(chunk)
         if require_complete:
@@ -630,7 +645,7 @@ class NetClient(object):
         return b''.join(chunks)
 
     def fetch_ex(self, url, ua=None, limit=None, timeout=None, budget_s=None,
-                 require_complete=False):
+                 require_complete=False, timing=None):
         """单次 GET，额外暴露重定向后的**最终 URL**：返回 (status, body, ct, final_url)。
 
         - final_url 取自 ``response.geturl()``；Python 3.9 urllib 默认跟随
@@ -690,7 +705,7 @@ class NetClient(object):
                 status = r.status
                 ct = r.headers.get('Content-Type', '')
                 final_url = r.geturl()
-                body = self._read_body(r, limit, deadline, timeout, require_complete)
+                body = self._read_body(r, limit, deadline, timeout, require_complete, timing)
                 return (status, body, ct, final_url)
         finally:
             if acquired:

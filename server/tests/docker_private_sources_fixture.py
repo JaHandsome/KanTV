@@ -8,18 +8,52 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 
-def make_ts_video():
-    """Same synthetic PAT/PMT/PES semantics as test_verifier.make_ts_video."""
-    pat = bytearray(b'\xff' * 188)
-    pat[0:4] = b'\x47\x00\x00\x50'
-    pat[4:9] = b'\x00\x00\x01\xe0\x50'
-    pmt = bytearray(b'\xff' * 188)
-    pmt[0:4] = b'\x47\x00\x50\x50'
-    pmt[4:6] = b'\x00\x02'
-    pmt[14:16] = b'\x00\x00'
-    pmt[17:22] = b'\x1b\xe1\x00\x00\x00'
-    pes = (b'\x00\x00\x01\xe0' + b'\xaa' * 20) * 45
-    return bytes(pat) + bytes(pmt) + pes
+def packet(pid, payload, start=True):
+    head = bytes([0x47, (pid >> 8) | (64 if start else 0), pid & 255, 16])
+    return head + payload.ljust(184, b'\xff')
+
+
+def ue(value):
+    code = bin(value + 1)[2:]
+    return '0' * (len(code) - 1) + code
+
+
+def rbsp(bits):
+    bits += '1'
+    bits += '0' * (-len(bits) % 8)
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        value = int(bits[i:i+8], 2)
+        if value < 4 and out.endswith(b'\0\0'):
+            out.append(3)
+        out.append(value)
+    return bytes(out)
+
+
+def avc(width=1920, height=1080):
+    bits = '1111' + ue(1) + '0' + ue(width // 16 - 1) + ue((height + 15) // 16 - 1)
+    crop = (-height % 16) // 2
+    bits += '11' + ('1111' + ue(crop) if crop else '0')
+    bits += '100001' + f'{1:032b}{100:032b}' + '10000'
+    return b'\x67\x42\x00\x2a' + rbsp(bits)
+
+
+def make_ts_video(width=1920, height=1080, *, audio=True, video=True, marker=0, padding=2,
+                  descriptor=b'', hevc=None):
+    # CRC placeholders are ignored by the sampler. Nonzero pointer and program descriptor.
+    pat = packet(0, bytes.fromhex('02 ff ff 00 b0 0d 00 01 c1 00 00 00 01 e0 50 00 00 00 00'))
+    types = bytes([36 if hevc else 27]) + bytes.fromhex('e1 00 f0 00') if video else b''
+    if audio:
+        types += bytes([6 if descriptor else 15, 225, 1, 240, len(descriptor)]) + descriptor
+    pmt = packet(80, bytes([0, 2, 176, 15 + len(types)]) +
+                 bytes.fromhex('00 01 c1 00 00 e1 00 f0 02 52 00') + types + bytes(4))
+    pes = b'\0\0\1'
+    data = pat + pmt
+    if video:
+        data += packet(256, pes + b'\xe0\0\0\x80\0\0' + pes + (hevc or avc(width, height)))
+    if audio:
+        data += packet(257, pes + b'\xc0\0\x16\x80\0\0\xff\xf1' + pes + b'\xe0' + bytes([marker]))
+    return data + packet(8191, bytes([marker]), False) * padding
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -51,9 +85,9 @@ class Handler(BaseHTTPRequestHandler):
                              'application/vnd.apple.mpegurl')
         if path == '/media.m3u8':
             return self.send(b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts\n'
-                             b'#EXTINF:6,\nsegment.ts\n', 'application/vnd.apple.mpegurl')
+                             b'#EXTINF:6,\nsegment.ts?n=2\n', 'application/vnd.apple.mpegurl')
         if path == '/segment.ts':
-            return self.send(make_ts_video(), 'video/mp2t')
+            return self.send(make_ts_video(marker=int(bool(route.query)), padding=2000), 'video/mp2t')
         if path == '/same_redirect':
             return self.redirect('/master.m3u8')
         if path == '/cross_redirect' and self.redirect_target:

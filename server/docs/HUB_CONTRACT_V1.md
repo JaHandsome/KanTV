@@ -183,7 +183,9 @@
 - `routes[].drm_uuid` **可选**，仅当 route 为 `dash-clearkey` 且服务端**已核实**该 MPD 的 `ContentProtection@schemeIdUri` 时提供；否则省略，客户端回落 Media3 的 `C.CLEARKEY_UUID`。（当前 TVB MPD 均不含 ClearKey `schemeIdUri`，故服务端**一律省略**。）**不得**把 Widevine/PlayReady 的 UUID 当作 `drm_uuid`。
 - `groups[].id` **由服务端定义**（本项目为中文分组键），客户端不得假设其取值形态，只做透传与展示。
 - `coverage` 取值 `ok | partial | missing | unsupported_for_client`。`missing` 时 `routes` 可为空。
-- `quality`：**v1/v1.1 服务端不提供**，恒为 `null`。客户端不得依赖。
+- `routes[].quality` 恒为 `null`。客户端不得依赖。
+- `routes[].media` 是可选的加法字段，全部未知时省略。对象内各字段可为 `null`。像素宽高 `width`、`height` 和分片平均千比特率 `bitrate_kbps` 为整数，`fps` 为数值，`video_codec` 为字符串，`has_audio` 为布尔值。`label` 取 `4K`、`1080p`、`720p` 或 `SD`。`verified_at` 为 UTC ISO 8601 媒体验证时间，等待复验时可为空。客户端应忽略不认识的字段。
+- `routes[].score` 下发 0 至 1000 的整数。分数只表示相对优先级。
 - `fallback` **可选**。服务端仅在**已知**该频道官网地址时才下发；否则省略。客户端在 `routes` 全部失败后，依次尝试：① 服务端下发的 `fallback`；② 客户端本地的官网内嵌目录。**现状（ARCH 审计 P2-5）**：v1.1 服务端**一律省略** `fallback`（官网目录未配置化），客户端本地目录亦未配置化 ⇒ 该兜底层当前**实际不存在**；字段保留为后续版本预留。
 - `signed_params`：v1.1 新增的**加法字段**，供客户端实现本地 `url_key`（用于非枢纽来源的 M3U）；枢纽链路上客户端仍必须使用服务端下发的 `url_key`。
 - 客户端**不得**依据 `url` 自行推断 route；一律以服务端 `route` 字段为准。
@@ -253,7 +255,8 @@
 
 回流是**高置信度但低样本量**的信号。本版规则：
 
-- 回流数据**只用于记录与只读聚合**，**不得**作为自动删除、降级或拉黑任何源的依据。
+- 回流用于记录、只读聚合和安排复验，**不得**作为自动删除、降级或拉黑任何源的依据。
+- 收到 `fail`、`partial` 或正数 `freeze_seconds` 时，仅按已知 `url_key` 清空对应的媒体验证时间以优先复验。回流本身不改变状态、线路、评分或退避，冻结字段整组统计规则不变。
 - 服务端提供 `GET /api/hub/v1/feedback/summary`：按 `channel_id` 聚合「探测判定 vs 真机结果」，输出冲突清单供人工复核。
 - 既有纪律「失败不删除已有源」继续有效。
 

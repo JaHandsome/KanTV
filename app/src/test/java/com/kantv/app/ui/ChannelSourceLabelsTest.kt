@@ -1,5 +1,7 @@
 package com.kantv.app.ui
 
+import com.kantv.app.playback.PlaybackRequest
+import com.kantv.app.playback.RouteSourceKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,7 +13,7 @@ class ChannelSourceLabelsTest {
     fun officialPageUriGetsProviderNameWithoutAnyTransportDetail() {
         val uri = "https://www.yicai.com/tv"
 
-        val labels = ChannelSourceLabels.labels(listOf(uri))
+        val labels = ChannelSourceLabels.labelsForRequests(listOf(PlaybackRequest("channel", uri)))
 
         assertEquals(1, labels.size)
         assertTrue(labels[0].contains("第一财经"))
@@ -26,14 +28,51 @@ class ChannelSourceLabelsTest {
             "http://192.168.0.1:8000/secret-token/stream",
         )
 
-        val labels = ChannelSourceLabels.labels(uris)
+        val labels = ChannelSourceLabels.labelsForRequests(uris.map { PlaybackRequest("channel", it) })
 
         assertEquals(3, labels.size)
-        assertEquals("导入来源 1", labels[0])
-        assertEquals("导入来源 2", labels[2])
+        assertEquals("自添来源 1", labels[0])
+        assertEquals("自添来源 2", labels[2])
         // 安全口径：任何标签都不得回显原始地址（含内网地址与 token 参数）。
         labels.forEachIndexed { index, label ->
             assertFalse("label $index leaks uri", label.contains(uris[index]))
         }
+    }
+
+    @Test fun mixedSourcesHaveIndependentCountersAndOnlyTheActiveUriGetsATick() {
+        val requests = listOf(
+            PlaybackRequest("c", "https://www.yangshipin.cn/tv/home#kantv-cctv1"),
+            PlaybackRequest("c", "a", hubRoute = "hls-ts", mediaLabel = "4K · 50fps"),
+            PlaybackRequest("c", "local", mediaLabel = "4K"),
+            PlaybackRequest("c", "b", routeSourceKind = RouteSourceKind.HUB, mediaLabel = "1080p"),
+            PlaybackRequest("c", "c", hubRoute = "flv"),
+            PlaybackRequest("c", "https://www.gdtv.cn/tvChannelDetail/43"),
+            PlaybackRequest("c", "https://news.tvb.com/tc/live/C"),
+            PlaybackRequest("c", "https://tv.cctv.com/live/cctv1/"),
+            PlaybackRequest("c", "https://www.yicai.com/tv", hubRoute = "web-embed"),
+            PlaybackRequest("c", "another"),
+        )
+        val expected = listOf(
+            "央视频", "频道枢纽 1 · 4K · 50fps", "自添来源 1", "✓ 频道枢纽 2 · 1080p", "频道枢纽 3",
+            "广东荔枝网", "TVB 官网", "央视官网", "第一财经官网（可能需要登录）", "自添来源 2",
+        )
+        assertEquals(expected, ChannelSourceLabels.labelsForRequests(requests, "b"))
+        assertEquals("✓ 央视频", ChannelSourceLabels.labelsForRequests(requests, requests.first().uri).first())
+        assertEquals("✓ 自添来源 2", ChannelSourceLabels.labelsForRequests(requests, "another").last())
+        assertEquals(emptyList<String>(), ChannelSourceLabels.labelsForRequests(emptyList()))
+    }
+
+    @Test fun noTransportDetailsCanBeSmuggledThroughTheBadgeOrHeaders() {
+        val requests = listOf("4K · 50fps\nX-Test: secret", "720p?token=secret", "192.0.2.1", "example.invalid").map {
+            PlaybackRequest(
+                channelId = "test",
+                uri = "https://example.invalid/path?token=secret",
+                requestHeaders = mapOf("X-Test" to "secret"),
+                hubRoute = "hls-ts",
+                hubUrlKey = "opaque",
+                mediaLabel = it,
+            )
+        }
+        assertEquals((1..4).map { "频道枢纽 $it" }, ChannelSourceLabels.labelsForRequests(requests, "different"))
     }
 }

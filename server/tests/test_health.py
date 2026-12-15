@@ -51,8 +51,10 @@ class FakeNet(object):
             if callable(action):
                 return action()
             return action
+        if url == 'http://x/s.ts':
+            return 200, b'synthetic segment', 'video/mp2t'
         if url in self.alive_urls:
-            return 200, b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n', 'application/vnd.apple.mpegurl'
+            return 200, b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\ns.ts\n', 'application/vnd.apple.mpegurl'
         raise OSError('dead')
 
 
@@ -150,7 +152,9 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(self.db.query_one(
             'SELECT COUNT(*) AS c FROM health_checks WHERE source_id=?', (sid,))['c'], 3)
 
-        # 第 4~5 轮成功：dead -> active（连续 2 次恢复），回归 lineups
+        self.assertEqual(m_alive.run()['probed'], 0)   # 未到退避截止时间
+        self.db.execute("UPDATE sources SET dead_backoff_until='2000' WHERE id=?", (sid,))
+        # 到期后两轮成功：dead -> active（连续 2 次恢复），回归 lineups
         m_alive.run()
         self.assertEqual(self._status(sid)['status'], 'dead')   # 1 次不够
         m_alive.run()
@@ -442,7 +446,7 @@ class TestHealth(unittest.TestCase):
             'http://x/hn-s50', 'http://x/hn-s30a', 'http://x/hn-s30b',
             'http://x/c-hi', 'http://x/c-lo',
         ])
-        picked = [c for c in calls if 'container=' in c[0]]
+        picked = [c for c in calls if 'SELECT id, channel_key, url, container' in c[0]]
         self.assertEqual(len(picked), 1)
         sql, params = picked[0]
         self.assertIn('channel_key IN', sql)

@@ -152,6 +152,18 @@ object HubSubscriptionParser {
                         quality = row.optString("quality").trim().ifEmpty { null },
                         score = row.optInt("score", 0),
                         verifiedAt = row.optString("verified_at").trim().ifEmpty { null },
+                        media = row.optJSONObject("media")?.let { media ->
+                            HubRouteMedia(
+                                width = media.opt("width") as? Int,
+                                height = media.opt("height") as? Int,
+                                fps = media.opt("fps") as? Int,
+                                bitrateKbps = media.opt("bitrate_kbps") as? Int,
+                                videoCodec = media.opt("video_codec") as? String,
+                                hasAudio = media.opt("has_audio") as? Boolean,
+                                label = media.opt("label") as? String,
+                                verifiedAt = media.opt("verified_at") as? String,
+                            )
+                        },
                     ),
                 )
             }

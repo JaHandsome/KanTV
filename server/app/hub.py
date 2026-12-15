@@ -13,7 +13,7 @@
 - **只读优先**：投递与聚合全部只读；唯一的写路径是 `record_feedback()`。
 - **fail-closed**：投递路由（`app.delivery`）与 caps 过滤遇不确定一律"不投递"，
   与 `discovery.derive_profile` 同一纪律；绝不用"可能是明文"的乐观默认。
-- **回流只记录**（契约 §4.1）：`playback_reports` 不参与任何自动删除/降级/拉黑。
+- **回流仅记录并安排复验**（契约 §4.1）：`playback_reports` 不参与任何自动删除/降级/拉黑。
 - **集合契约（精确）**：静态 `live.media3.json` = 当前服务端认定的主力 media3
   **可投递候选全集**（lineups 优先、sources 兜底、`profile ∈ DELIVERABLE_PROFILES`，
   再经共享 `delivery.media3_deliverable_route` 过滤，**不含请求 caps 过滤**）；
@@ -36,7 +36,7 @@ from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
                     utcnow)
 from app.delivery import (collect_deliverable_lines, deliverable_container,
                           media3_deliverable_route, parse_clearkey)
-from app.logutil import get_logger, redact_url
+from app.logutil import get_logger
 
 log = get_logger('hub')
 
@@ -220,8 +220,8 @@ class Hub(object):
             with self.cfg.lock:
                 params = urlkey.resolve_signed_params(url, self.cfg.settings)
             url_key = urlkey.url_key(url, params)
-            log.info('hub: url_key 缺失或非法，已现场补算 channel=%s url_key=%s url=%s',
-                     row.get('k'), url_key, redact_url(url))
+            log.info('hub: url_key 缺失或非法，已现场补算 channel=%s url_key=%s',
+                     row.get('k'), url_key)
         entry = {
             'route': route,
             'url': url,
@@ -229,11 +229,17 @@ class Hub(object):
             'container': deliverable_container(row.get('container'), url),
             'encryption': row.get('encryption') or '',
             'kid': row.get('kid') or '',
-            # 服务端库无画质元数据 -> 恒 null（v1.1 §3 已明文标注；不编造）
+            # 契约 §3 保留 quality=null，实测结果放可选 media。
             'quality': None,
-            'score': row.get('score'),
+            'score': max(0, min(1000, round(row.get('score') or 0))),
             'verified_at': row.get('verified_at'),
         }
+        media = {k: row.get(k) for k in ('width', 'height', 'fps', 'bitrate_kbps', 'video_codec')}
+        audio = row.get('has_audio')
+        media.update(has_audio=None if audio is None else bool(audio),
+                     label=row.get('quality_label'), verified_at=row.get('media_verified_at'))
+        if any(v is not None for v in media.values()):
+            entry['media'] = media
         if route == 'dash-clearkey':
             entry['clearkey'] = parse_clearkey(row.get('drm_key'))
             # 不投递 `drm_uuid`：见模块顶部 DRM_UUID_UNVERIFIED 的实测证据
@@ -585,6 +591,7 @@ class Hub(object):
         session = payload.get('session')
         reported_at = now or utcnow()
         incoming = []
+        reverify = set()
         with self.cfg.lock:
             known_ids = set(self.channel_ids())
             aliases = self.alias_table()
@@ -612,6 +619,9 @@ class Hub(object):
             incoming.append(uk)
             frz = self._freeze_contract(item)
             fv = frz['values']
+            if uk and (item.get('outcome') in ('fail', 'partial')
+                       or (self._as_float(item.get('freeze_seconds')) or 0) > 0):
+                reverify.add(uk)
             if frz['reported']:
                 if frz['ok']:
                     freeze_ok += 1
@@ -683,6 +693,8 @@ class Hub(object):
                     ' freeze_longest_seconds, picture_progress_events,'
                     ' freeze_long_segments, freeze_contract_ok, raw_json) '
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+                conn.executemany('UPDATE sources SET media_verified_at=NULL WHERE url_key=?',
+                                 [(uk,) for uk in reverify & known])
             if notice_rows:
                 conn.executemany(
                     'INSERT INTO hub_notices(reported_at, client, app, session,'

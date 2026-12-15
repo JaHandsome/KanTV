@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from offline_fixtures import HD_MEDIA
 from app.builder import OutputBuilder                        # noqa: E402
 from offline_fixtures import make_config  # noqa: E402
 from app.db import Database, utcnow                          # noqa: E402
@@ -168,7 +169,7 @@ class TestDeliveryIsolation(unittest.TestCase):
         self.cfg.settings['client_caps'] = {'version': 'test', 'caps': {'dash_clearkey': True}}
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
         Verifier(self.cfg, self.db, object()).record(
-            row, {'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
+            row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
         cur = self.db.query_one('SELECT status, profile FROM sources WHERE id=?', (sid,))
         self.assertEqual(cur['status'], 'active')
         self.assertEqual(cur['profile'], 'media3-json')

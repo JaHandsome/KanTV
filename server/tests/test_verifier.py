@@ -25,6 +25,7 @@ if ROOT not in sys.path:
 
 import app.verifier as verifier_module                       # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
+from offline_fixtures import HD_MEDIA
 from app.config import Config                                  # noqa: E402
 from app.db import Database, utcnow                            # noqa: E402
 from app.net import NetResolveError                            # noqa: E402
@@ -73,44 +74,16 @@ class RecordingFakeNet(FakeNet):
 
 
 # ---------- 样本构造 ----------
-def make_ts_video():
-    """PAT + PMT(H.264 流类型) + PES 视频包的 TS 样本（对齐 188 字节包）。"""
-    pat = bytearray(b'\xff' * 188)
-    pat[0:4] = b'\x47\x00\x00\x50'      # sync + pid 0 + PUSI/payload
-    pat[4] = 0x00                        # pointer_field
-    pat[5] = 0x00                        # (prog 高字节与 table_id 位)
-    pat[6] = 0x01                        # prog=1 非零
-    pat[7] = 0xE0                        # pmt pid 高字节
-    pat[8] = 0x50                        # pmt pid = 0x50
-    pmt = bytearray(b'\xff' * 188)
-    pmt[0:4] = b'\x47\x00\x50\x50'      # sync + pid 0x50 + PUSI/payload
-    pmt[4] = 0x00                        # pointer_field
-    pmt[5] = 0x02                        # table_id = PMT
-    pmt[14] = 0x00                       # program_info_length 高
-    pmt[15] = 0x00                       # program_info_length 低
-    pmt[17] = 0x1B                       # stream_type = H.264
-    pmt[18] = 0xE1                       # elementary pid 高
-    pmt[19] = 0x00                       # elementary pid 低
-    pmt[20] = 0x00                       # es_info_length 高
-    pmt[21] = 0x00                       # es_info_length 低
-    pes = (b'\x00\x00\x01\xe0' + b'\xaa' * 20) * 45   # >=3 个视频 PES 起始码
-    return bytes(pat) + bytes(pmt) + pes
+from docker_private_sources_fixture import avc, make_ts_video, packet
 
 
 def make_ts_pes_only():
-    """无可解析 PAT/PMT、仅靠 PES 计数判定的 TS 样本。"""
-    pat = bytearray(b'\xff' * 188)
-    pat[0:4] = b'\x47\x00\x00\x50'
-    pat[4] = 0x00
-    # prog 恒为 0 -> pmt_pid 保持 None
-    pes = (b'\x00\x00\x01\xe0' + b'\xbb' * 20) * 45
-    return bytes(pat) + pes
+    return packet(256, b'\0\0\1\xe0\0\0\x80\0\0') * 8
 
 
 def make_fmp4():
-    """ftyp + moof + avcC 的 fMP4 分片样本。"""
-    return (b'\x00\x00\x00\x20ftypisom' + b'\x00' * 8 +
-            b'\x00\x00\x00\x10moof' + b'\x00' * 12 + b'avcC\x01\x42\x00\x1e')
+    config = b'\1\x42\0\x2a\xff\xe1' + len(avc()).to_bytes(2, 'big') + avc()
+    return b'\0\0\0\x0cftypisom' + (len(config)+8).to_bytes(4, 'big') + b'avcC' + config
 
 
 def make_flv_video():
@@ -143,7 +116,7 @@ class TestMp4Judge(unittest.TestCase):
         self.assertTrue(j.startswith('video(fMP4(ftyp):H.264)'))
 
     def test_audio_only(self):
-        data = b'\x00\x00\x00\x20ftypisom' + b'\x00' * 8 + b'mp4a\x40\x02'
+        data = b'\0\0\0\x0cftypisom\0\0\0\x24mp4a' + bytes(28)
         self.assertEqual(mp4_judge(data), 'audio-only(fMP4(ftyp):AAC)')
 
     def test_unknown(self):
@@ -191,7 +164,8 @@ class TestProbeM3u8(unittest.TestCase):
                        'http://x/seg.ts': (200, make_ts_video(), 'video/mp2t')})
         r = probe_m3u8(net, 'http://x/master.m3u8', None)
         self.assertTrue(r['alive'])
-        self.assertEqual(r['av'], 'video(CODECS)')
+        self.assertEqual(r['av'], 'video')
+        self.assertEqual(r['video_codec'], 'H.264')
 
     def test_not_m3u8(self):
         r = probe_m3u8(FakeNet({'http://x/a': (200, b'<html>404</html>', 'text/html')}),
@@ -270,19 +244,20 @@ class TestProbeM3u8NestedMaster(unittest.TestCase):
         self.assertIn('http://x/key.bin', net.requested)
 
     def test_sibling_codecs_does_not_pollute_selected_branch(self):
-        """首选分支 CODECS=mp4a；同层兄弟 CODECS=avc1 不得混入，av 应为 audio-only。"""
+        """跳过纯音频变体。视频变体却只收到音频时必须拦截。"""
         master = (b'#EXTM3U\n'
                   b'#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="mp4a.40.2"\nfirst.m3u8\n'
                   b'#EXT-X-STREAM-INF:BANDWIDTH=2,CODECS="avc1.4d401f"\nsecond.m3u8\n')
         media = b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n'
         net = RecordingFakeNet({'http://x/master.m3u8': (200, master, ''),
-                                'http://x/first.m3u8': (200, media, ''),
+                                'http://x/second.m3u8': (200, media, ''),
                                 'http://x/seg.ts': (200, b'\xff\xf1' + b'\x00' * 1200, '')})
         r = probe_m3u8(net, 'http://x/master.m3u8', None)
         self.assertTrue(r['alive'])
-        self.assertEqual(r['codecs'], ['mp4a.40.2'])
-        self.assertEqual(r['av'], 'audio-only(CODECS)')
-        self.assertNotIn('http://x/second.m3u8', net.requested)
+        self.assertEqual(r['codecs'], ['avc1.4d401f'])
+        self.assertEqual(r['av'], 'audio-only')
+        self.assertEqual(r['verdict_reason'], 'audio_only')
+        self.assertNotIn('http://x/first.m3u8', net.requested)
 
     def test_self_reference_bounded(self):
         top = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\ntop.m3u8\n'
@@ -984,7 +959,7 @@ class TestBatchCircuitBreaker(unittest.TestCase):
         urls = ['http://x/batch-ok-%d.m3u8' % i for i in range(2)]
         sids = [_insert(self.db, u) for u in urls]
         calls = self._spy_transactions()
-        ok = {'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls'}
+        ok = {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls'}
         with mock.patch.object(verifier_module, 'probe', return_value=ok):
             res = self._run({})
         self.assertEqual(len(calls), 1)
@@ -1007,7 +982,7 @@ class TestBatchCircuitBreaker(unittest.TestCase):
                 raise RuntimeError('record failed')
             return verdict
 
-        ok = {'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls'}
+        ok = {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls'}
         with mock.patch.object(Verifier, '_apply_record', apply):
             with mock.patch.object(verifier_module, 'probe', return_value=ok):
                 res = self._run({})
@@ -1051,7 +1026,7 @@ class TestRecordSixClass(unittest.TestCase):
     def test_need_key_when_key_missing(self):
         sid = _insert(self.db, 'http://x/c.mpd', encryption='cenc', container='dash')
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'dash',
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'dash',
                             'encryption': 'cenc', 'drm': 'widevine', 'key_present': False}, 50)
         cur = self.db.query_one('SELECT status, profile, verdict_reason FROM sources WHERE id=?',
                                 (sid,))
@@ -1065,7 +1040,7 @@ class TestRecordSixClass(unittest.TestCase):
         # caps.hls_sample_aes=false -> sample-aes 且密钥可取 -> need_client_cap
         sid = _insert(self.db, 'http://x/s.m3u8', encryption='sample-aes', container='hls')
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls',
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls',
                             'encryption': 'sample-aes', 'drm': '', 'key_present': True}, 50)
         cur = self.db.query_one('SELECT status, profile, verdict_reason FROM sources WHERE id=?',
                                 (sid,))
@@ -1076,7 +1051,7 @@ class TestRecordSixClass(unittest.TestCase):
     def test_aes128_is_direct_ok(self):
         sid = _insert(self.db, 'http://x/a.m3u8')
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls',
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'container': 'hls',
                             'encryption': 'aes128', 'drm': '', 'key_present': True}, 50)
         cur = self.db.query_one('SELECT status, profile, encryption FROM sources WHERE id=?',
                                 (sid,))
@@ -1099,7 +1074,7 @@ class TestRecordSixClass(unittest.TestCase):
         self.cfg.settings['client_caps'] = {'version': 'test', 'caps': {'dash_clearkey': True}}
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
         # 探针只报视频存活，container 缺失，无 encryption/drm/key_present
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
         cur = self.db.query_one(
             'SELECT status, profile, drm, encryption, caps_required, kid FROM sources WHERE id=?',
             (sid,))
@@ -1116,7 +1091,7 @@ class TestRecordSixClass(unittest.TestCase):
         sid = self._stored_drm_source()
         self.cfg.settings['client_caps'] = {'version': 'test', 'caps': {}}   # 缺 dash_clearkey
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
         cur = self.db.query_one(
             'SELECT status, profile, verdict_reason, drm FROM sources WHERE id=?', (sid,))
         self.assertEqual(cur['status'], 'drm')
@@ -1129,7 +1104,7 @@ class TestRecordSixClass(unittest.TestCase):
         sid = self._stored_drm_source()
         self.cfg.settings['client_caps'] = {'version': 'test', 'caps': {'dash_clearkey': True}}
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)', 'encryption': 'cenc'}, 50)
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)', 'encryption': 'cenc'}, 50)
         cur = self.db.query_one('SELECT status, profile, verdict_reason FROM sources WHERE id=?',
                                 (sid,))
         self.assertNotEqual(cur['verdict_reason'], 'missing_key')
@@ -1150,7 +1125,7 @@ class TestRecordSixClass(unittest.TestCase):
         """无 DRM 的明文源（探针未带事实）仍 direct —— 修复不得把明文误判为 DRM。"""
         sid = _insert(self.db, 'http://x/plain.m3u8', encryption='', container='hls')
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)'}, 50)
         cur = self.db.query_one('SELECT status, profile FROM sources WHERE id=?', (sid,))
         self.assertEqual(cur['status'], 'active')
         self.assertEqual(cur['profile'], 'direct')
@@ -1159,7 +1134,7 @@ class TestRecordSixClass(unittest.TestCase):
         """存量 aes128（探针未带 encryption，但报告 key 可取）仍 direct —— 不误判为 DRM。"""
         sid = _insert(self.db, 'http://x/aes.m3u8', encryption='aes128', container='hls')
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        self.v.record(row, {'alive': True, 'av': 'video(TS:H.264视频)',
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
                             'key_present': True}, 50)
         cur = self.db.query_one('SELECT status, profile, encryption FROM sources WHERE id=?',
                                 (sid,))
@@ -1241,6 +1216,8 @@ class TestReevaluateDrmPool(unittest.TestCase):
 
     def test_toggle_cap_promotes_then_demotes_without_reprobe(self):
         sid = self._drm_source()
+        self.db.execute("UPDATE sources SET quality_tier='qualified', media_verified_at=? WHERE id=?",
+                        (utcnow(), sid))
         last_verified = self.db.query_one(
             'SELECT last_verified FROM sources WHERE id=?', (sid,))['last_verified']
         before = self.db.query_one('SELECT COUNT(*) c FROM verifications')['c']
@@ -1286,6 +1263,8 @@ class TestReevaluateDrmPool(unittest.TestCase):
                       container='dash', profile='need-key', drm='clearkey',
                       drm_key='{"keys":[{"kty":"oct","k":"AAAA"}]}',
                       caps_required='{"dash_clearkey": true}', verdict_reason='missing_key')
+        self.db.execute("UPDATE sources SET quality_tier='qualified', media_verified_at=? WHERE id=?",
+                        (utcnow(), sid))
         self.cfg.settings['client_caps']['caps']['dash_clearkey'] = True
         res = self.v.reevaluate_drm_pool()
         self.assertEqual(res['promoted'], 1)

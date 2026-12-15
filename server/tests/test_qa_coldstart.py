@@ -78,7 +78,7 @@ class TestColdStart(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_cold_start_offline_full_chain(self):
-        """空库 + 外网全挂：种子导入 -> 构建输出 -> live.txt 可用。"""
+        """空库 + 外网全挂：种子仅进候选，未验证时输出为空。"""
         db = Database(self.cfg.db_path)
         db.migrate()
         self.assertEqual(db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 0)
@@ -89,7 +89,8 @@ class TestColdStart(unittest.TestCase):
         total = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
         active = db.query_one("SELECT COUNT(*) AS c FROM sources WHERE status='active'")['c']
         self.assertGreater(total, 500)        # 合成账本 + 网关图 + 预验证
-        self.assertGreater(active, 5)         # 合成已验证线路
+        self.assertEqual(active, 0)
+        self.assertGreater(db.query_one("SELECT COUNT(*) c FROM sources WHERE status='candidate'")['c'], 5)
         self.assertEqual(db.get_meta('seed_imported') is not None, True)
 
         # 黑名单规则在种子阶段已生效（合成网关域名被拦截）
@@ -97,12 +98,12 @@ class TestColdStart(unittest.TestCase):
         self.assertGreater(bl, 0)
 
         result = OutputBuilder(self.cfg, db).build()
-        self.assertGreater(result['channels'], 0)
+        self.assertEqual(result['channels'], 0)
         live = os.path.join(self.cfg.output_dir, 'live.txt')
         self.assertTrue(os.path.isfile(live))
         with open(live, encoding='utf-8') as f:
             content = f.read()
-        self.assertIn(',#genre#', content)
+        self.assertEqual(content.strip(), '')
         self.assertTrue(content.endswith('\n'))
         db.close()
 

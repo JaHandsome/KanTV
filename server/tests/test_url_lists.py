@@ -292,7 +292,7 @@ class TestDdlV6(unittest.TestCase):
                    (now, now))
         db.migrate(SETTINGS)                       # v5 -> v6（migrate 直跑到当前版本，v10 会再追加 base_score）
         cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
-        self.assertEqual(len(cols), 28)
+        self.assertEqual(len(cols), 41)
         self.assertIn('drm_key', cols)
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))  # v9（含 v7/v8/v9）
         self.assertEqual(db.query_one('SELECT COUNT(*) c FROM sources')['c'], 1)   # 行数不变
@@ -300,7 +300,7 @@ class TestDdlV6(unittest.TestCase):
             'SELECT COUNT(*) c FROM sources WHERE drm_key IS NULL')['c'], 1)        # 全 NULL
         db.migrate(SETTINGS)                       # 幂等
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
-        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 28)
+        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 41)
         db.close()
 
 

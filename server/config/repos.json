@@ -21,8 +21,8 @@
       "branch": "main",
       "path": "ipv6.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-05: 可达"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "vbskycn/iptv",
@@ -37,8 +37,8 @@
       "branch": "master",
       "path": "tv/iptv6.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-09-08: 可达, 内容更新时间 2026-09-08"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "hujingguang/ChinaIPTV",
@@ -85,8 +85,8 @@
       "branch": "main",
       "path": "IPTV.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr/ghproxy 双通道实测 2026-09-08: 均可达 36KB, 90 条央视/卫视高清(北京联通线路, 带 rtsp 回看参数); 用户指定收录"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "YueChan/Live",
@@ -117,16 +117,16 @@
       "branch": "master",
       "path": "m3u/iptv.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测 2026-09-08: 可达, 120 条(央视 48/卫视 85), APTV 官方 IPv6 源"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "whpsky/iptv",
       "branch": "main",
       "path": "CHINATV.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测 2026-09-08: 可达, 244 条(央视 57/卫视 85/港澳台 19); 注意文件名大写, IPTV-IPV6.m3u 已 404"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "iptv-org/iptv",
@@ -157,24 +157,24 @@
       "branch": "master",
       "path": "All.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测 2026-09-08: 可达 68KB, 683 条(央视 46/卫视 89/港澳台 18), 构成最优; HKTW/GD 子集不重复收录"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "kilvn/iptv",
       "branch": "master",
       "path": "iptv.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测 2026-09-08: 可达 138KB, 574 条(央视 26/卫视 41/港澳台 13); 仓库已归档停更, 历史源池仍具补充价值(即 live.kilvn.com 域名背后的仓库)"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "Rivens7/Livelist",
       "branch": "main",
       "path": "IPTV.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测 2026-09-08: 可达 20KB, 61 条 IPv6 同步源(央视 24/卫视 37)"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "Rivens7/Livelist",
@@ -229,24 +229,24 @@
       "branch": "main",
       "path": "hk_live.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-09-08: 可达, 香港频道每日聚合(利好港澳台分组)"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "fanmingming/live",
       "branch": "main",
       "path": "tv/m3u/index.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-09-08: 可达, 高质量维护(EPG 同源); 注意部分 cmvideo 源需验证器过筛"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "fanmingming/live",
       "branch": "main",
       "path": "tv/m3u/itv.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-09-08: 可达, 含 CCTV5+(HEVC)/第一财经(咪咕 cmvideo)"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "yuanzl77/IPTV",
@@ -269,8 +269,8 @@
       "branch": "main",
       "path": "iptv.m3u",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-05: 可达"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "atsushi444/iptv",
@@ -285,24 +285,24 @@
       "branch": "main",
       "path": "sub/live/live.txt",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-05: TVBox txt 格式(#genre#)"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "liu673cn/xbb",
       "branch": "main",
       "path": "live/zhibo.txt",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-05: 部分行无逗号分隔, 解析器自动跳过"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "xlc520/MaoTV",
       "branch": "main",
       "path": "zhibo.txt",
       "channel": "jsdelivr",
-      "enabled": true,
-      "note": "jsDelivr 实测校准 2026-05: 可达"
+      "enabled": false,
+      "note": "停用。IPv6、组播或已失效的清单"
     },
     {
       "repo": "kimwang1978/collect-txt",
@@ -319,7 +319,147 @@
       "channel": "jsdelivr",
       "enabled": false,
       "note": "TODO: jsDelivr data API 与常见路径(ip.txt/tv.txt/live.txt)均 404/403, 具体文件路径待人工确认"
+    },
+    {
+      "repo": "IHKHK/hk-iptv",
+      "branch": "main",
+      "path": "hk_live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "xiweiwong/hk-iptv-auto",
+      "branch": "main",
+      "path": "hk_live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "xiweiwong/hk-iptv-auto",
+      "branch": "main",
+      "path": "gz_live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "yy-niuma/live-tv",
+      "branch": "main",
+      "path": "output/hk_merged.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hsiliang/IPTV",
+      "branch": "release",
+      "path": "live_cn.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hsiliang/IPTV",
+      "branch": "release",
+      "path": "countries/hk.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hsiliang/IPTV",
+      "branch": "release",
+      "path": "countries/tw.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "JianghaoPi/my-tvbox-sources",
+      "branch": "main",
+      "path": "output/live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hujingguang/ChinaIPTV",
+      "branch": "main",
+      "path": "cnTV_AutoUpdate.m3u8",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hujingguang/ChinaIPTV",
+      "branch": "main",
+      "path": "HongKong.m3u8",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "hujingguang/ChinaIPTV",
+      "branch": "main",
+      "path": "TaiWan.m3u8",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "cs3306/IPTV-Sources",
+      "branch": "main",
+      "path": "data/output/iptv_collection.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "zilong7728/Collect-IPTV",
+      "branch": "main",
+      "path": "best_sorted.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "Chaniug/IPTV-Collector",
+      "branch": "master",
+      "path": "iptv-cn.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "pq0000/iptv-auto",
+      "branch": "main",
+      "path": "output/categories/hkmotw.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "iptv-org/iptv",
+      "branch": "master",
+      "path": "streams/hk.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "iptv-org/iptv",
+      "branch": "master",
+      "path": "streams/tw.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "CCSH/IPTV",
+      "branch": "main",
+      "path": "live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "CCSH/IPTV",
+      "branch": "main",
+      "path": "live_lite.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
+    },
+    {
+      "repo": "frankwuzp/iptv-cn",
+      "branch": "main",
+      "path": "tv-ipv4-cmcc.m3u",
+      "channel": "jsdelivr",
+      "enabled": true
     }
   ],
-  "_note": "37 启用 + 3 禁用(待校准); URL 格式 https://cdn.jsdelivr.net/gh/{repo}@{branch}/{path}; enabled=false 不参与发现; 新增条目由 RepoMiner 挖矿机制持续补充; 发现方法: GitHub 仓库搜索(stars 排序)+ 引用网络反查"
+  "_note": "仅启用的清单参与发现。所有路线均需经过媒体验证。"
 }

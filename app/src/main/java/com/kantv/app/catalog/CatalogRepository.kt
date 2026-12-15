@@ -5,9 +5,11 @@ import com.kantv.app.data.ImportSummary
 import com.kantv.app.data.M3uPlaylistImporter
 import com.kantv.app.data.PlaylistChannel
 import com.kantv.app.data.ReadyPlaylistImport
-import com.kantv.app.playback.PlaybackRequest
+import com.kantv.app.playback.HubRoutePlan
 import com.kantv.app.playback.HubRouteSelector
 import com.kantv.app.playback.OfficialWebChannelCatalog
+import com.kantv.app.playback.PlaybackRequest
+import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
 import kotlinx.coroutines.flow.Flow
@@ -381,81 +383,17 @@ class CatalogRepository(
 
     suspend fun playbackRequests(channelId: String): List<PlaybackRequest> {
         val channel = dao.channel(channelId) ?: return emptyList()
-        val compatibility = com.kantv.app.playback.PlaybackCompatibilityPolicy.forChannel(
-            channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name),
-            channel.id,
-        )
-        val stored = decodeSources(channel.encryptedRequest)
-        // 枢纽频道的线路元数据（route / url_key / ClearKey）来自服务端订阅，
-        // 不以 URL 推断 route；顺序即服务端 score 降序。
-        val hubPlans = hubRoutes?.plansForInternal(channel.id).orEmpty()
-        val hubRequests = hubPlans.map { plan ->
-            PlaybackRequest(
-                channelId = channel.id,
-                uri = plan.uri,
-                mimeType = plan.mimeType,
-                requestHeaders = emptyMap(),
-                preferredKernel = compatibility.preferredKernel,
-                hubRoute = plan.route.wireName,
-                // F1：只透传服务端下发的 url_key；不可归因时不构造回流记录（此处即为 null）。
-                hubUrlKey = plan.urlKey,
-                // 只来自枢纽元数据；普通 M3U 源保持 SourceQuality.NONE。
-                quality = plan.qualityRank,
-                drm = com.kantv.app.playback.ClearKeyPlaybackSupport.specFor(plan)?.let { spec ->
-                    com.kantv.app.playback.DrmRequest(spec.uuid, spec.keyResponseJson)
-                },
-            )
-        }
-        // Trusted quality from hub metadata only; health-based candidate ordering happens at play
-        // time in the coordinator. The server's score order is the stable tie-break.
-        val orderedHubRequests = hubRequests.withIndex()
-            .sortedWith(
-                compareByDescending<IndexedValue<PlaybackRequest>> { it.value.quality }
-                    .thenBy { it.index },
-            )
-            .map { it.value }
-        val hubUris = hubPlans.mapTo(hashSetOf()) { it.uri }
-        val remaining = stored.filterNot { it.url in hubUris }.map { source ->
-        val url = source.url
-        PlaybackRequest(
-            channelId = channel.id,
-            uri = url,
-            mimeType = inferMimeType(url),
-            requestHeaders = source.headers,
-            preferredKernel = compatibility.preferredKernel,
-        )
-        }
-        // 契约 §3 兜底顺序的第 ①、② 步以「最后一条请求」的形式附加：
-        // - 有原生线路时，官方页面会被 PlaybackRouteClassifier 从 Native 路线中剔除，不产生影响；
-        // - 没有原生线路时（coverage=missing），它成为唯一请求，直接走 WebView 容器。
-        // 「原生线路全部失败」的情形由 PlaybackCoordinator 的 hubFallbackRoute 钩子接管。
-        val fallbackRequest = hubRoutes?.fallbackRouteForInternal(channel.id)?.page?.url?.let { fallbackUrl ->
-            PlaybackRequest(
-                channelId = channel.id,
-                uri = fallbackUrl,
-                mimeType = null,
-                requestHeaders = emptyMap(),
-                preferredKernel = compatibility.preferredKernel,
-            )
-        }
-        return CatalogSourceOrdering.officialWebFirst(
-            orderedHubRequests + remaining + listOfNotNull(fallbackRequest),
+        return buildCatalogPlaybackRequests(
+            channel = channel,
+            stored = decodeSources(channel.encryptedRequest),
+            hubPlans = hubRoutes?.plansForInternal(channel.id).orEmpty(),
+            fallbackUrl = hubRoutes?.fallbackRouteForInternal(channel.id)?.page?.url,
         )
     }
 
     /** Number of selectable, de-duplicated sources; neither URLs nor headers are exposed. */
     suspend fun sourceCount(channelId: String): Int =
         dao.channel(channelId)?.let { decodeSources(it.encryptedRequest).size } ?: 0
-
-    private fun inferMimeType(url: String): String? {
-        val path = runCatching { URI(url).path.orEmpty().lowercase() }.getOrDefault("")
-        return when {
-            path.endsWith(".m3u8") -> "application/x-mpegURL"
-            path.endsWith(".mpd") -> "application/dash+xml"
-            path.endsWith(".ts") -> "video/mp2t"
-            else -> null
-        }
-    }
 
     private fun webPageRow(page: SupportedWebLivePage, position: Int) = ChannelVariantInput(
         id = com.kantv.app.data.StableChannelId.create(page.tvgId, null, ""),
@@ -513,8 +451,6 @@ class CatalogRepository(
         // New local imports are explicitly owned so a later subscription replacement cannot
         // mistake an identical URL for that subscription's sole source.
         const val LOCAL_IMPORT_OWNER = "local-import"
-        // Provenance-only owner for sources delivered by the hub subscription. Never an address.
-        const val HUB_SUBSCRIPTION_OWNER = "hub-subscription"
         const val HUB_ORIGIN = "hub://subscription"
         // This is provenance only. It is not a subscription identifier and never contains the
         // address from which the release asset was originally obtained.
@@ -524,6 +460,69 @@ class CatalogRepository(
             "SUBSCRIPTION_MISSING", "IMPORT_REJECTED", "IMPORT_PRESERVED", "PLAYLIST_TOO_LARGE",
             "PLAYLIST_INVALID", "URL_INVALID", "NETWORK_TIMEOUT", "NETWORK_UNAVAILABLE", "NETWORK_IO", "NETWORK_BLOCKED",
         )
+    }
+}
+
+private const val HUB_SUBSCRIPTION_OWNER = "hub-subscription"
+
+internal fun buildCatalogPlaybackRequests(
+    channel: ChannelEntity,
+    stored: List<CatalogSource>,
+    hubPlans: List<HubRoutePlan>,
+    fallbackUrl: String?,
+): List<PlaybackRequest> {
+    val compatibility = com.kantv.app.playback.PlaybackCompatibilityPolicy.forChannel(
+        channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name),
+        channel.id,
+    )
+    val hubRequests = hubPlans.map { plan ->
+        PlaybackRequest(
+            channelId = channel.id,
+            uri = plan.uri,
+            mimeType = plan.mimeType,
+            requestHeaders = emptyMap(),
+            preferredKernel = compatibility.preferredKernel,
+            hubRoute = plan.route.wireName,
+            // F1：只透传服务端下发的 url_key；不可归因时不构造回流记录（此处即为 null）。
+            hubUrlKey = plan.urlKey,
+            // 只来自枢纽元数据；普通 M3U 源保持 SourceQuality.NONE。
+            quality = plan.qualityRank,
+            mediaLabel = plan.media?.badgeLabel(),
+            drm = com.kantv.app.playback.ClearKeyPlaybackSupport.specFor(plan)?.let { spec ->
+                com.kantv.app.playback.DrmRequest(spec.uuid, spec.keyResponseJson)
+            },
+        )
+    }
+    val hubUris = hubPlans.mapTo(hashSetOf()) { it.uri }
+    val remaining = stored.filterNot { it.url in hubUris }.map { source ->
+        PlaybackRequest(
+            channelId = channel.id,
+            uri = source.url,
+            mimeType = inferMimeType(source.url),
+            requestHeaders = source.headers,
+            preferredKernel = compatibility.preferredKernel,
+            routeSourceKind = RouteSourceKind.forSource(source.url, HUB_SUBSCRIPTION_OWNER in source.owners),
+        )
+    }
+    val fallbackRequest = fallbackUrl?.let {
+        PlaybackRequest(
+            channelId = channel.id,
+            uri = it,
+            preferredKernel = compatibility.preferredKernel,
+            routeSourceKind = RouteSourceKind.OFFICIAL,
+        )
+    }
+    // HubRouteSelector 已按综合 score 稳定降序排列。仅将可播放官网提到最前。
+    return CatalogSourceOrdering.officialWebFirst(hubRequests + remaining + listOfNotNull(fallbackRequest))
+}
+
+private fun inferMimeType(url: String): String? {
+    val path = runCatching { URI(url).path.orEmpty().lowercase() }.getOrDefault("")
+    return when {
+        path.endsWith(".m3u8") -> "application/x-mpegURL"
+        path.endsWith(".mpd") -> "application/dash+xml"
+        path.endsWith(".ts") -> "video/mp2t"
+        else -> null
     }
 }
 

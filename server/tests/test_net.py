@@ -562,7 +562,7 @@ class TestPinnedResolution(unittest.TestCase):
              ('2606:4700::1111', 80, 0, 0)),
         ]
         with mock.patch.object(netmod.socket, 'getaddrinfo', return_value=infos):
-            addrs = netmod._resolve_pinned('example.com', 80)
+            addrs = netmod._resolve_pinned('example.com', 80, ipv4_only=False)
         self.assertEqual(len(addrs), 2)
 
     def test_getaddrinfo_called_exactly_once(self):
@@ -768,9 +768,10 @@ class TestSSRFIntegration(unittest.TestCase):
 
 class TestPrivateSourcePolicy(unittest.TestCase):
     @staticmethod
-    def _net(origins):
+    def _net(origins, ipv4_only=True):
         cfg = make_config()
         cfg.settings['network']['private_source_origins'] = origins
+        cfg.settings['network']['ipv4_only'] = ipv4_only
         return NetClient(cfg)
 
     def test_private_literal_uses_exact_sockaddr_without_dns_or_resolver(self):
@@ -782,7 +783,7 @@ class TestPrivateSourcePolicy(unittest.TestCase):
         ]
         for origin, scheme, host, port, family, sockaddr in cases:
             with self.subTest(origin=origin):
-                net = self._net([origin])
+                net = self._net([origin], ipv4_only=family == socket.AF_INET)
                 net._resolver = mock.Mock(side_effect=AssertionError('resolver called'))
                 with mock.patch.object(netmod.socket, 'getaddrinfo') as dns:
                     addrs = net._resolve_target(scheme, host, port)
@@ -796,7 +797,8 @@ class TestPrivateSourcePolicy(unittest.TestCase):
                 net._resolver.assert_not_called()
 
     def test_allowlist_matches_effective_port_and_canonical_ipv6(self):
-        net = self._net(['https://[FD00:0:0:0:0:0:0:1]:443', 'http://10.0.0.1:80'])
+        net = self._net(['https://[FD00:0:0:0:0:0:0:1]:443', 'http://10.0.0.1:80'],
+                        ipv4_only=False)
         with mock.patch.object(netmod.socket, 'getaddrinfo') as dns:
             self.assertEqual(net._resolve_target('https', 'fd00::1', None)[0][4],
                              ('fd00::1', 443, 0, 0))

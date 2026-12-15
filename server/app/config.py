@@ -43,6 +43,7 @@ DEFAULT_SETTINGS = {
         'seed_dir': 'data/seed',
     },
     'network': {
+        'ipv4_only': True,
         'user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120',
         'retries': 2,
         'backoff_s': 1.5,
@@ -58,10 +59,8 @@ DEFAULT_SETTINGS = {
         'recover_ok_streak': 2,
         'dead_probe_every_rounds': 4,
         'probe_read_limit': 512,
-        # v10（分片吞吐纳入线路评分）：每 8 个探活轮（4h）对 lineups 名额 +
-        # 2 个候补的 hls 源做分片计时探测，按实测吞吐折算 sources.score。
         'throughput_enabled': True,
-        'throughput_every_rounds': 8,      # 每 8 个探活轮(4h)一次, 控带宽
+        'throughput_every_rounds': 2,
         'throughput_extra_candidates': 2,  # 每频道探测 lineups 名额(3)+2 个候补
         'throughput_segments': 2,          # 每次探测取末尾 N 个分片计时
         'throughput_seg_timeout_s': 15,    # 单分片下载超时
@@ -69,8 +68,17 @@ DEFAULT_SETTINGS = {
         'throughput_window': 3,            # 折算看最近 3 次检查
         # 窗口内 ratio>=该值(下载慢于实时)即按该样本折算, 不再取中位:
         # 一次实测"下不满"就足以判该源不能实时直播, 不允许被好样本稀释
-        'throughput_realtime_ratio': 1.0,
+        'throughput_realtime_ratio': 0.75,
     },
+    'quality': {
+        'min_deliverable_height': 1080,
+        'min_video_bitrate_kbps': 450,
+        'require_audio': True,
+        'require_verified_resolution': True,
+        'max_deliverable_ratio': 0.75,
+    },
+    'active_reverify_hours': 12,
+    'active_reverify_per_round': 30,
     'retention_days': 90,
     'verify_cache_hours': 24,
     # 2026-09-25（方案A）：质量弱频道（首发阵容吞吐干净线不足）也获得候选验证预算。
