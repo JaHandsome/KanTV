@@ -1,8 +1,12 @@
 """Bounded elementary stream and container inspection. No I/O or decoder dependencies."""
 import re
 
-VIDEO = {1: 'MPEG1', 2: 'MPEG2', 0x1b: 'H.264', 0x24: 'H.265'}
-AUDIO = {3: 'MP3', 4: 'MP3', 15: 'AAC', 17: 'AAC(LATM)', 0x81: 'AC3', 0x87: 'EAC3'}
+VIDEO = {1: 'MPEG1', 2: 'MPEG2', 0x1b: 'H.264', 0x24: 'H.265', 0xdb: 'H.264'}
+AUDIO = {3: 'MP3', 4: 'MP3', 15: 'AAC', 17: 'AAC(LATM)', 0x81: 'AC3', 0x87: 'EAC3', 0xcf: 'AAC'}
+_ES_LIMIT = 4 << 20
+_SPS_WINDOW = 65536 + 4  # Keep a split Annex B prefix and the longest SPS we decode.
+_NAL_START = re.compile(b'\0\0\1(?=[\x07\x27\x47\x67\x42\x43])')
+_MPEG_RATES = (None, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60)
 _ERRORS = (ValueError, TypeError, IndexError, OverflowError, ZeroDivisionError, BufferError)
 
 
@@ -258,9 +262,41 @@ def _streams(sec):
         if j > end:
             return {}
         codec = _private_audio(sec[i + 5:j]) if kind == 6 else AUDIO.get(kind)
-        streams[pid] = (VIDEO.get(kind), codec)
+        streams[pid] = (VIDEO.get(kind), codec, kind in (0xdb, 0xcf))
         i = j
     return streams if i == end else {}
+
+
+def parse_mpeg2_seq(es):
+    """MPEG-1/2 sequence_header_code, two 12-bit dimensions and frame_rate_code."""
+    if not isinstance(es, (bytes, bytearray)):
+        return None
+    start = es.find(b'\0\0\1\xb3')
+    if start < 0 or start + 8 > len(es):
+        return None
+    size = _uint(es, start + 4, 3)
+    code = es[start + 7] & 15
+    if 0 < code < len(_MPEG_RATES):
+        return _dimensions(size >> 12, size & 4095, _MPEG_RATES[code])
+
+
+def _es_dimensions(es, video):
+    if video in ('MPEG1', 'MPEG2', None):
+        dims = parse_mpeg2_seq(es)
+        if video or dims:
+            return video or 'MPEG2', dims
+    for match in _NAL_START.finditer(es):
+        pos = match.end()
+        hevc = es[pos] >> 1 == 33
+        codec = 'H.265' if hevc else 'H.264'
+        if video and video != codec:
+            continue
+        end = es.find(b'\0\0\1', pos, pos + 65536)
+        nal = es[pos:end if end >= 0 else pos + 65536]
+        dims = (parse_h265_sps if hevc else parse_h264_sps)(nal)
+        if dims:
+            return codec, dims
+    return video, None
 
 
 def inspect_ts(data):
@@ -271,12 +307,17 @@ def inspect_ts(data):
     video = audio = None
     vids = auds = 0
     es = bytearray()
+    dims = None
+    es_bytes = 0
+    next_scan = _SPS_WINDOW
     video_pid = None
     start = next((i for i in range(min(188, len(data) - 187)) if data[i] == 71
                   and (i + 376 > len(data) or data[i + 188] == 71)), None)
     if start is None:
         return None
-    for i in range(start, min(len(data), 2 << 20) - 187, 188):
+    for i in range(start, len(data) - 187, 188):
+        if dims and not buffers and not data[i + 1] & 64:
+            continue  # Keep counting PES starts, without copying more video payload.
         p = data[i:i + 188]
         if p[0] != 71 or p[1] & 128 or p[3] & 192 or not p[3] & 16:
             continue
@@ -294,7 +335,7 @@ def inspect_ts(data):
                 elif pid in pmts and sec[0] == 2:
                     streams.update(_streams(sec))
             continue
-        vc, ac = streams.get(pid, (None, None))
+        vc, ac, _ = streams.get(pid, (None, None, False))
         if pusi:
             if len(payload) < 9 or payload[:3] != b'\0\0\1':
                 continue
@@ -308,24 +349,25 @@ def inspect_ts(data):
                 auds += 1
                 audio = ac or audio
             payload = payload[9 + payload[8]:]
-        if pid == video_pid and len(es) < 524288:
+        if pid == video_pid and not dims and es_bytes < _ES_LIMIT:
+            payload = payload[:_ES_LIMIT - es_bytes]
             es.extend(payload)
+            es_bytes += len(payload)
+            if es_bytes >= next_scan:
+                video, dims = _es_dimensions(es, video)
+                if dims:
+                    es.clear()
+                else:
+                    del es[:-_SPS_WINDOW]
+                    next_scan += _SPS_WINDOW
     if not (vids or auds or streams):
         return None
-    dims = None
-    for match in re.finditer(b'\0\0\1(?=[\x07\x27\x47\x67\x42\x43])', es):
-        pos = match.end()
-        hevc = es[pos] >> 1 == 33
-        if video and video != ('H.265' if hevc else 'H.264'):
-            continue
-        end = es.find(b'\0\0\1', pos, pos + 65536)
-        nal = es[pos:end if end >= 0 else pos + 65536]
-        dims = (parse_h265_sps if hevc else parse_h264_sps)(nal)
-        if dims:
-            video = 'H.265' if hevc else 'H.264'
-            break
+    if es and not dims:
+        video, dims = _es_dimensions(es, video)
     result = _info(video, audio, dims)
-    types = [v + '视频' if v else a for v, a in streams.values() if v or a]
+    types = [v + '视频' if v else a for v, a, _ in streams.values() if v or a]
+    if any(protected for _, _, protected in streams.values()):
+        result['sample_aes'] = True
     result.update(types=types, video_pes=vids, audio_pes=auds,
                   has_video=bool(vids), has_audio=bool(auds))
     return result

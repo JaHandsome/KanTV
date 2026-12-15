@@ -34,6 +34,7 @@ object ChannelSearchEngine {
         preset: ChannelSearchPreset = ChannelSearchPreset.ALL,
     ): List<ChannelSearchHit> {
         val key = PinyinInitials.normalize(query)
+        if (query.isNotBlank() && key.isEmpty()) return emptyList()
         val numeric = key.isNotEmpty() && key.all(Char::isDigit)
         val useInitials = key.any { it in 'A'..'Z' }
         return items.mapNotNull { item ->

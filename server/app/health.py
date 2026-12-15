@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin
 
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
-from app.delivery import active_routes, media3_deliverable_route
+from app.delivery import active_routes, media3_deliverable_route, pending_channels
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.urlkey import host
 from app.logutil import get_logger, redact_exc
@@ -385,6 +385,7 @@ class HealthMonitor(object):
         channels = self.cfg.channels.get('channels') or []
         window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
         grouped, overflow, hosts, slow = {}, {}, {}, []
+        preserve = pending_channels(self.db)
         for row in active_routes(self.db, channels, window):
             if row['quality_tier'] in ('rejected', 'pending', 'slow'):
                 continue
@@ -392,6 +393,8 @@ class HealthMonitor(object):
                 slow.append((row['id'],))
                 continue
             key = row['channel_key']
+            if row['quality_tier'] == 'qualified':
+                preserve.discard(key)
             landing = row['landing'] or hashlib.sha256(host(row['url']).lower().encode()).hexdigest()
             seen = hosts.setdefault(key, set())
             bucket = overflow if landing in seen else grouped
@@ -408,6 +411,8 @@ class HealthMonitor(object):
             if slow:
                 conn.executemany("UPDATE sources SET quality_tier='slow' WHERE id=?", slow)
             for key in channels:
+                if key in preserve:
+                    continue  # Keep historical ranks for the next recheck. Pending rows stay hidden.
                 cands = grouped.get(key) or []
                 conn.execute('DELETE FROM lineups WHERE channel_key=?', (key,))
                 if cands:

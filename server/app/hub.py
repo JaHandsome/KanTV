@@ -35,7 +35,7 @@ from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
                     FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS,
                     utcnow)
 from app.delivery import (collect_deliverable_lines, deliverable_container,
-                          media3_deliverable_route, parse_clearkey)
+                          media3_deliverable_route, migration_waiting, parse_clearkey)
 from app.logutil import get_logger
 
 log = get_logger('hub')
@@ -418,6 +418,18 @@ class Hub(object):
                 return True
         return False
 
+    def _subscription_snapshot(self, caps_set, seq, generated):
+        if migration_waiting(self.db, self.cfg.channels.get('channels')):
+            return None
+        return self.encode(self._build_subscription(caps_set, seq, generated))
+
+    @staticmethod
+    def _migration_response():
+        return (503, {'Content-Type': 'application/json; charset=utf-8',
+                      'Retry-After': '60', 'Cache-Control': 'no-store'},
+                Hub.encode({'error': 'media_reverification_pending',
+                            'message': '频道画质复验中，请保留当前订阅并稍后重试'}))
+
     def subscription_response(self, caps=None, client='', schema=None, app='',
                               device='', if_none_match=None):
         """-> (http_code, headers, body_bytes)。304 时 body 为空（契约 §6）。"""
@@ -435,7 +447,9 @@ class Hub(object):
             key = (seq, id(settings), id(channels), caps_set, req_schema, token)
             cached = self._subscriptions.get(key)
             if cached is None:
-                body = self.encode(self._build_subscription(caps_set, seq, generated))
+                body = self._subscription_snapshot(caps_set, seq, generated)
+                if body is None:
+                    return self._migration_response()
                 etag = self.etag_of(body)
             else:
                 body, etag = cached
@@ -443,7 +457,9 @@ class Hub(object):
             if token != self.db.change_token():
                 # 连查 seq 与线路期间有提交，丢弃旧结果，按最新状态直接生成，不污染缓存。
                 seq, generated = self._seq_and_generated_at()
-                body = self.encode(self._build_subscription(caps_set, seq, generated))
+                body = self._subscription_snapshot(caps_set, seq, generated)
+                if body is None:
+                    return self._migration_response()
                 etag = self.etag_of(body)
             elif token is not None:
                 self._subscriptions[key] = (body, etag)

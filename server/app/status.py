@@ -14,6 +14,7 @@ import html
 import json
 import re
 import time
+from collections import Counter
 
 from app import __version__
 from app.db import iso_plus_hours, utcnow
@@ -88,6 +89,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
 <div class="cards">
   <div class="card"><div class="k">4K 频道</div><div class="v">{uhd}/{total}</div></div>
   <div class="card"><div class="k">1080p 及以上</div><div class="v">{full_hd}/{total}</div></div>
+  <div class="card"><div class="k">画质合格频道</div><div class="v">{qualified}/{total}</div></div>
   <div class="card"><div class="k">调度心跳</div><div class="v">{scheduler_alive}</div></div>
   <div class="card"><div class="k">最近 tick</div><div class="v">{tick}</div></div>
   <div class="card"><div class="k">最近构建</div><div class="v">{build}</div></div>
@@ -266,7 +268,7 @@ class StatusProvider(object):
                 continue
             key = row['channel_key']
             lines[key] = lines.get(key, 0) + 1
-            if row['quality_label'] not in ('4K', '1080p'):
+            if row['quality_tier'] != 'qualified':
                 continue
             qualified.add(row['id'])
             if key not in best or resolution(row) > resolution(best[key]):
@@ -289,8 +291,10 @@ class StatusProvider(object):
                              'lines': n, 'color': color, **best.get(key, {})})
         ok_n = sum(1 for c in channels if c['color'] == _COLOR_OK)
         warn_n = sum(1 for c in channels if c['color'] == _COLOR_WARN)
-        return {'4K': sum(b['quality_label'] == '4K' for b in best.values()),
-                '1080p_plus': len(best),
+        labels = Counter(b['quality_label'] for b in best.values())
+        return {'4K': labels['4K'],
+                '1080p_plus': labels['4K'] + labels['1080p'],
+                'qualified': len(best),
                 'repositories': sorted(repos.values(), key=lambda r: (-r['qualified'], r['origin'])),
                 'total': len(channels), 'ok': ok_n, 'partial': warn_n,
                 'missing': len(channels) - ok_n - warn_n, 'channels': channels}
@@ -414,5 +418,5 @@ class StatusProvider(object):
             n_collision_orphan=src.get('collision-orphan', 0),
             n_drm=src.get('drm', 0), n_other=src.get('other', 0),
             invariant_html=invariant_html,
-            uhd=cov['4K'], full_hd=cov['1080p_plus'], repo_rows=repo_rows,
+            uhd=cov['4K'], full_hd=cov['1080p_plus'], qualified=cov['qualified'], repo_rows=repo_rows,
             channel_rows=''.join(channel_rows), task_rows=task_rows)

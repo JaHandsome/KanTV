@@ -16,7 +16,7 @@ import time
 
 from app.db import DELIVERABLE_PROFILES, utcnow
 from app.delivery import (collect_deliverable_lines, deliverable_container,
-                          lineup_slot_counts, parse_clearkey)
+                          lineup_slot_counts, migration_waiting, parse_clearkey)
 from app.logutil import get_logger
 
 log = get_logger('builder')
@@ -291,6 +291,10 @@ class OutputBuilder(object):
         P0 R5：前三件套只消费 profile='direct'（live.txt/live.m3u 零 DRM 源）；
         追加第 4 件套 live.media3.json（全部可投递线路，含元数据，原子写）。
         """
+        # Hub derives seq from artifact mtimes. Even an empty first write advances it.
+        if migration_waiting(self.db, self.cfg.channels.get('channels')):
+            log.info('迁移复验中，保留原有订阅产物')
+            return {'channels': 0, 'files': [], 'built_at': None}
         items = self._collect_items()
         media3_items = self._collect_media3_items()
         out_dir = self.cfg.output_dir

@@ -10,14 +10,14 @@ from urllib.parse import urljoin, urlparse
 from app import bitstream, urlkey
 from app.bitstream import parse_ts, quality_label_for
 from app.manifests import best_variant, dash_track, parse_media_playlist
-from app.delivery import active_routes
+from app.delivery import active_routes, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS
 from app.db import delivery_profile, iso_plus_hours, utcnow
 from app.throughput import (THROUGHPUT_REALTIME_RATIO,
                             is_transport_reason, throughput_factor, throughput_window_factor)
 from app.logutil import get_logger, redact_exc
-from app.net import NetClient, NetBodyLimitError, ipv6_disabled
+from app.net import NetClient, NetBodyLimitError, ipv6_disabled, retryable_status
 from app.parser import ChannelParser
 
 log = get_logger('verifier')
@@ -593,10 +593,23 @@ def _sample(net, url, ua, size, deadline):
 
 
 def _inspect(data, init):
-    if data.startswith(b'ID3') and len(data) >= 10:
-        # Timed ID3 metadata may precede TS packets as well as packed audio.
-        size = sum((byte & 127) << shift for byte, shift in zip(data[6:10], (21, 14, 7, 0)))
-        data = data[10+size:]
+    # Multiple timestamp providers may prepend ID3 tags to a single audio frame.
+    offset = 0
+    for _ in range(8):
+        if not data.startswith(b'ID3', offset):
+            break
+        header = data[offset:offset + 10]
+        if len(header) != 10 or any(b & 128 for b in header[6:]):
+            return None
+        size = sum(b << shift for b, shift in zip(header[6:], (21, 14, 7, 0)))
+        offset += 10 + size
+        if header[3] == 4 and header[5] & 0x10:
+            offset += 10
+        if offset > len(data):
+            return None
+    if data.startswith(b'ID3', offset):
+        return None
+    data = data[offset:]
     if (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224):
         return dict(has_video=False, has_audio=True, audio_codec='AAC')
     if data[4:8] in (b'styp', b'moof', b'ftyp', b'sidx', b'emsg', b'prft'):
@@ -606,14 +619,11 @@ def _inspect(data, init):
 
 def _metrics(out, samples, expected):
     """Use the worst adjacent download ratio and duration-weighted bitrate."""
-    out['sample_count'] = len(samples)
-    if not samples:
-        return
-    times = [s['ttfb'] for s in samples if s['ttfb'] is not None]
-    out['ttfb_ms'] = max(times, default=None)
-    out['host'] = samples[-1]['host']
     measured = [s for s in samples if s['ms'] and s['ms'] > 0]
+    out['sample_count'] = len(measured)
     if measured:
+        out['ttfb_ms'] = max((s['ttfb'] for s in measured if s['ttfb'] is not None), default=None)
+        out['host'] = measured[-1]['host']
         out['ratio'] = max(s['elapsed'] / s['ms'] for s in measured)
         out['bitrate_kbps'] = int(sum(s['size'] for s in measured) * 8 /
                                   sum(s['ms'] for s in measured))
@@ -621,7 +631,7 @@ def _metrics(out, samples, expected):
         if a['idx'] + 1 == b['idx'] and a['uri'] != b['uri'] and a['sha'] == b['sha']:
             out.update(verdict='abnormal', verdict_reason='static_loop')
             return
-    if len(samples) < max(2, expected) or len(measured) < len(samples):
+    if expected < 2 or len(measured) < 2:
         out.setdefault('verdict_reason', 'incomplete_samples')
 
 
@@ -691,11 +701,29 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
         if (audio.get('has_audio') and not audio.get('verdict_reason')
                 and audio.get('encryption') in ('', out.get('encryption'))):
             out.update(has_audio=True, audio_codec=audio.get('audio_codec'))
+            out['sample_count'] = min(out['sample_count'], audio['sample_count'])
             for key in ('ratio', 'ttfb_ms'):
                 if audio.get(key) is not None:
                     out[key] = max(audio[key], out.get(key) or 0)
-    _mark_quality(out, _settings_from_net(net).get('quality'))
+        elif not audio.get('alive') or (audio.get('has_audio') and audio.get('sample_count', 0) < 2):
+            out.setdefault('verdict_reason', 'incomplete_samples')
+            out['audio_incomplete'] = True
+    if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
+        # Admission for protected HLS must pass the key and capability gates first.
+        out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
+        if not out.get('has_video'):
+            out.update(av='未判定', verdict_reason='encrypted_unverified')
+        elif reason := _quality_reason(out, _settings_from_net(net).get('quality')):
+            out['verdict_reason'] = reason
+    else:
+        _mark_quality(out, _settings_from_net(net).get('quality'))
     return out
+
+
+def _hls_key_facts(key):
+    enc, drm, kf = classify_encryption(key)
+    return dict(encryption=enc, drm=drm, keyformat=kf,
+                key_present=bool(enc == 'sample-aes' and key.get('uri')))
 
 
 def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
@@ -709,6 +737,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     segs = kv['segs']
     if not segs:
         return {'alive': False, 'why': '媒体列表无分片'}
+    out = dict(alive=True, container='hls', kid='', **_hls_key_facts(kv['keys'][-1]))
     durations, _, _ = parse_media_playlist(text)
     size = int(settings.get('health', {}).get('throughput_max_bytes', 8388608))
     probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
@@ -720,23 +749,22 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
             if capture is not None:
                 capture.append(init)
         except Exception:
-            return dict(alive=False, verdict_reason='init_undetermined')
+            return dict(out, alive=False, verdict_reason='init_undetermined')
     samples = []
     infos = []
     failure = None
-    out = dict(alive=True, container='hls', kid='')
     expected = min(3, len(segs))
     for idx in range(len(segs)-expected, len(segs)):
         key = kv['keys'][idx]
-        enc, drm, kf = classify_encryption(key)
+        facts = _hls_key_facts(key)
+        enc = facts['encryption']
         aes = None
-        present = bool(enc == 'sample-aes' and key.get('uri'))
         if enc == 'aes128':
-            aes, present, error = _resolve_aes(net, cur, ua, key, kv['media_sequence'],
-                                               idx, probe_bytes)
+            aes, facts['key_present'], error = _resolve_aes(
+                net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
             if error:
-                return dict(alive=False, why=error, verdict_reason=error, encryption=enc,
-                            drm='', keyformat=kf, key_present=False, kid='', container='hls')
+                return dict(facts, alive=False, why=error, verdict_reason=error,
+                            kid='', container='hls')
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
             data, elapsed, first, final = _sample(net, uri, ua, size, deadline)
@@ -754,21 +782,23 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
             if aes and isinstance(exc, ValueError):
                 failure['verdict_reason'] = 'aes_undecryptable'
             continue
+        out.update(facts)
         samples.append(measurement)
         if not info:
             continue
         infos.append(info)
-        out.update(encryption=enc, drm=drm, keyformat=kf, key_present=present)
     if not samples and failure:
-        return failure
+        return dict(out, **failure)
     if not infos:
-        reason = 'aes_undecryptable' if enc == 'aes128' else 'audio_only'
+        reason = 'aes_undecryptable' if out['encryption'] == 'aes128' else 'audio_only'
         out.update(av='未判定', has_video=False, verdict_reason=reason)
     else:
         # Use actual tracks, including evidence of regression in any sampled segment.
         out.update(min(infos, key=lambda s: s.get('height') or 65536))
         out['has_audio'] = all(i.get('has_audio') for i in infos)
         out['has_video'] = all(i.get('has_video') for i in infos)
+        if not out['encryption'] and any(i.get('sample_aes') for i in infos):
+            out.update(encryption='sample-aes', key_present=False)
         out['av'] = 'video' if out['has_video'] else 'audio-only'
         out['note'] = out.get('video_codec') or out.get('audio_codec') or ''
         if len(infos) < len(samples):
@@ -898,7 +928,12 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
             samples = []
             segments = track['segments']
             for idx, (uri, ms) in enumerate(segments if kind == 'video' else segments[-1:]):
-                data, elapsed, first, landed = _sample(net, uri, ua, size, deadline)
+                try:
+                    data, elapsed, first, landed = _sample(net, uri, ua, size, deadline)
+                except (OSError, ValueError):
+                    if kind == 'audio':
+                        raise
+                    continue
                 fragment = bitstream.fragment_info(data, init)
                 if not fragment or not fragment['has_' + kind]:
                     raise ValueError('invalid fragment')
@@ -913,6 +948,8 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
                 _metrics(out, samples, len(segments))
         except Exception:
             out.setdefault('verdict_reason', 'incomplete_samples')
+            if kind == 'audio':
+                out['audio_incomplete'] = True
     if not out.get('has_video'):
         out['verdict_reason'] = 'init_undetermined'
     elif not out.get('sample_count'):
@@ -976,20 +1013,23 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
 
 def _quality_reason(result, quality):
     q = {**DEFAULT_SETTINGS['quality'], **(quality or {})}
-    if result.get('verdict_reason') in ('static_loop', 'init_undetermined', 'aes_undecryptable'):
-        return result['verdict_reason']
+    reason = result.get('verdict_reason')
+    if reason in ('static_loop', 'init_undetermined', 'aes_undecryptable', 'encrypted_unverified'):
+        return reason
     if not result.get('has_video', (result.get('av') or '').startswith('video')):
         return 'audio_only'
-    if q['require_audio'] and not result.get('has_audio'):
+    audio_unknown = reason == 'incomplete_samples' and (
+        result.get('audio_incomplete') or result.get('has_audio') is None)
+    if q['require_audio'] and not result.get('has_audio') and not audio_unknown:
         return 'no_audio'
-    if result.get('verdict_reason'):
-        return result['verdict_reason']
+    if reason and reason != 'incomplete_samples':
+        return reason
     minimum = q['min_deliverable_height']
     for prefix in ('declared_', ''):
         w, h = result.get(prefix + 'width'), result.get(prefix + 'height')
         if not (w or h):
             if not prefix and q['require_verified_resolution']:
-                return 'unverified_resolution'
+                return reason or 'unverified_resolution'
             continue
         label = quality_label_for(w, h)
         if minimum in (1080, 2160):
@@ -997,6 +1037,8 @@ def _quality_reason(result, quality):
                 return 'below_min_resolution'
         elif (h or 0) < minimum:
             return 'below_min_resolution'
+    if reason:
+        return reason
     if (result.get('bitrate_kbps') or 0) < q['min_video_bitrate_kbps']:
         return 'low_bitrate'
     if (result.get('ratio') or 0) >= min(q['max_deliverable_ratio'], THROUGHPUT_REALTIME_RATIO):
@@ -1046,7 +1088,8 @@ def classify_verdict(result, client_caps, quality=None):
     if result.get('unsupported'):
         verdict = 'unsupported'
         reason = result.get('reason') or reason or 'unsupported'
-    elif alive and av.startswith('video'):
+    elif alive and (av.startswith('video') or
+                    (container == 'hls' and enc in ('sample-aes', 'cenc', 'cbcs'))):
         if enc and not key_present:
             verdict, profile, reason = 'need_key', 'need-key', 'missing_key'
         else:
@@ -1192,6 +1235,12 @@ class Verifier(object):
         verdict, profile, verdict_reason, caps_required = classify_verdict(
             effective, self._client_caps(), self.cfg.settings.get('quality'))
         caps_json = json.dumps(caps_required, sort_keys=True)
+        if verdict == 'abnormal' and verdict_reason:
+            note = 'slow_throughput' if verdict_reason == 'slow' else verdict_reason
+            if verdict_reason == 'below_min_resolution':
+                w, h = result.get('width'), result.get('height')
+                if w and h:
+                    note += f'({w}x{h})'
 
         conn.execute(
             'INSERT INTO verifications(source_id, ts, result, av, note, duration_ms) '
@@ -1206,6 +1255,12 @@ class Verifier(object):
 
         sid = source['id']
         if verdict != 'ok' and _src('status') == 'active':
+            why = (result.get('why') or '').rsplit(':', 1)[-1]
+            if verdict_reason == 'incomplete_samples' or (verdict == 'fail' and (
+                    is_transport_reason(why) or retryable_status(result.get('code')))):
+                # Retain the last complete measurement and lineup. Health owns failure streaks.
+                conn.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
+                return verdict
             conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
         if alive:
@@ -1351,14 +1406,26 @@ class Verifier(object):
     def _active_reverify(self):
         settings = self.cfg.settings
         cutoff = iso_plus_hours(-int(settings.get('active_reverify_hours', 12)))
+        quota = max(0, int(settings.get('active_reverify_per_round', 30)))
+        pending = pending_channels(self.db)
+        if pending:
+            primary = self.db.query_one("""
+                SELECT COUNT(*) AS n FROM lineups l JOIN sources s ON s.id=l.source_id
+                WHERE l.rank=0 AND s.status='active' AND l.channel_key=s.channel_key""")['n']
+            quota = max(quota, int(settings['limits']['verify_batch']), primary, len(pending))
         return self.db.query("""
-            SELECT s.* FROM sources s LEFT JOIN lineups l
-              ON s.id=l.source_id AND l.channel_key=s.channel_key
-            WHERE s.status='active' AND s.channel_key!=''
-              AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
-            ORDER BY (l.rank IS NULL), (s.media_verified_at IS NULL) DESC,
-                     s.media_verified_at, l.rank, s.score DESC, s.id
-            LIMIT ?""", (cutoff, max(0, int(settings.get('active_reverify_per_round', 30)))))
+            WITH due AS (
+                SELECT s.id, l.rank, ROW_NUMBER() OVER (
+                    PARTITION BY s.channel_key, l.rank
+                    ORDER BY s.media_verified_at, s.score DESC, s.id) AS turn
+                FROM sources s LEFT JOIN lineups l
+                  ON s.id=l.source_id AND l.channel_key=s.channel_key
+                WHERE s.status='active' AND s.channel_key!=''
+                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
+            )
+            SELECT s.* FROM due JOIN sources s ON s.id=due.id
+            ORDER BY (due.rank IS NULL), due.rank, due.turn, s.media_verified_at,
+                     s.score DESC, s.id LIMIT ?""", (cutoff, quota))
 
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
@@ -1502,7 +1569,11 @@ class Verifier(object):
         probe_limit = int(self.cfg.settings['network'].get('probe_fetch_limit', 393216))
         schemes = self.cfg.rules.get('unsupported_schemes')
         probe_bytes = self.cfg.settings.get('aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes'])
-        batch = self._active_reverify() + self._select_batch(batch_size)
+        batch = self._active_reverify()
+        if any(row['quality_tier'] == 'pending' for row in batch):
+            batch_size = max(0, batch_size - len(batch))
+        if batch_size:
+            batch.extend(self._select_batch(batch_size))
         # 2026-09-25（方案C）：陈旧拉黑复核配额，独立于候选批次追加
         if self.cfg.settings.get('blacklist_recheck_enabled',
                                  DEFAULT_SETTINGS['blacklist_recheck_enabled']):

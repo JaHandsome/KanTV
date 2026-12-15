@@ -59,17 +59,40 @@ def direct_baseurl(node):
     return base.text.strip() if base is not None and base.text else None
 
 
-def _points(timeline, attrs, root, count):
+_PERIOD_DURATION = re.compile(
+    r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?')
+
+
+def _period_seconds(value):
+    match = _PERIOD_DURATION.fullmatch(value)
+    if not match or not any(match.groups()):
+        raise ValueError('invalid DASH period start')
+    return sum(float(n or 0) * unit for n, unit in zip(match.groups(), (86400, 3600, 60, 1)))
+
+
+def _points(timeline, attrs, root, count, period_start='PT0S'):
     """Tail of SegmentTimeline without expanding untrusted repeat counts."""
     scale = int(attrs.get('timescale', 1))
     number0 = int(attrs.get('startNumber', 1))
-    if scale <= 0:
+    if scale <= 0 or count <= 0:
         return []
+    offset = int(attrs.get('presentationTimeOffset', 0))
+
+    def completed(t, duration):
+        stamp = root.get('availabilityStartTime')
+        if not stamp:
+            return count
+        start = datetime.fromisoformat(stamp)
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - start).total_seconds() - _period_seconds(period_start)
+        return max(0, int((elapsed * scale + offset - t) // duration))
+
     points = []
     if timeline is not None:
         t = 0
         for i, element in enumerate(timeline):
-            d = int(element.get('d', 0))
+            d = int(element.get('d', attrs.get('duration', 0)))
             if d <= 0:
                 return []
             t = int(element.get('t', t))
@@ -78,7 +101,7 @@ def _points(timeline, attrs, root, count):
                 if i + 1 < len(timeline) and 't' in timeline[i+1].attrib:
                     repeat = max(1, (int(timeline[i+1].get('t')) - t) // d)
                 else:
-                    repeat = 1
+                    repeat = completed(t, d)
             for j in range(max(0, repeat - count), repeat):
                 points.append((number0 + j, t + d * j, d))
             points = points[-count:]
@@ -88,11 +111,8 @@ def _points(timeline, attrs, root, count):
         d = int(attrs['duration'])
         if d <= 0:
             return []
-        end = count
-        if root.get('availabilityStartTime'):
-            start = datetime.fromisoformat(root.get('availabilityStartTime'))
-            end = int((datetime.now(timezone.utc) - start).total_seconds() * scale / d)
-        points = [(number0 + i, i * d, d) for i in range(max(0, end-count), end)]
+        end = completed(offset, d)
+        points = [(number0 + i, offset + i * d, d) for i in range(max(0, end-count), end)]
     return [(n, t, round(d * 1000 / scale)) for n, t, d in points]
 
 
@@ -135,7 +155,7 @@ def dash_track(root, final, kind='video', count=3):
 
     segments = []
     if attrs.get('media'):
-        for n, t, ms in _points(timeline, attrs, root, count):
+        for n, t, ms in _points(timeline, attrs, root, count, period.get('start', 'PT0S')):
             if ms > 0:
                 segments.append((fill(attrs['media'], n, t), ms))
     rate, _, denominator = fields.get('frameRate', '').partition('/')

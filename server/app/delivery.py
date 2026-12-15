@@ -242,6 +242,18 @@ def deliverable_container(container, url):
     return container or infer_container_from_url(url)
 
 
+def pending_channels(db):
+    """Only migrated active sources carry this marker. Feedback also clears verified_at."""
+    return {r['channel_key'] for r in db.query(
+        "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND quality_tier='pending'")}
+
+
+def migration_waiting(db, channels):
+    """Do not publish a new snapshot until at least one usable route passes v11."""
+    return bool(pending_channels(db)) and not any(
+        r['quality_tier'] == 'qualified' for r in active_routes(db, channels))
+
+
 def active_routes(db, channels=None, window=0):
     """Narrow rows for ranking. Filter routes before any per-channel limit."""
     params = tuple(dict.fromkeys(channels)) if channels is not None else ()

@@ -44,9 +44,14 @@ _TIMEOUT_EXCS = (TimeoutError, socket.timeout)
 # fetch_retry 明确视为瞬态的 HTTP 状态：其余状态（含永久 4xx）立即失败。
 _RETRYABLE_HTTP_STATUS = frozenset((408, 425, 429, 500, 502, 503, 504))
 
+
 # 挂在 urllib.request.Request 上的全局 deadline 属性名：初始请求携带，
 # 每个重定向 Request 继承，保证整条重定向链共享同一次预算。
 _DEADLINE_ATTR = '_net_deadline'
+
+
+def retryable_status(code):
+    return code in _RETRYABLE_HTTP_STATUS
 
 
 def _tighten_timeout(timeout, remaining):
@@ -145,10 +150,20 @@ def _validate_url(url):
 
 
 def ipv6_disabled(url, settings):
-    try:
-        return settings.get('network', {}).get('ipv4_only', True) and ':' in (urlsplit(url).hostname or '')
-    except ValueError:
+    network = settings.get('network', {})
+    if not network.get('ipv4_only', True):
         return False
+    try:
+        parts = urlsplit(url)
+        if ':' not in (parts.hostname or ''):
+            return False
+        if not network.get('private_source_origins'):
+            return True
+        origin = (parts.scheme, str(ipaddress.ip_address(parts.hostname)),
+                  parts.port or _DEFAULT_PORTS.get(parts.scheme))
+    except ValueError:
+        return True
+    return origin not in _compile_private_source_origins(settings)
 
 
 def _resolve_pinned(host, port, ipv4_only=True):
@@ -496,7 +511,6 @@ class NetClient(object):
         self._ssl_ctx = ssl.create_default_context()
         # DNS 解析 + 公网地址校验：实例级注入点，生产默认策略为 _resolve_pinned，
         # 只有测试实例可以替换（不允许在默认策略中放行回环/私网）。
-        self.ipv4_only = cfg.settings.get('network', {}).get('ipv4_only', True)
         self._resolver = lambda host, port: _resolve_pinned(host, port, self.ipv4_only)
         # 关闭环境代理（ProxyHandler({})），避免代理端再次解析目标绕过本地绑定；
         # 自定义 http/https/redirect handler 保证每个 hop 重新校验并绑定地址。
@@ -510,6 +524,10 @@ class NetClient(object):
         self.gate = threading.BoundedSemaphore(
             int(cfg.settings['limits']['net_concurrency']))
 
+    @property
+    def ipv4_only(self):
+        return self.cfg.settings.get('network', {}).get('ipv4_only', True)
+
     def _private_origin(self, scheme, host, port):
         """只识别白名单 literal IP origin；域名即使解析到授权 IP 也无此权限。"""
         try:
@@ -520,10 +538,10 @@ class NetClient(object):
         return origin if origin in self._private_source_origins else None
 
     def _resolve_target(self, scheme, host, port):
-        if self.ipv4_only and ':' in host:
-            raise NetPolicyError('ipv6_disabled')
         origin = self._private_origin(scheme, host, port)
         if origin is None:
+            if self.ipv4_only and ':' in host:
+                raise NetPolicyError('ipv6_disabled')
             return self._resolver(host, port or _DEFAULT_PORTS[scheme])
         _, address, port = origin
         # 固定 literal 不进入 DNS；每跳仍把确切 sockaddr 交给原连接绑定实现。
@@ -754,7 +772,7 @@ class NetClient(object):
             except NetPolicyError:
                 raise
             except urllib.error.HTTPError as e:
-                if e.code not in _RETRYABLE_HTTP_STATUS:
+                if not retryable_status(e.code):
                     raise
                 last_exc = e
             except (OSError, http.client.HTTPException) as e:

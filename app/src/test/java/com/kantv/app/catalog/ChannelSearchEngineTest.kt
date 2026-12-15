@@ -49,6 +49,8 @@ class ChannelSearchEngineTest {
         assertTrue(hits.all { it.reason == SearchMatchReason.PRESET && it.matchedProgramme == null })
         assertTrue(ChannelSearchEngine.search(emptyList(), "FC").isEmpty())
         assertTrue(names("ZZZ999").isEmpty())
+        assertTrue(names("---").isEmpty())
+        assertTrue(names("?!").isEmpty())
     }
 
     @Test fun numbersMatchChannelNumberStartsAndKeepPlusSeparate() {

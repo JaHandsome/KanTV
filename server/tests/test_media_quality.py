@@ -378,3 +378,193 @@ class TestQuality(unittest.TestCase):
         safe = _measurements(dict(url=ROOT, final_query='hidden',
                                   probe_calls=[dict(final=ROOT, status=200, msg='hidden')]))
         self.assertEqual(safe, dict(probe_calls=[dict(status=200)]))
+
+    def test_two_of_three_is_valid_for_verifier_but_not_audit(self):
+        from urllib.error import HTTPError
+
+        class MissingSegment(FakeNet):
+            def fetch(self, url, *args, **kwargs):
+                if url == ROOT+'b':
+                    raise HTTPError(url, 404, 'missing', {}, None)
+                return super().fetch(url, *args, **kwargs)
+
+        net = MissingSegment()
+        result = probe_m3u8(net, ROOT+'master', None)
+        self.assertEqual(result['sample_count'], 2)
+        self.assertEqual(classify_verdict(result, {})[0], 'ok')
+        report = audit.audit([('CCTV1', 'hls-ts', ROOT+'master')], net)
+        self.assertEqual(report['qualified'], 0)
+        self.assertEqual(report['channels'][0]['routes'][0]['result'], 'incomplete_samples')
+
+    def test_active_transient_keeps_verified_facts_and_queues_retry(self):
+        row = self.activate()
+        self.health.rebuild_lineups()
+        for failure in (dict(alive=True, av='video', verdict_reason='incomplete_samples'),
+                        dict(alive=False, why='TimeoutError'),
+                        dict(alive=False, why='变体:URLError'),
+                        dict(alive=False, why='HTTPError', code=503)):
+            self.verifier.record(row, failure, 300)
+            saved = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
+            for field in ('status', 'quality_tier', 'av', 'width', 'height', 'score', 'profile'):
+                self.assertEqual(saved[field], row[field])
+            self.assertEqual([r['id'] for r in self.verifier._active_reverify()], [row['id']])
+            self.assertTrue(self.db.query('SELECT * FROM lineups'))
+        self.verifier.record(row, dict(HD_MEDIA, alive=True, av='video', has_audio=False), 1)
+        self.assertFalse(self.db.query('SELECT * FROM lineups'))
+
+    def test_sample_aes_survives_unreadable_and_encrypted_transport_streams(self):
+        for key, enc, drm, verdict in (
+                ('METHOD=SAMPLE-AES,KEYFORMAT="identity",URI="key"', 'sample-aes', '', 'need_client_cap'),
+                ('METHOD=SAMPLE-AES', 'sample-aes', '', 'need_key'),
+                ('METHOD=SAMPLE-AES-CTR,KEYFORMAT="widevine",URI="key"', 'cenc', 'widevine', 'need_key')):
+            for transport in (False, True):
+                net = FakeNet()
+                net.data['uhd'] = MEDIA.replace(b'#EXTM3U', b'#EXTM3U\n#EXT-X-KEY:'+key.encode())
+                for name in 'abc':
+                    net.data[name] = (net.data[name].replace(b'\x1b\xe1\0', b'\xdb\xe1\0')
+                                      .replace(b'\x0f\xe1\1', b'\xcf\xe1\1')
+                                      if transport else b'opaque'+name.encode())
+                result = probe_m3u8(net, ROOT+'master', None)
+                self.assertEqual((result['encryption'], result['drm']), (enc, drm))
+                self.assertNotEqual(result.get('verdict_reason'), 'audio_only')
+                self.assertNotEqual(result.get('verdict'), 'abnormal')
+                self.assertEqual(classify_verdict(result, {'version': 1, 'caps': {}})[0], verdict)
+                row = self.source()
+                self.assertEqual(self.verifier.record(row, result, 10), verdict)
+                self.assertEqual(self.db.query_one('SELECT status FROM sources')['status'], 'drm')
+        net.data['uhd'] = MEDIA
+        result = probe_m3u8(net, ROOT+'master', None)
+        self.assertEqual(classify_verdict(result, {})[0], 'need_key')
+
+    def test_ipv6_private_exception_and_rediscovery(self):
+        from app.net import NetPolicyError, ipv6_disabled
+        origin = 'https://[fd00::ab]:8443'
+        self.cfg.settings['network']['private_source_origins'] = [origin]
+        net = NetClient(self.cfg)
+        self.assertEqual(net._resolve_target('https', 'fd00::ab', 8443)[0][0], socket.AF_INET6)
+        with self.assertRaises(NetPolicyError):
+            net._resolve_target('https', 'fd00::ab', 8444)
+        self.assertFalse(ipv6_disabled(origin+'/a', self.cfg.settings))
+        self.assertEqual(self.source(origin+'/a')['status'], 'candidate')
+        v6 = 'http://[2001:db8::10]/live'
+        row = self.source(v6)
+        self.assertEqual(row['status'], 'unsupported')
+        self.db.execute("UPDATE sources SET last_verified=?,backoff_until=? WHERE id=?",
+                        (utcnow(), iso_plus_hours(24), row['id']))
+        self.cfg.settings['network']['ipv4_only'] = False
+        self.assertFalse(net.ipv4_only)
+        saved = self.source(v6)
+        self.assertEqual((saved['status'], saved['verdict_reason']), ('candidate', None))
+        self.assertIn(saved['id'], [s['id'] for s in self.verifier._select_batch(10)])
+        self.db.execute("UPDATE sources SET status='blacklisted' WHERE id=?", (row['id'],))
+        self.cfg.settings['network']['ipv4_only'] = True
+        self.assertEqual(self.source(v6)['status'], 'blacklisted')
+
+    def test_abnormal_notes_and_hub_fps_precision(self):
+        for fps in (25.0, 50.0, 29.97, 59.941):
+            row = self.activate(fps=fps)
+            payload = Hub(self.cfg, self.db).build_subscription('hls-ts')
+            self.assertEqual(payload['channels'][0]['routes'][0]['media']['fps'], fps)
+        for changes, note in [(dict(width=1280, height=720), 'below_min_resolution(1280x720)'),
+                              (dict(has_audio=False), 'no_audio'), (dict(ratio=.85), 'slow_throughput'),
+                              (dict(bitrate_kbps=100), 'low_bitrate'),
+                              (dict(verdict_reason='static_loop'), 'static_loop')]:
+            result = dict(HD_MEDIA, av='video', alive=True, note='H.264')
+            result.update(changes)
+            self.assertEqual(self.verifier.record(row, result, 5), 'abnormal')
+            self.assertEqual(self.db.query_one(
+                'SELECT note FROM verifications ORDER BY id DESC LIMIT 1')['note'], note)
+
+    def test_coverage_uses_configured_tier_for_repository_and_channel(self):
+        self.cfg.settings['quality']['min_deliverable_height'] = 720
+        self.activate(width=1280, height=720)
+        cov = StatusProvider(self.cfg, self.db).api_status()['coverage']
+        self.assertEqual(cov['channels'][0]['height'], 720)
+        self.assertEqual(cov['qualified'], 1)
+        self.assertEqual(cov['repositories'][0]['qualified'], 1)
+        self.assertEqual(cov['1080p_plus'], 0)
+
+    def test_hk_distinct_channels_and_subtitle_suffixes(self):
+        cfg = make_config()
+        self.addCleanup(cfg._offline_temporary_root.cleanup)
+        parser = ChannelParser(cfg)
+        for name in ('ViuTVsix', 'ViuTV 6', 'Viu TV Six HD', 'ViuTV-6', 'HOY 76',
+                     'HOY IBC', 'HOY TV 76', 'HOY TV IBC', 'xViuTV'):
+            self.assertEqual(parser.normalize_channel(name), '', name)
+        for name, key in [('天映(字幕)', '天映频道'), ('星影(WebVTT字幕)', '星影台'),
+                          ('无线新闻Channel（字幕）', '无线新闻'), ('HOY77', 'HOY TV'),
+                          ('ViuTV 60FPS', 'Viutv'), ('ViuTV 99 (WebVTT字幕)', 'Viutv')]:
+            self.assertEqual(parser.normalize_channel(name), key)
+        entry, = parser.parse_m3u('#EXTINF:-1 tvg-name="ViuTV",ViuTVsix\n' + ROOT)
+        self.assertEqual(parser.entry_key(entry), '')
+
+    def test_dynamic_dash_period_offset_and_open_repeat(self):
+        from datetime import datetime, timezone
+        from xml.etree.ElementTree import fromstring
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 1, 1, 1, 22, tzinfo=timezone.utc)
+
+        def points(start, timeline):
+            mpd = f'''<MPD type="dynamic" {start}><Period start="PT1H1M2S">
+                <AdaptationSet contentType="video"><Representation id="main">
+                <SegmentTemplate duration="40" timescale="10" media="$Number$-$Time$">
+                {timeline}</SegmentTemplate></Representation></AdaptationSet></Period></MPD>'''
+            return dash_track(fromstring(mpd), ROOT)['segments']
+
+        timeline = '<SegmentTimeline><S t="0" r="-1"/></SegmentTimeline>'
+        with patch('app.manifests.datetime', Clock):
+            for zone in ('', 'Z', '+00:00'):
+                start = f'availabilityStartTime="2026-01-01T00:00:00{zone}"'
+                for node in ('', timeline):
+                    self.assertEqual(points(start, node),
+                                     [(ROOT+str(i+1)+'-'+str(i*40), 4000) for i in (2, 3, 4)])
+            self.assertEqual(points('', timeline), [(ROOT+'1-0', 4000), (ROOT+'2-40', 4000),
+                                                     (ROOT+'3-80', 4000)])
+
+    def test_multiple_id3_and_v24_footer_in_separate_audio(self):
+        from app.verifier import _inspect
+        tag = b'ID3\4\0\0' + bytes([0, 0, 1, 1]) + bytes(129)
+        footer = b'ID3\4\0\x10' + bytes(4) + b'3DI\4\0\x10' + bytes(4)
+        aac = b'\xff\xf1\x50\x80\x01\x7f\xfc' + bytes(4)
+        self.assertEqual(_inspect(tag + footer + aac, None)['audio_codec'], 'AAC')
+        self.assertTrue(_inspect(tag * 8 + aac, None)['has_audio'])
+        self.assertIsNone(_inspect(tag * 9 + aac, None))
+        self.assertIsNone(_inspect(tag[:-1], None))
+        net = FakeNet(audio=False)
+        net.data['master'] = MASTER.replace(b'FRAME-RATE=50', b'AUDIO="a",FRAME-RATE=50') + (
+            b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio"\n')
+        net.data['audio'] = MEDIA.replace(b',\n', b',\ns')
+        for i, k in enumerate(('sa', 'sb', 'sc')):
+            net.data[k] = tag + footer + aac + bytes([i])
+        self.assertEqual(classify_verdict(probe_m3u8(net, ROOT+'master', None), {})[0], 'ok')
+
+
+class TestBroadcastTS(unittest.TestCase):
+    @staticmethod
+    def transport(start, kind, filler=b''):
+        data = make_ts_video()
+        psi = data[:376].replace(b'\x1b\xe1\0', bytes([kind, 225, 0]))
+        header = b'\0\0\1\xe0\0\0\x80\0\0'
+        return (psi + packet(256, header) + filler + packet(256, start, False)
+                + data[564:])
+
+    def test_late_sps_after_two_megabytes_of_ts_and_600k_of_es(self):
+        filler = packet(8191, bytes(184), False) * 9000 + packet(256, bytes(184), False) * 3900
+        data = self.transport(b'\0\0\1' + avc(), 0x1b, filler)
+        info = bitstream.inspect_ts(data)
+        self.assertEqual((info['width'], info['height'], info['fps']), (1920, 1080, 50))
+        self.assertTrue(info['has_audio'])
+
+    def test_mpeg2_sequence_and_transport(self):
+        for width, height, code, rate in ((720, 576, 3, 25), (1920, 1080, 4, 29.97),
+                                          (1920, 1080, 6, 50)):
+            seq = b'\0\0\1\xb3' + ((width << 12) | height).to_bytes(3, 'big') + bytes([0x30 | code])
+            self.assertEqual(bitstream.parse_mpeg2_seq(seq), dict(width=width, height=height, fps=rate))
+            info = bitstream.inspect_ts(self.transport(seq, 2))
+            self.assertEqual((info['video_codec'], info['width'], info['height'], info['fps']),
+                             ('MPEG2', width, height, rate))
+        self.assertIsNone(bitstream.parse_mpeg2_seq(seq[:-1]))
+        self.assertIsNone(bitstream.parse_mpeg2_seq(b'\0\0\1\xb3' + bytes(4)))

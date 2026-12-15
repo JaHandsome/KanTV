@@ -17,6 +17,7 @@ from app import schema
 from app.builder import OutputBuilder
 from app.config import DEFAULT_SETTINGS, Config
 from app.db import Database, utcnow
+from app.delivery import pending_channels
 from app.discovery import SourceDiscovery
 from app.health import HealthMonitor
 from app.logutil import get_logger, redact_exc, redact_text
@@ -151,6 +152,10 @@ class Scheduler(threading.Thread):
         now = time.monotonic()
         fns = self._tick_fns()
         due = [t for t in TASK_ORDER if self._is_due(t, now)]
+        if ('verify' in due and 'probe' in due and not self.last_run['verify']
+                and pending_channels(self.db)):
+            due.remove('verify')
+            due.insert(0, 'verify')
         changed = False
         for task in due:
             if self._run_task(task, fns[task]):

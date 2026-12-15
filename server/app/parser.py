@@ -42,7 +42,7 @@ KODIPROP_KEYS = {
 _QUALITY_NOISE = (r'(?:\d{3,4}\s*[*x×]\s*\d{3,4}|[2348]\s*K|UHD|FHD|HD|SD|'
                   r'HEVC|H\.?26[45]|[56]0FPS|IPV[46]|Geo-blocked|Not\s*24/7|\d{1,4}M|'
                   r'1080[PI]?|720[PI]?|576[PI]?|480[PI]?|'
-                  r'高清|超清|标清|蓝光|流畅|备用|后备|重播|测试|'
+                  r'高清|超清|标清|蓝光|流畅|备用|后备|重播|测试|(?:WebVTT)?字幕|'
                   r'backup|bak|back)')
 # 括号噪声：[1920*1080] / (720p) / （备用） —— 括号内出现噪声词即整段剥离
 _PAREN_NOISE_RE = re.compile(
@@ -53,6 +53,7 @@ _TAIL_NOISE_RE = re.compile(
     r'(?:[-_·|]?' + _QUALITY_NOISE + r'){1,3}$', re.I)
 # 仅归因名称的处理上限；超长原名/URL仍保留在 Entry 中，不截断为真实频道。
 _MAX_CHANNEL_NAME = 512
+_DISTINCT_HK = re.compile(r'viu\s*tv[\W_]*(?:six|6(?!\d))|hoy(?:\s*tv)?[\W_]*(?:ibc|76)', re.I)
 
 
 def _strip_quality_suffix(name):
@@ -215,6 +216,8 @@ class ChannelParser(object):
 
     # ---------- 频道名归一化 ----------
     def entry_key(self, entry):
+        if _DISTINCT_HK.search((entry.name or '')[:_MAX_CHANNEL_NAME].translate(_FW_DIGITS)):
+            return ''
         return (self.normalize_channel(entry.name) or self.normalize_channel(entry.tvg_name)
                 or self.normalize_channel(entry.tvg_id.split('.', 1)[0]))
 
@@ -230,6 +233,8 @@ class ChannelParser(object):
         if len(str(name)) > _MAX_CHANNEL_NAME:
             return ''
         n = str(name).strip().translate(_FW_DIGITS)
+        if _DISTINCT_HK.search(n):
+            return ''
         targets, aliases, weishi_ranked, alias_ranked, folded = self._match_tables()
         compact = ''.join(n.split()).casefold()
         if compact in folded:
@@ -263,8 +268,15 @@ class ChannelParser(object):
                 return w
         # 别名关键词兜底（如 翡翠台高清 -> TVB翡翠台）
         for alias, key in alias_ranked:
-            if alias in compact and len(compact) <= len(alias) + 4:
-                return key
+            # Two-character aliases are exact only. Longer names still go through
+            # traditional-to-simplified matching before they can be attributed.
+            if len(alias) <= 2 or alias not in compact or len(compact) > len(alias) + 4:
+                continue
+            if alias.isascii() and alias.isalnum():
+                left, _, right = compact.partition(alias)
+                if any(c.isascii() and c.isalnum() for c in (left[-1:], right[:1])):
+                    continue
+            return key
         return ''
 
     def _match_tables(self):

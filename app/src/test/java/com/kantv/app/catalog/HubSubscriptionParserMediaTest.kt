@@ -33,14 +33,18 @@ class HubSubscriptionParserMediaTest {
             """{"route":"hls-ts","url":"a","quality":"4k"},
                 {"route":"hls-ts","url":"b","media":null},
                 {"route":"hls-ts","url":"c","media":"invalid"},
-                {"route":"hls-ts","url":"d","media":{"width":null,"fps":29.97,"label":null,"has_audio":null}},
-                {"route":"hls-ts","url":"e","media":{"fps":"50","has_audio":true,"label":"720p"}}""",
+                {"route":"hls-ts","url":"d","media":{"width":null,"fps":29.97,"label":"1080p","has_audio":null}},
+                {"route":"hls-ts","url":"e","media":{"fps":50.0,"has_audio":true,"label":"4K"}},
+                {"route":"hls-ts","url":"f","media":{"fps":"50","width":-1,"has_audio":true,"label":"720p"}}""",
         )
         val plans = HubRouteSelector.plans(routes)
-        assertEquals(5, plans.size)
+        assertEquals(6, plans.size)
         assertEquals(listOf(null, null, null), plans.take(3).map { it.media })
-        assertEquals(HubRouteMedia(), plans[3].media)
-        assertEquals(HubRouteMedia(hasAudio = true, label = "720p"), plans[4].media)
+        assertEquals(HubRouteMedia(fps = 30, label = "1080p"), plans[3].media)
+        assertEquals("1080p · 30fps", plans[3].media?.badgeLabel())
+        assertEquals(HubRouteMedia(fps = 50, hasAudio = true, label = "4K"), plans[4].media)
+        assertEquals("4K · 50fps", plans[4].media?.badgeLabel())
+        assertEquals(HubRouteMedia(hasAudio = true, label = "720p"), plans[5].media)
     }
 
     @Test fun badgeUsesOnlyDeclaredLabelsAndPositiveIntegerFps() {

@@ -667,7 +667,8 @@ class SourceDiscovery(object):
             status = rec['status']
             if is_blocked:
                 status = 'blacklisted'
-            if ipv6_disabled(url, self.cfg.settings):
+            rec['_ipv6_disabled'] = ipv6_disabled(url, self.cfg.settings)
+            if status != 'blacklisted' and rec['_ipv6_disabled']:
                 status = 'unsupported'
             origins.add((uk, rec['origin']))
             if uk not in seen:
@@ -738,7 +739,9 @@ class SourceDiscovery(object):
                     origin = rec['origin'] if refresh_media else old['origin']
                     to_refresh.append((now, rec['url'], rec['url_hash'], uk,
                                        rec['key_source'], observed_at, origin) + media + (sid,))
-                if changed or old['status'] == COLLISION_ORPHAN_STATUS:
+                restored = (old['status'] == 'unsupported' and old['verdict_reason'] == 'ipv6_disabled'
+                            and not rec['_ipv6_disabled'] and rec['status'] != 'blacklisted')
+                if changed or restored or old['status'] == COLLISION_ORPHAN_STATUS:
                     to_invalidate.append(sid)
             else:
                 to_insert.append((
@@ -781,8 +784,8 @@ class SourceDiscovery(object):
                 ON CONFLICT(source_id,origin) DO UPDATE SET last_seen=excluded.last_seen""",
                 [(origin, now, now, uk) for uk, origin in origins])
             conn.executemany("""UPDATE sources SET status='unsupported',verdict_reason='ipv6_disabled'
-                                WHERE url_key=?""",
-                             [(uk,) for uk, rec in seen.items() if ipv6_disabled(rec['url'], self.cfg.settings)])
+                                WHERE url_key=? AND status!='blacklisted'""",
+                             [(uk,) for uk, rec in seen.items() if rec['_ipv6_disabled']])
             conn.executemany("""UPDATE sources SET channel_key=? WHERE url_key=? AND channel_key=''""",
                              [(rec['channel_key'], uk) for uk, rec in seen.items() if rec['channel_key']])
         return new, dup, blocked
