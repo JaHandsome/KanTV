@@ -296,15 +296,6 @@ internal object PlaybackUxPolicy {
         else -> CatalogUpdateAction.NONE
     }
 
-    /** Persists both full channel identity (for last-channel restore) and recents LRU on confirmed playback. */
-    suspend fun persistSuccessfulChannelPlayback(
-        preferences: AppPreferences,
-        channel: ChannelEntity,
-    ): List<String> {
-        preferences.saveLastChannel(channel)
-        return preferences.recordRecentChannel(channel.id)
-    }
-
     /**
      * Decides how `onStart()` should recover UI/fallback after `onStop()` cancelled in-flight
      * failure Hub sync or terminal fallback delays and hid the overlay spinner.

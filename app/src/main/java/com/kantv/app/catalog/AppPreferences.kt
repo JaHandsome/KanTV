@@ -12,7 +12,6 @@ import java.io.File
 private const val LAST_CHANNEL = "last_successful_channel"
 private const val LAST_CHANNEL_IDENTITY = "last_successful_channel_identity"
 private const val LAST_CHANNEL_KNOWN_KEY = "last_successful_channel_known_key"
-private const val RECENT_CHANNELS = "recent_channel_ids"
 private const val FAVORITE_CHANNELS = "favorite_channel_ids"
 private const val MIGRATED = "datastore_migrated"
 
@@ -51,11 +50,9 @@ class AppPreferences internal constructor(
             if (prefs.getString(LAST_CHANNEL, null) in ids) {
                 editor.remove(LAST_CHANNEL).remove(LAST_CHANNEL_IDENTITY).remove(LAST_CHANNEL_KNOWN_KEY)
             }
-            for (key in listOf(FAVORITE_CHANNELS, RECENT_CHANNELS)) {
-                val previous = readIdList(prefs, key)
-                val retained = previous.filterNot(ids::contains)
-                if (retained.size != previous.size) editor.putString(key, encodeIdList(retained))
-            }
+            val previous = readFavoriteIds(prefs)
+            val retained = previous.filterNot(ids::contains)
+            if (retained.size != previous.size) editor.putString(FAVORITE_CHANNELS, encodeIdList(retained))
             check(editor.commit())
         }
     }
@@ -80,11 +77,9 @@ class AppPreferences internal constructor(
             val prefs = migratedPreferences()
             prefs.edit(commit = true) {
                 prefs.getString(LAST_CHANNEL, null)?.let(replacements::get)?.let { putLastChannel(it) }
-                for (key in listOf(RECENT_CHANNELS, FAVORITE_CHANNELS)) {
-                    val ids = readIdList(prefs, key)
-                    if (ids.any(replacements::containsKey)) {
-                        putString(key, encodeIdList(ids.map { replacements[it]?.id ?: it }.distinct()))
-                    }
+                val ids = readFavoriteIds(prefs)
+                if (ids.any(replacements::containsKey)) {
+                    putString(FAVORITE_CHANNELS, encodeIdList(ids.map { replacements[it]?.id ?: it }.distinct()))
                 }
             }
         }
@@ -103,42 +98,14 @@ class AppPreferences internal constructor(
         resolveChannel(channels, lastId, lastIdentity, lastKnownKey)
     }
 
-    /** 最近观看频道 ID（按最近播放倒序，最多 [MAX_RECENT_CHANNELS] 条）。 */
-    suspend fun recentChannelIds(): List<String> = withContext(Dispatchers.IO) {
-        synchronized(lock) { readIdList(migratedPreferences(), RECENT_CHANNELS).take(MAX_RECENT_CHANNELS) }
-    }
-
-    /** 将 [channelId] 记为最近观看（去重并置顶，LRU 最多保留 [MAX_RECENT_CHANNELS] 条）。 */
-    suspend fun recordRecentChannel(channelId: String): List<String> = withContext(Dispatchers.IO) {
-        synchronized(lock) {
-            val prefs = migratedPreferences()
-            val existing = readIdList(prefs, RECENT_CHANNELS)
-            if (channelId.isBlank()) return@synchronized existing.take(MAX_RECENT_CHANNELS)
-            val updated = buildList(MAX_RECENT_CHANNELS) {
-                add(channelId)
-                for (id in existing) {
-                    if (id != channelId && size < MAX_RECENT_CHANNELS) add(id)
-                }
-            }
-            prefs.edit(commit = true) { putString(RECENT_CHANNELS, encodeIdList(updated)) }
-            updated
-        }
-    }
-
-    suspend fun clearRecentChannels() = withContext(Dispatchers.IO) {
-        synchronized(lock) {
-            migratedPreferences().edit(commit = true) { remove(RECENT_CHANNELS) }
-        }
-    }
-
     /** 收藏频道 ID（保持收藏顺序，无重复）。 */
     suspend fun favoriteChannelIds(): List<String> = withContext(Dispatchers.IO) {
-        synchronized(lock) { readIdList(migratedPreferences(), FAVORITE_CHANNELS) }
+        synchronized(lock) { readFavoriteIds(migratedPreferences()) }
     }
 
     suspend fun isFavoriteChannel(channelId: String): Boolean = withContext(Dispatchers.IO) {
         if (channelId.isBlank()) return@withContext false
-        synchronized(lock) { channelId in readIdList(migratedPreferences(), FAVORITE_CHANNELS) }
+        synchronized(lock) { channelId in readFavoriteIds(migratedPreferences()) }
     }
 
     /** 切换频道收藏状态；返回切换后的状态（true = 已收藏，false = 已取消）。 */
@@ -146,7 +113,7 @@ class AppPreferences internal constructor(
         if (channelId.isBlank()) return@withContext false
         synchronized(lock) {
             val prefs = migratedPreferences()
-            val existing = readIdList(prefs, FAVORITE_CHANNELS)
+            val existing = readFavoriteIds(prefs)
             val nowFavorite: Boolean
             val updated = if (channelId in existing) {
                 nowFavorite = false
@@ -164,7 +131,7 @@ class AppPreferences internal constructor(
     suspend fun setFavoriteChannel(channelId: String, favorite: Boolean): List<String> = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val prefs = migratedPreferences()
-            val existing = readIdList(prefs, FAVORITE_CHANNELS)
+            val existing = readFavoriteIds(prefs)
             if (channelId.isBlank()) return@synchronized existing
             val updated = when {
                 favorite && channelId in existing -> existing
@@ -178,8 +145,8 @@ class AppPreferences internal constructor(
         }
     }
 
-    private fun readIdList(prefs: SharedPreferences, key: String): List<String> {
-        val raw = prefs.getString(key, null) ?: return emptyList()
+    private fun readFavoriteIds(prefs: SharedPreferences): List<String> {
+        val raw = prefs.getString(FAVORITE_CHANNELS, null) ?: return emptyList()
         return runCatching {
             val array = JSONArray(raw)
             val seen = linkedSetOf<String>()
@@ -207,8 +174,6 @@ class AppPreferences internal constructor(
     }
 
     companion object {
-        const val MAX_RECENT_CHANNELS = 10
-
         private val lock = Any()
 
         internal fun effectiveIdentity(channel: ChannelEntity): String? =

@@ -119,11 +119,11 @@ private fun failReasonFor(kind: PlaybackErrorKind): FeedbackFailReason = when (k
 }
 
 internal suspend fun Flow<List<ChannelEntity>>.collectChannelUpdates(
-    refreshRecentsAndFavoritesCache: suspend () -> Unit,
+    refreshFavoritesCache: suspend () -> Unit,
     render: suspend (List<ChannelEntity>) -> Unit,
 ) = collectLatest { rows ->
     val ordered = withContext(Dispatchers.Default) { com.kantv.app.catalog.ChannelDirectory.ordered(rows) }
-    refreshRecentsAndFavoritesCache()
+    refreshFavoritesCache()
     render(ordered)
 }
 
@@ -206,7 +206,6 @@ class MainActivity : AppCompatActivity() {
     )
 
     private var channels: List<ChannelEntity> = emptyList()
-    private var recentChannelIds: List<String> = emptyList()
     private var favoriteChannelIds: List<String> = emptyList()
     private var activeChannelId: String? = null
     private var activeChannel: ChannelEntity? = null
@@ -384,7 +383,7 @@ class MainActivity : AppCompatActivity() {
         }
         scope.launch {
             catalogStartup.awaitPreparation()
-            repository.observeChannels().collectChannelUpdates(::refreshRecentsAndFavoritesCache) { newChannels ->
+            repository.observeChannels().collectChannelUpdates(::refreshFavoritesCache) { newChannels ->
                 if (isFinishing || isDestroyed) return@collectChannelUpdates
                 channels = newChannels
                 settingsPanel.refreshChannelListSummary()
@@ -1026,22 +1025,19 @@ class MainActivity : AppCompatActivity() {
         // 断开期间旧 Hub 流可能刚出首帧，不能在清理完成后重新写回已移除的频道。
         if (disconnectingHub && coordinator.activeRequest()?.routeSourceKind == RouteSourceKind.HUB) return
         val played = activeChannel?.takeIf { it.id == channelId } ?: channels.firstOrNull { it.id == channelId }
-        recentChannelIds = (listOf(channelId) + recentChannelIds.filterNot { it == channelId })
-            .take(AppPreferences.MAX_RECENT_CHANNELS)
         val previous = viewingWrite
         viewingWrite = scope.launch {
             previous?.join()
-            recentChannelIds = if (played != null) {
-                PlaybackUxPolicy.persistSuccessfulChannelPlayback(preferences, played)
+            if (played != null) {
+                preferences.saveLastChannel(played)
             } else {
                 preferences.saveLastChannelId(channelId)
-                preferences.recordRecentChannel(channelId)
             }
         }
     }
 
     private suspend fun restoreLastChannel(expectedScreen: Screen = Screen.FULLSCREEN) {
-        refreshRecentsAndFavoritesCache()
+        refreshFavoritesCache()
         val channel = preferences.resolveLastChannel(channels)
         if (isFinishing || isDestroyed || screen != expectedScreen) return
         if (channel == null) {
@@ -1051,12 +1047,8 @@ class MainActivity : AppCompatActivity() {
         play(channel)
     }
 
-    private suspend fun refreshRecentsAndFavoritesCache() {
-        val (recents, favorites) = withContext(Dispatchers.IO) {
-            preferences.recentChannelIds() to preferences.favoriteChannelIds()
-        }
-        recentChannelIds = recents
-        favoriteChannelIds = favorites
+    private suspend fun refreshFavoritesCache() {
+        favoriteChannelIds = preferences.favoriteChannelIds()
     }
 
     private fun toggleFavoriteChannel(channel: ChannelEntity): Boolean {
@@ -1421,7 +1413,6 @@ class MainActivity : AppCompatActivity() {
         override fun showHubSettings() = settingsPanel.showHub()
         override fun showImportAddress() = settingsPanel.showAdvanced()
         override fun chooseFile() = choosePlaylistFile()
-        override fun recentChannelIds() = this@MainActivity.recentChannelIds
         override fun favoriteChannelIds() = this@MainActivity.favoriteChannelIds
     }
 
@@ -1500,7 +1491,7 @@ class MainActivity : AppCompatActivity() {
                 coordinator.updateCandidates(selection, requests)
             }
         }
-        refreshRecentsAndFavoritesCache()
+        refreshFavoritesCache()
         if (isFinishing || isDestroyed) return
         settingsPanel.refreshChannelListSummary()
         when {

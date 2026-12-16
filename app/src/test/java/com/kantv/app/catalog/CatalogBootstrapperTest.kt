@@ -97,7 +97,6 @@ class CatalogBootstrapperTest {
         var rows = listOf(jade, retired)
         for (row in rows) {
             viewing.setFavoriteChannel(row.id, true)
-            viewing.recordRecentChannel(row.id)
         }
         viewing.saveLastChannel(jade)
         CatalogBootstrapper(store).prepare(
@@ -117,7 +116,6 @@ class CatalogBootstrapperTest {
         assertTrue(rows.isEmpty())
         assertTrue(store.pendingRemovedChannelIds.isEmpty())
         assertEquals(listOf(jade.id), viewing.favoriteChannelIds())
-        assertEquals(listOf(jade.id), viewing.recentChannelIds())
         assertEquals(jade.id, viewing.lastChannelId())
     }
 
@@ -143,7 +141,6 @@ class CatalogBootstrapperTest {
         val native = row("untouched", 10, hub)
         var rows = listOf(deleted, mixed, row("unmarked", 8, page), row("empty", 9), native)
         rows.forEach {
-            viewing.recordRecentChannel(it.id)
             viewing.setFavoriteChannel(it.id, true)
         }
         viewing.saveLastChannel(deleted)
@@ -171,7 +168,6 @@ class CatalogBootstrapperTest {
         assertNull(viewing.lastChannelId())
         assertNull(viewing.resolveLastChannel(rows))
         assertEquals(listOf("mixed", "untouched"), viewing.favoriteChannelIds())
-        assertEquals(listOf("untouched", "mixed"), viewing.recentChannelIds())
         viewing.saveLastChannel(mixed)
         viewing.removeChannels(setOf("deleted"))
         assertEquals("mixed", viewing.lastChannelId())

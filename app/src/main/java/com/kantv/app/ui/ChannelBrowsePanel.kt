@@ -35,7 +35,6 @@ class ChannelBrowsePanel(
         fun showHubSettings()
         fun showImportAddress()
         fun chooseFile()
-        fun recentChannelIds(): List<String>
         fun favoriteChannelIds(): List<String>
     }
 
@@ -46,7 +45,7 @@ class ChannelBrowsePanel(
     private var counter: TextView? = null
     private var groups = emptyList<BrowseGroupEntry>()
     private var groupIndex = -1
-    private val focusRowKey = mutableMapOf<String?, String>()
+    private val focusRowKey = mutableMapOf<String, String>()
     private var pendingChannelPosition: Int? = null
     private var focusLayoutListenerArmed = false
 
@@ -65,7 +64,7 @@ class ChannelBrowsePanel(
         val card = panel ?: return
         val previous = groups.getOrNull(groupIndex)
         val current = host.currentChannel()
-        groups = buildBrowseGroupEntries(host.channels(), host.recentChannelIds(), host.favoriteChannelIds())
+        groups = buildBrowseGroupEntries(host.channels(), host.favoriteChannelIds())
         if (groups.isEmpty()) {
             showWelcome(card)
             return
@@ -99,13 +98,12 @@ class ChannelBrowsePanel(
             channelList = list
             card.addView(list, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
-        val title = if (previous != null) previous.title else current?.let(ChannelDirectory::category)
-        val index = groups.indexOfFirst { it.title == title }
-        if (index >= 0) {
-            displayGroup(index, pendingPositionInList(pendingChannelPosition, groups[index].channels.size))
-        } else {
-            displayGroup(groups.indexOfFirst { it.title == null })
-        }
+        val index = resolveBrowseGroupIndex(groups, previous?.title, current)
+        val group = groups[index]
+        val pending = if (group.title == previous?.title) {
+            pendingPositionInList(pendingChannelPosition, group.channels.size)
+        } else null
+        displayGroup(index, pending)
     }
 
     /** 空态：居中的漆金三块欢迎卡；一旦有频道，updateChannelsInPlace 立刻恢复左侧单层频道条。 */
@@ -404,7 +402,6 @@ class ChannelBrowsePanel(
     }
 
     companion object {
-        const val GROUP_RECENTS = "最近观看"
         const val GROUP_FAVORITES = "我的收藏"
         private const val WELCOME_WIDTH_DP = 520
         private const val WELCOME_BUTTON_HEIGHT_DP = 56
@@ -419,28 +416,33 @@ internal const val WELCOME_GUIDE = "连接家庭服务或添加频道列表，�
 
 internal fun welcomeActionLabels(): List<String> = listOf("连接家庭服务", "添加网络列表", "导入本地文件")
 
-internal data class BrowseGroupEntry(val title: String?, val channels: List<ChannelEntity>)
+internal data class BrowseGroupEntry(val title: String, val channels: List<ChannelEntity>)
 
-internal fun groupHeading(title: String?, count: Int): String {
-    val name = title ?: "全部频道"
-    return if (count > 1) "‹ $name ›" else name
+internal fun groupHeading(title: String, count: Int): String =
+    if (count > 1) "‹ $title ›" else title
+
+internal fun resolveBrowseGroupIndex(
+    groups: List<BrowseGroupEntry>,
+    previousTitle: String?,
+    current: ChannelEntity?,
+): Int {
+    val previous = groups.indexOfFirst { it.title == previousTitle }
+    if (previous >= 0) return previous
+    val category = current?.let(ChannelDirectory::category)
+    return groups.indexOfFirst { it.title == category }.coerceAtLeast(0)
 }
 
 internal fun buildBrowseGroupEntries(
     channels: List<ChannelEntity>,
-    recentIds: List<String>,
     favoriteIds: List<String>,
 ): List<BrowseGroupEntry> {
     if (channels.isEmpty()) return emptyList()
-    val byId = channels.associateBy { it.id }
     return buildList {
-        fun addIfPresent(title: String, ids: List<String>) {
-            val rows = ids.distinct().mapNotNull(byId::get)
-            if (rows.isNotEmpty()) add(BrowseGroupEntry(title, rows))
+        if (favoriteIds.isNotEmpty()) {
+            val byId = channels.associateBy { it.id }
+            val favorites = favoriteIds.distinct().mapNotNull(byId::get)
+            if (favorites.isNotEmpty()) add(BrowseGroupEntry(ChannelBrowsePanel.GROUP_FAVORITES, favorites))
         }
-        addIfPresent(ChannelBrowsePanel.GROUP_RECENTS, recentIds)
-        addIfPresent(ChannelBrowsePanel.GROUP_FAVORITES, favoriteIds)
-        add(BrowseGroupEntry(null, channels))
         channels.groupBy(ChannelDirectory::category).forEach { (title, rows) ->
             add(BrowseGroupEntry(title, rows))
         }

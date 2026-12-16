@@ -17,23 +17,21 @@ class AppPreferencesTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
     private val key = "last_successful_channel"
 
-    @Test fun foregroundChannelEmissionReadsMigratedFavoritesAndRecentsBeforeRendering() = runTest {
+    @Test fun foregroundChannelEmissionReadsMigratedFavoritesBeforeRendering() = runTest {
         val prefs = FakeSharedPreferences()
         val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
         val id = HubChannelIdentity.internalId("east")
         val channel = ChannelEntity(id, 2, "east", "东区台", null, null, "", "hub:east")
         var favorites = store.setFavoriteChannel("local", true)
-        var recents = store.recordRecentChannel("local")
-        val rendered = mutableListOf<Pair<List<String>, List<String>>>()
+        val rendered = mutableListOf<List<String>>()
         val observer = CatalogPublication.update {
             // Room may invalidate channels while the writer is still migrating preference ids.
             val job = launch(start = CoroutineStart.UNDISPATCHED) {
                 CatalogPublication.observe(flowOf(listOf(channel))).collectChannelUpdates(
-                    refreshRecentsAndFavoritesCache = {
-                        recents = store.recentChannelIds()
+                    refreshFavoritesCache = {
                         favorites = store.favoriteChannelIds()
                     },
-                    render = { rendered.add(favorites to recents) },
+                    render = { rendered.add(favorites) },
                 )
             }
             assertTrue(rendered.isEmpty())
@@ -41,7 +39,7 @@ class AppPreferencesTest {
             job
         }
         observer.join()
-        assertEquals(listOf(listOf(id) to listOf(id)), rendered)
+        assertEquals(listOf(listOf(id)), rendered)
     }
 
     @Test fun readsSingleStringAndIgnoresUnrelatedEntriesInEitherOrder() {
@@ -115,31 +113,6 @@ class AppPreferencesTest {
         assertEquals("new", AppPreferences({ alreadySaved }, { file }).lastChannelId())
     }
 
-    @Test fun recentChannelsMaintainLruOrderCappedAtTen() = runTest {
-        val prefs = FakeSharedPreferences()
-        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
-        assertEquals(emptyList<String>(), store.recentChannelIds())
-
-        for (i in 1..12) {
-            store.recordRecentChannel("ch-$i")
-        }
-        assertEquals((12 downTo 3).map { "ch-$it" }, store.recentChannelIds())
-
-        // Re-watching an older channel promotes it to front without duplicates.
-        val promoted = store.recordRecentChannel("ch-5")
-        assertEquals(10, promoted.size)
-        assertEquals("ch-5", promoted.first())
-        assertEquals(listOf("ch-5", "ch-12", "ch-11", "ch-10", "ch-9", "ch-8", "ch-7", "ch-6", "ch-4", "ch-3"), promoted)
-
-        // Blank IDs are ignored and persisted state is shared across instances.
-        assertEquals(promoted, store.recordRecentChannel("   "))
-        val reopened = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
-        assertEquals(promoted, reopened.recentChannelIds())
-
-        reopened.clearRecentChannels()
-        assertEquals(emptyList<String>(), store.recentChannelIds())
-    }
-
     @Test fun favoriteChannelsPreserveOrderAndToggleIdempotently() = runTest {
         val prefs = FakeSharedPreferences()
         val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
@@ -172,14 +145,12 @@ class AppPreferencesTest {
         val channel = ChannelEntity(canonical, 2, "east", "东区台", null, null, "", "hub:east")
         store.saveLastChannelId("one")
         for (id in listOf("one", "another", "two", canonical, "last")) {
-            store.recordRecentChannel(id)
             store.toggleFavoriteChannel(id)
         }
         val replacements = mapOf("one" to channel, "two" to channel)
         repeat(2) { store.replaceHubChannelIds(replacements) }
         assertEquals(canonical, store.lastChannelId())
         assertEquals(listOf(canonical, "another", "last"), store.favoriteChannelIds())
-        assertEquals(listOf("last", canonical, "another"), store.recentChannelIds())
         val movedAgain = channel.copy(id = "changed")
         assertEquals(movedAgain, store.resolveLastChannel(listOf(movedAgain)))
     }

@@ -146,7 +146,6 @@ class HubPairingServiceTest {
         config.saveUserConfiguration("http://old.lan", HubTokenUpdate.KeepExisting)
         viewing.saveLastChannelId("old")
         for (id in listOf("old", "shared")) {
-            viewing.recordRecentChannel(id)
             viewing.setFavoriteChannel(id, true)
         }
         removedIds = setOf("old")
@@ -154,7 +153,6 @@ class HubPairingServiceTest {
         assertEquals(setOf("old"), switched.removedIds)
         viewing.removeChannels(switched.removedIds)
         assertNull(viewing.lastChannelId())
-        assertEquals(listOf("shared"), viewing.recentChannelIds())
         assertEquals(listOf("shared"), viewing.favoriteChannelIds())
         val same = service.connectAndSync("new.lan", HubTokenUpdate.KeepExisting) as HubPairingResult.Connected
         assertTrue(same.removedIds.isEmpty())
@@ -175,7 +173,6 @@ class HubPairingServiceTest {
         val viewing = AppPreferences({ viewingPrefs }, { error("already migrated") })
         viewing.saveLastChannel(rows.first())
         for (id in listOf("hub", "mixed")) {
-            viewing.recordRecentChannel(id)
             viewing.setFavoriteChannel(id, true)
         }
         val removed = service.disconnect(
@@ -191,7 +188,6 @@ class HubPairingServiceTest {
         val sources = rows.map { CatalogSourceCodec.decode(it.encryptedRequest).single() }
         assertEquals(listOf(m3u, hub.copy(owners = setOf("local-import")), legacy.copy(owners = emptySet()), m3u), sources)
         assertNull(viewing.lastChannelId())
-        assertEquals(listOf("mixed"), viewing.recentChannelIds())
         assertEquals(listOf("mixed"), viewing.favoriteChannelIds())
         assertNull(registry.subscription())
         assertTrue(aliases.current().isEmpty)
