@@ -622,7 +622,6 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.db.query_one('SELECT bitrate_kbps FROM sources')['bitrate_kbps'], 800)
         builder = OutputBuilder(self.cfg, self.db)
         items = builder._collect_items()
-        self.assertIn(url, builder.render_txt(items))
         self.assertIn(url, builder.render_m3u(items))
         self.assertFalse(builder._collect_media3_items())
         self.assertFalse(Hub(self.cfg, self.db).build_subscription('flv')['channels'][0].get('routes'))
@@ -999,10 +998,10 @@ class TestQuality(unittest.TestCase):
         for _ in range(2):
             self.db.set_meta('schema_version', 10)
             self.db.migrate()
-        self.assertEqual(self.db.get_meta('schema_version'), '11')
+        self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
         self.assertEqual(len(self.db.query('SELECT * FROM source_origins WHERE source_id=?',
                                            (row['id'],))), 2)
-        self.assertEqual(schema.SCHEMA_VERSION, 11)
+        self.assertEqual(schema.SCHEMA_VERSION, 12)
 
     def test_hub_feedback_reverification_and_status(self):
         row = self.activate()
@@ -1354,6 +1353,41 @@ class TestQuality(unittest.TestCase):
         for i, k in enumerate(('sa', 'sb', 'sc')):
             net.data[k] = tag + footer + aac + bytes([i])
         self.assertEqual(classify_verdict(probe_m3u8(net, ROOT+'master', None), {})[0], 'ok')
+
+    def test_active_reverify_prioritizes_feedback_flagged_over_stale_rank0(self):
+        """事件驱动复验：同一频道内被回流清空 media_verified_at 的 rank=2 路线严格优先于超龄 rank=0。"""
+        r0 = self.activate(ROOT + 'r0')
+        r1 = self.activate(ROOT + 'r1')
+        r2 = self.activate(ROOT + 'r2')
+        now = utcnow()
+        self.db.execute('DELETE FROM lineups')
+        for rank, row in enumerate((r0, r1, r2)):
+            self.db.execute('INSERT INTO lineups VALUES (?,?,?,?)', ('CCTV1', row['id'], rank, now))
+        self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?', (iso_plus_hours(-13), r0['id']))
+        self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?', (now, r1['id']))
+        self.db.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (r2['id'],))
+        self.cfg.settings['active_reverify_per_round'] = 1
+        picked = self.verifier._active_reverify()
+        self.assertEqual([r['id'] for r in picked], [r2['id']])
+
+    def test_active_reverify_first_strike_sets_retry_pending_without_demote(self):
+        """活跃复验首次失败（streak < 2）不降级，仅回报 reverify_retry_pending 供调度器安排快复核。"""
+        row = self.activate(ROOT + 'slow1')
+        self.db.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (row['id'],))
+        self.verifier.net = FakeNet()
+        slow = dict(HD_MEDIA, alive=True, av='video', ratio=0.95)
+        with patch('app.verifier.probe', return_value=slow):
+            res1 = self.verifier.run_active_reverify()
+        self.assertEqual(res1['reverify_retry_pending'], 1)
+        self.assertEqual(res1['demoted'], 0)
+        cur = self.db.query_one('SELECT status, media_verified_at FROM sources WHERE id=?', (row['id'],))
+        self.assertEqual((cur['status'], cur['media_verified_at']), ('active', None))
+        # 第 2 次连续确认失败后才降级
+        with patch('app.verifier.probe', return_value=slow):
+            res2 = self.verifier.run_active_reverify()
+        self.assertEqual(res2['demoted'], 1)
+        cur2 = self.db.query_one('SELECT status FROM sources WHERE id=?', (row['id'],))
+        self.assertEqual(cur2['status'], 'candidate')
 
 
 class TestBroadcastTS(unittest.TestCase):

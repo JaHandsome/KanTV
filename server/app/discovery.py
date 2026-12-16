@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from app import urlkey
 from app.db import delivery_profile, utcnow, iso_plus_hours
@@ -159,37 +160,71 @@ class RepoProvider(object):
         self.parser = parser or ChannelParser(cfg)
 
     def _fetch_repo(self, row):
-        """拉取单个仓库文件：jsDelivr 优先，失败切 ghproxy；返回 (text, ok) 或 (None, False)。"""
+        """拉取单个仓库文件：jsDelivr 优先，失败切 ghproxy；返回 (text, used_url) 或 (None, None)。"""
         limit = int(self.cfg.settings['network']['repo_fetch_limit'])
         urls = [self.net.jsdelivr_url(row['repo'], row['branch'], row['path'])]
         if row['channel'] == 'jsdelivr':
             urls.append(self.net.ghproxy_url(row['repo'], row['branch'], row['path']))
-        for url in urls:
+        for idx, url in enumerate(urls):
             try:
                 body = self.net.fetch_retry(url, limit=limit)
                 return body.decode('utf-8', 'ignore'), url
             except Exception as e:  # noqa: BLE001 - 单仓失败只记日志不中断
-                log.error('仓库拉取失败 %s: %s', row['repo'], redact_exc(e))
+                if idx + 1 < len(urls):
+                    log.warning('仓库拉取失败(将切备用通道) %s: %s',
+                                row['repo'], redact_exc(e))
+                else:
+                    log.error('仓库拉取失败 %s: %s', row['repo'], redact_exc(e))
         return None, None
 
     def collect(self):
         out = []
         repos = self.db.query('SELECT * FROM repos WHERE enabled=1')
-        for row in repos:
+        if not repos:
+            return out
+        limits = self.cfg.settings.get('limits') if isinstance(self.cfg.settings, dict) else None
+        net_conc = int((limits or {}).get('net_concurrency', 16))
+        workers = max(1, min(len(repos), net_conc))
+
+        def _fetch_one(row):
             try:
-                text, used_url = self._fetch_repo(row)
+                return self._fetch_repo(row), None
+            except Exception as e:  # noqa: BLE001 - 单仓异常不杀整轮
+                return (None, None), e
+
+        if workers == 1:
+            fetched = [_fetch_one(row) for row in repos]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_fetch_one, row) for row in repos]
+                fetched = [f.result() for f in futs]
+
+        fetch_only = []
+        fetch_ok = []
+        for row, ((text, _used_url), fetch_err) in zip(repos, fetched):
+            if fetch_err is not None:
+                log.error('仓库 %s 处理异常: %s', row['repo'], redact_exc(fetch_err))
+                continue
+            try:
                 now = utcnow()
                 if text is None:
-                    self.db.execute('UPDATE repos SET last_fetch=? WHERE id=?', (now, row['id']))
+                    fetch_only.append((now, row['id']))
                     continue
                 entries = parse_playlist(self.parser, text, row['path'])
                 out.append(('%s:%s@%s' % (row['channel'], row['repo'], row['branch']), entries))
-                self.db.execute('UPDATE repos SET last_fetch=?, last_ok=? WHERE id=?',
-                                (now, now, row['id']))
+                fetch_ok.append((now, now, row['id']))
                 log.info('仓库 %s@%s/%s: 解析 %d 条',
                          row['repo'], row['branch'], row['path'], len(entries))
             except Exception as e:  # noqa: BLE001 - 单仓异常不杀整轮
                 log.error('仓库 %s 处理异常: %s', row['repo'], redact_exc(e))
+        if fetch_only or fetch_ok:
+            with self.db.transaction() as conn:
+                self.db.mark_non_deliverable()
+                if fetch_only:
+                    conn.executemany('UPDATE repos SET last_fetch=? WHERE id=?', fetch_only)
+                if fetch_ok:
+                    conn.executemany('UPDATE repos SET last_fetch=?, last_ok=? WHERE id=?',
+                                     fetch_ok)
         return out
 
 
@@ -515,6 +550,35 @@ class UrlListProvider(object):
         key = item.get('id') or item.get('url')
         _URL_LIST_LAST_FETCH[key] = time.monotonic()
 
+    def next_due_seconds(self):
+        """距最早一条配置了 refresh_minutes 的启用清单到期的秒数；无则返回 None。"""
+        now = time.monotonic()
+        waits = []
+        for item in self._lists():
+            if not item.get('enabled', False):
+                continue
+            refresh = item.get('refresh_minutes')
+            if refresh is None:
+                continue
+            try:
+                interval = float(refresh) * 60.0
+            except (TypeError, ValueError):
+                continue
+            if interval <= 0:
+                continue
+            key = item.get('id') or item.get('url')
+            last = _URL_LIST_LAST_FETCH.get(key)
+            if last is None:
+                waits.append(0.0)
+            else:
+                waits.append(max(0.0, interval - (now - last)))
+        return min(waits) if waits else None
+
+    def has_due_lists(self):
+        """是否存在已到期且配置了 refresh_minutes 的启用清单。"""
+        due = self.next_due_seconds()
+        return due is not None and due <= 0.0
+
 
 class SourceDiscovery(object):
     """源发现编排：Provider 遍历 -> 规则过滤 -> 去重入库。
@@ -707,6 +771,8 @@ class SourceDiscovery(object):
 
         # 3) 清单声明作为一个快照刷新；无媒体声明的普通发现不覆盖探测事实。
         to_insert, to_touch, to_refresh, to_invalidate = [], [], [], []
+        to_unfreeze_basic, to_unfreeze_reverify = [], []
+        deliverable_changed = False
         new = dup = 0
         for uk, rec in seen.items():
             old = existing.get(uk) or by_hash.get(rec['url_hash'])
@@ -714,6 +780,7 @@ class SourceDiscovery(object):
                 dup += 1
                 sid = old['id']
                 same_origin = old['origin'] == rec['origin']
+                url_rotated = old['url'] != rec['url']
                 # 旧内联密钥确证清单所有权；该声明撤销时完整清理一次。
                 revoked_key = (same_origin and rec['_dict_entry']
                                and old['drm_key'] and not rec['drm_key'])
@@ -727,22 +794,35 @@ class SourceDiscovery(object):
                 # 沿用新签名 URL 的 last-writer 语义；明确声明变化时来源和
                 # 媒体快照一起换，避免 B 的 URL 混用 A 的密钥与验证。
                 refresh_media = (revoked_key or
-                                 ((same_origin or old['url'] != rec['url'])
+                                 ((same_origin or url_rotated)
                                   and (declared_changed or unsafe_direct)))
                 media = tuple(rec[field] if refresh_media else old[field]
                               for field in media_fields)
                 changed = refresh_media and media != tuple(old[field] for field in media_fields)
-                if old['url'] == rec['url'] and old['url_key'] == uk and not changed:
+                if not url_rotated and old['url_key'] == uk and not changed:
                     to_touch.append((now, sid))
                 else:
-                    observed_at = now if old['url'] != rec['url'] else old['url_observed_at']
+                    observed_at = now if url_rotated else old['url_observed_at']
                     origin = rec['origin'] if refresh_media else old['origin']
                     to_refresh.append((now, rec['url'], rec['url_hash'], uk,
                                        rec['key_source'], observed_at, origin) + media + (sid,))
+                # 签名 URL 轮换解冻：收到同 url_key 的新签名 URL 时，清除旧 token 遗留的退避与连败；
+                # 若原源因旧签名过期进入 dead 或带退避/expired 的 candidate，立即恢复可验证态。
+                if url_rotated and old['status'] != 'blacklisted' and not rec['_ipv6_disabled']:
+                    if (old['status'] == 'dead'
+                            or (old['status'] == 'candidate'
+                                and (old['backoff_until'] or old['verdict_reason'] == 'expired'))):
+                        to_unfreeze_reverify.append(sid)
+                    else:
+                        to_unfreeze_basic.append(sid)
                 restored = (old['status'] == 'unsupported' and old['verdict_reason'] == 'ipv6_disabled'
                             and not rec['_ipv6_disabled'] and rec['status'] != 'blacklisted')
                 if changed or restored or old['status'] == COLLISION_ORPHAN_STATUS:
                     to_invalidate.append(sid)
+                if old['status'] == 'active' and (url_rotated or changed or rec['_ipv6_disabled']):
+                    deliverable_changed = True
+                if sid in to_invalidate and old['status'] == 'active':
+                    deliverable_changed = True
             else:
                 to_insert.append((
                     rec['url'], rec['url_hash'], rec['url_key'], rec['key_source'],
@@ -750,9 +830,14 @@ class SourceDiscovery(object):
                     rec['av'], rec['score'], now, now, now,
                     rec['container'], rec['encryption'], rec['drm'], rec['keyformat'],
                     rec['kid'], rec['drm_key'], rec['caps_required'], rec['profile']))
+                if rec['status'] == 'active':
+                    deliverable_changed = True
                 new += 1
+        self._last_ingest_changed = deliverable_changed
         # 媒体快照、验证失效与线路撤回须同一事务，避免中间态被投递。
         with self.db.transaction() as conn:
+            if not deliverable_changed:
+                self.db.mark_non_deliverable()
             if to_insert:
                 conn.executemany(
                     'INSERT OR IGNORE INTO sources'
@@ -769,13 +854,28 @@ class SourceDiscovery(object):
                     'UPDATE sources SET last_seen=?, url=?, url_hash=?, url_key=?, key_source=?,'
                     ' url_observed_at=?, origin=?, container=?, encryption=?, drm=?, keyformat=?, kid=?,'
                     ' drm_key=?, caps_required=?, profile=? WHERE id=?', to_refresh)
+            if to_unfreeze_basic:
+                conn.executemany(
+                    'UPDATE sources SET backoff_until=NULL, dead_backoff_until=NULL, '
+                    'fail_streak=0 WHERE id=?', [(sid,) for sid in to_unfreeze_basic])
+            if to_unfreeze_reverify:
+                conn.executemany(
+                    "UPDATE sources SET status='candidate', dead_since=NULL, "
+                    'dead_backoff_until=NULL, backoff_until=NULL, fail_streak=0, ok_streak=0, '
+                    'last_verified=NULL, media_verified_at=NULL, '
+                    "verdict_reason=CASE WHEN verdict_reason='expired' THEN NULL ELSE verdict_reason END "
+                    'WHERE id=?', [(sid,) for sid in to_unfreeze_reverify])
+                conn.executemany(
+                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ?",
+                    [(sid, sid) for sid in to_unfreeze_reverify])
             if to_invalidate:
                 conn.executemany(
                     "UPDATE sources SET status=CASE WHEN status='blacklisted' THEN status "
                     "ELSE 'candidate' END, av=NULL, last_verified=NULL, verdict_reason=NULL, "
                     "media_verified_at=NULL,quality_tier=NULL,quality_label=NULL,width=NULL,height=NULL,"
                     "fps=NULL,bitrate_kbps=NULL,video_codec=NULL,audio_codec=NULL,has_audio=NULL,"
-                    "ttfb_ms=NULL,backoff_until=NULL WHERE id=?", [(sid,) for sid in to_invalidate])
+                    "ttfb_ms=NULL,backoff_until=NULL,dead_backoff_until=NULL WHERE id=?",
+                    [(sid,) for sid in to_invalidate])
                 conn.executemany('DELETE FROM lineups WHERE source_id=?',
                                 [(sid,) for sid in to_invalidate])
                 conn.executemany("DELETE FROM meta WHERE key='slow_retry:' || ?",
@@ -792,23 +892,60 @@ class SourceDiscovery(object):
                              [(rec['channel_key'], uk) for uk, rec in seen.items() if rec['channel_key']])
         return new, dup, blocked
 
+    def import_seed(self):
+        """仅加载本地 data/seed/ 种子文件（零网络调用，供冷启动绑定 HTTP 前同步执行）。"""
+        stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
+        if self.db.get_meta('seed_imported') is not None:
+            return stats
+        seeds = SeedProvider(self.cfg, self.parser).entries()
+        n, d, b = self.ingest(seeds, 'seed')
+        stats['discovered'] = len(seeds)
+        stats['new'] = n
+        stats['dup'] = d
+        stats['blocked'] = b
+        stats['changed'] = bool(getattr(self, '_last_ingest_changed', False))
+        self.db.set_meta('seed_imported', utcnow(), affects_deliverables=False)
+        log.info('种子导入完成: %d 条 (新增 %d, 重复 %d, 黑名单 %d)',
+                 len(seeds), n, d, b)
+        return stats
+
+    def has_due_url_lists(self):
+        """是否存在已到期且配置了 refresh_minutes 的启用 URL 清单。"""
+        return UrlListProvider(self.cfg, self.net, self.parser).has_due_lists()
+
+    def next_url_list_wait(self):
+        """距下一次 URL 清单刷新到期的秒数（无配置返回 None）。"""
+        return UrlListProvider(self.cfg, self.net, self.parser).next_due_seconds()
+
+    def run_url_lists(self):
+        """仅执行任意 URL 清单通道（响应 UrlListProvider.refresh_minutes 独立周期）。"""
+        stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
+        for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect():
+            try:
+                n, d, b = self.ingest(entries, origin)
+                stats['discovered'] += len(entries)
+                stats['new'] += n
+                stats['dup'] += d
+                stats['blocked'] += b
+                if getattr(self, '_last_ingest_changed', False):
+                    stats['changed'] = True
+                log.info('通道 %s: 新增 %d, 重复 %d, 黑名单 %d', origin, n, d, b)
+            except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
+                log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
+        return stats
+
     # ---------- 主流程 ----------
     def run(self):
         """一轮源发现：种子兜底 + Provider 遍历，返回统计 dict。"""
-        stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0}
+        stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
         self.ensure_repos()
 
         # 种子导入（仅一次；tools/import_seed.py 与 main.py 冷启动共用本逻辑）
-        if self.db.get_meta('seed_imported') is None:
-            seeds = SeedProvider(self.cfg, self.parser).entries()
-            n, d, b = self.ingest(seeds, 'seed')
-            stats['discovered'] += len(seeds)
-            stats['new'] += n
-            stats['dup'] += d
-            stats['blocked'] += b
-            self.db.set_meta('seed_imported', utcnow())
-            log.info('种子导入完成: %d 条 (新增 %d, 重复 %d, 黑名单 %d)',
-                     len(seeds), n, d, b)
+        seed_stats = self.import_seed()
+        for k in ('discovered', 'new', 'dup', 'blocked'):
+            stats[k] += seed_stats[k]
+        if seed_stats['changed']:
+            stats['changed'] = True
 
         # 挖矿通道（先于仓库拉取：新入库仓库下轮才参与，本轮只扩 repos 表）
         try:
@@ -826,22 +963,19 @@ class SourceDiscovery(object):
                 stats['new'] += n
                 stats['dup'] += d
                 stats['blocked'] += b
+                if getattr(self, '_last_ingest_changed', False):
+                    stats['changed'] = True
                 log.info('通道 %s: 新增 %d, 重复 %d, 黑名单 %d', origin, n, d, b)
             except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
                 log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
 
         # 任意 URL 清单通道（HK MPD 路线；enabled 默认 false -> 零网络调用）
         try:
-            for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect():
-                try:
-                    n, d, b = self.ingest(entries, origin)
-                    stats['discovered'] += len(entries)
-                    stats['new'] += n
-                    stats['dup'] += d
-                    stats['blocked'] += b
-                    log.info('通道 %s: 新增 %d, 重复 %d, 黑名单 %d', origin, n, d, b)
-                except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
-                    log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
+            ul_stats = self.run_url_lists()
+            for k in ('discovered', 'new', 'dup', 'blocked'):
+                stats[k] += ul_stats[k]
+            if ul_stats['changed']:
+                stats['changed'] = True
         except Exception as e:  # noqa: BLE001 - URL 清单通道异常不影响主流程
             log.error('URL 清单通道异常: %s', redact_exc(e))
 

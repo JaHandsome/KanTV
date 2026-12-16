@@ -194,8 +194,8 @@ class TestV5Migration(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn('uq_sources_url', idx)
         self.assertIn('uq_sources_url_key', idx)
-        self.assertIn('idx_sources_url_key', idx)
-        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))  # v9（含 v7 playback_reports）
+        self.assertNotIn('idx_sources_url_key', idx)
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
         db.close()
 
     def test_backfill_zero_change_on_plain_urls(self):
@@ -337,6 +337,61 @@ class TestIngestDedupRefresh(unittest.TestCase):
         self.assertNotEqual(row['url_key'], row['url_hash'])
         p = self.disc._signed_params(TVB_A)
         self.assertEqual(row['url_key'], urlkey.url_key(TVB_A, p))
+
+    def test_signature_rotation_unfreezes_backed_off_candidate(self):
+        """签名轮换解冻：处于 403/过期退避的 candidate 收到新签名后清退避并立即进入待验证队列。"""
+        from app.db import iso_plus_hours
+        self.disc.ingest([{'url': TVB_A, 'name': '翡翠台'}], 'test')
+        sid = self.db.query_one('SELECT id FROM sources')['id']
+        self.db.execute(
+            "UPDATE sources SET status='candidate', fail_streak=3, backoff_until=?, "
+            "verdict_reason='expired', last_verified='2020-01-01T00:00:00Z' WHERE id=?",
+            (iso_plus_hours(720), sid))
+        v = Verifier(self.cfg, self.db, None)
+        self.assertEqual(v._select_batch(10), [])   # 退避中不可选
+
+        self.disc.ingest([{'url': TVB_B, 'name': '翡翠台'}], 'test')
+        row = self.db.query_one(
+            'SELECT url, status, fail_streak, backoff_until, last_verified FROM sources WHERE id=?',
+            (sid,))
+        self.assertEqual(row['url'], TVB_B)
+        self.assertEqual(row['status'], 'candidate')
+        self.assertEqual(row['fail_streak'], 0)
+        self.assertIsNone(row['backoff_until'])
+        self.assertIsNone(row['last_verified'])
+        self.assertEqual([r['id'] for r in v._select_batch(10)], [sid])
+
+    def test_signature_rotation_promotes_dead_back_to_candidate(self):
+        """签名轮换复活：dead 源收到新签名后清退避并转回 candidate 待验证。"""
+        from app.db import iso_plus_hours
+        self.disc.ingest([{'url': TVB_A, 'name': '翡翠台'}], 'test')
+        sid = self.db.query_one('SELECT id FROM sources')['id']
+        self.db.execute(
+            "UPDATE sources SET status='dead', fail_streak=5, dead_since='2020-01-01T00:00:00Z', "
+            "dead_backoff_until=?, backoff_until=?, last_verified='2020-01-01T00:00:00Z' WHERE id=?",
+            (iso_plus_hours(168), iso_plus_hours(720), sid))
+
+        self.disc.ingest([{'url': TVB_B, 'name': '翡翠台'}], 'test')
+        row = self.db.query_one(
+            'SELECT url, status, fail_streak, backoff_until, dead_since, dead_backoff_until, '
+            'last_verified FROM sources WHERE id=?', (sid,))
+        self.assertEqual(row['url'], TVB_B)
+        self.assertEqual(row['status'], 'candidate')
+        self.assertEqual(row['fail_streak'], 0)
+        self.assertIsNone(row['backoff_until'])
+        self.assertIsNone(row['dead_since'])
+        self.assertIsNone(row['dead_backoff_until'])
+        self.assertIsNone(row['last_verified'])
+
+    def test_signature_rotation_never_unfreezes_blacklisted(self):
+        """黑名单源即使收到新签名也不得自动解冻或转回 candidate。"""
+        self.disc.ingest([{'url': TVB_A, 'name': '翡翠台'}], 'test')
+        sid = self.db.query_one('SELECT id FROM sources')['id']
+        self.db.execute("UPDATE sources SET status='blacklisted', fail_streak=2 WHERE id=?", (sid,))
+        self.disc.ingest([{'url': TVB_B, 'name': '翡翠台'}], 'test')
+        row = self.db.query_one('SELECT status, fail_streak FROM sources WHERE id=?', (sid,))
+        self.assertEqual(row['status'], 'blacklisted')
+        self.assertEqual(row['fail_streak'], 2)
 
 
 # --------------------------- verifier 对齐 ---------------------------

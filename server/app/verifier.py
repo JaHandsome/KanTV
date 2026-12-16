@@ -1203,6 +1203,7 @@ class Verifier(object):
         self.cfg = cfg
         self.db = db
         self.net = net
+        self._record_flags = None
 
     # ---------- 配置读取（零硬编码，全部外置） ----------
     def _client_caps(self):
@@ -1241,13 +1242,20 @@ class Verifier(object):
     def _guarded_record(self, conn, source, result, duration_ms):
         """批事务内隔离单条落库。失败只回滚该条，已写入的其他源保留。"""
         conn.execute('SAVEPOINT verify_one')
+        flags = {}
+        prev_flags = self._record_flags
+        self._record_flags = flags
         try:
             verdict = self._apply_record(conn, source, result, duration_ms)
         except Exception:
             conn.execute('ROLLBACK TO verify_one')
             conn.execute('RELEASE verify_one')
+            self._last_guarded_flags = {}
             raise
+        finally:
+            self._record_flags = prev_flags
         conn.execute('RELEASE verify_one')
+        self._last_guarded_flags = flags
         return verdict
 
     def _apply_record(self, conn, source, result, duration_ms):
@@ -1355,9 +1363,13 @@ class Verifier(object):
                     conn.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
                     conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
                                  (retry_key, str(streak)))
+                    if self._record_flags is not None:
+                        self._record_flags['reverify_retry'] = True
                     return verdict
             conn.execute("UPDATE sources SET status='candidate' WHERE id=?", (sid,))
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
+            if self._record_flags is not None:
+                self._record_flags['demoted'] = True
         conn.execute('DELETE FROM meta WHERE key=?', (retry_key,))
         if verdict == 'abnormal' and verdict_reason in RETRYABLE_MEDIA_REASONS:
             # 只记录连续判定。分辨率和音轨是否允许提前复验由选批时的配置决定。
@@ -1531,15 +1543,16 @@ class Verifier(object):
             WITH due AS (
                 SELECT s.id, l.rank, ROW_NUMBER() OVER (
                     PARTITION BY s.channel_key, l.rank
-                    ORDER BY s.media_verified_at, s.score DESC, s.id) AS turn
+                    ORDER BY (s.media_verified_at IS NOT NULL), s.media_verified_at,
+                             s.score DESC, s.id) AS turn
                 FROM sources s LEFT JOIN lineups l
                   ON s.id=l.source_id AND l.channel_key=s.channel_key
                 WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
                   AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
-            ORDER BY (due.rank IS NULL), due.rank, due.turn, s.media_verified_at,
-                     s.score DESC, s.id LIMIT ?""", channels + (cutoff, quota))
+            ORDER BY (due.rank IS NULL), (s.media_verified_at IS NOT NULL), due.rank, due.turn,
+                     s.media_verified_at, s.score DESC, s.id LIMIT ?""", channels + (cutoff, quota))
 
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
@@ -1698,7 +1711,11 @@ class Verifier(object):
                 return False
         return True
 
-    def run(self):
+    def run_active_reverify(self):
+        """仅针对在役待复验源（如回流触发或首击二次确认）的快速验证轮。"""
+        return self.run(active_only=True)
+
+    def run(self, active_only=False):
         """一轮增量验证：batch_size 条、time_budget 分钟预算；返回统计 dict。
 
         批内先收集全部结果，再做整批熔断判定，最后逐条 record()：熔断时零落库
@@ -1713,32 +1730,35 @@ class Verifier(object):
         schemes = self.cfg.rules.get('unsupported_schemes')
         probe_bytes = self.cfg.settings.get('aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes'])
         batch = self._active_reverify()
-        if any(row['quality_tier'] == 'pending' for row in batch):
-            batch_size = max(0, batch_size - len(batch))
-        if batch_size:
-            batch.extend(self._select_batch(batch_size))
-        # 2026-09-25（方案C）：陈旧拉黑复核配额，独立于候选批次追加
-        if self.cfg.settings.get('blacklist_recheck_enabled',
-                                 DEFAULT_SETTINGS['blacklist_recheck_enabled']):
-            quota = int(self.cfg.settings.get(
-                'blacklist_recheck_per_round',
-                DEFAULT_SETTINGS['blacklist_recheck_per_round']))
-            recheck = self._select_blacklist_recheck(quota)
-            if recheck:
-                log.info('验证轮: 追加陈旧拉黑复核 %d 条', len(recheck))
-                batch = batch + recheck
+        if not active_only:
+            if any(row['quality_tier'] == 'pending' for row in batch):
+                batch_size = max(0, batch_size - len(batch))
+            if batch_size:
+                batch.extend(self._select_batch(batch_size))
+            # 2026-09-25（方案C）：陈旧拉黑复核配额，独立于候选批次追加
+            if self.cfg.settings.get('blacklist_recheck_enabled',
+                                     DEFAULT_SETTINGS['blacklist_recheck_enabled']):
+                quota = int(self.cfg.settings.get(
+                    'blacklist_recheck_per_round',
+                    DEFAULT_SETTINGS['blacklist_recheck_per_round']))
+                recheck = self._select_blacklist_recheck(quota)
+                if recheck:
+                    log.info('验证轮: 追加陈旧拉黑复核 %d 条', len(recheck))
+                    batch = batch + recheck
         if not batch:
             log.info('验证轮: 无待验证候选')
             return {'batch': 0, 'ok': 0, 'abnormal': 0, 'fail': 0, 'unsupported': 0,
                     'need_key': 0, 'need_client_cap': 0, 'timeout': False,
-                    'circuit_open': False}
+                    'circuit_open': False, 'reverify_retry_pending': 0,
+                    'demoted': 0, 'changed': False}
         log.info('验证轮: 取 %d 条候选 (预算 %.0f 分钟)', len(batch), budget_s / 60)
         # 预算用单调钟。墙上时钟前跳会在第一条结果后把本轮掐掉并禁用熔断；
         # 回拨则会把预算撑过整个批次，验证一直占着调度线程。
         deadline = time.monotonic() + budget_s
         stats = {'batch': len(batch), 'ok': 0, 'abnormal': 0, 'fail': 0,
                  'unsupported': 0, 'need_key': 0, 'need_client_cap': 0, 'timeout': False,
-                 'circuit_open': False}
+                 'circuit_open': False, 'reverify_retry_pending': 0,
+                 'demoted': 0, 'changed': False}
         ua = self.net.ua
         requested = limits.get('media_concurrency', DEFAULT_SETTINGS['limits']['media_concurrency'])
         media_gate = threading.BoundedSemaphore(max(1, min(int(requested), concurrency)))
@@ -1809,5 +1829,13 @@ class Verifier(object):
                         continue
                     if verdict in stats:
                         stats[verdict] += 1
+                    flags = getattr(self, '_last_guarded_flags', None) or {}
+                    if flags.get('reverify_retry'):
+                        stats['reverify_retry_pending'] += 1
+                    if flags.get('demoted'):
+                        stats['demoted'] += 1
+                stats['changed'] = bool(stats['ok'] or stats['demoted'])
+                if not stats['changed']:
+                    self.db.mark_non_deliverable()
         log.info('验证轮完成: %s', stats)
         return stats

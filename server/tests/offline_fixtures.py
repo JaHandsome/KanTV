@@ -35,7 +35,6 @@ def write_test_config(root):
         shutil.copyfile(os.path.join(SERVER_ROOT, 'config', name),
                         os.path.join(config_dir, name))
     settings = copy.deepcopy(DEFAULT_SETTINGS)
-    settings['http']['snippet_host'] = 'example.invalid'
     settings['client_caps'] = {'version': 'offline-test', 'caps': {'dash_clearkey': True}}
     settings['signed_url_params_by_host'] = {
         'edgeware.tvb.com': ['sig', 'ts', 'c', 'ext_start_limit', 'int_start_limit'],

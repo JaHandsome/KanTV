@@ -23,7 +23,6 @@ DEFAULT_SETTINGS = {
     'http': {
         'host': '0.0.0.0',
         'port': 8420,
-        'snippet_host': 'localhost',
     },
     'schedule': {
         'discovery_hours': 6,
@@ -362,8 +361,3 @@ class Config(object):
         """http://host:port（监听地址）。"""
         http = self.settings['http']
         return 'http://%s:%d' % (http['host'], http['port'])
-
-    def snippet_url(self):
-        """tvbox_lives_snippet.json 里指向 live.txt 的订阅地址（对局域网暴露的地址）。"""
-        http = self.settings['http']
-        return 'http://%s:%d/live.txt' % (http['snippet_host'], http['port'])

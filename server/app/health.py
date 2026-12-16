@@ -1,5 +1,6 @@
 """Tiered liveness probes and throughput-aware Media3 lineup selection."""
 import hashlib
+import re
 import xml.etree.ElementTree as ET
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +17,10 @@ from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_window,
                             is_transport_reason, throughput_window_factor)
 
 log = get_logger('health')
+
+# HLS/DASH 首次探活读取上限（64 KiB），避免 512B 截断后对同一 HLS 发起二次 TCP+TLS 握手。
+_HLS_PROBE_INITIAL_LIMIT = 65536
+_MPD_DYNAMIC_RE = re.compile(rb'\btype\s*=\s*["\']dynamic["\']', re.IGNORECASE)
 
 
 def _fetch_playlist(net, url, ua, limit=393216):
@@ -40,12 +45,15 @@ class HealthMonitor(object):
     def probe_alive(self, url, ua=None):
         """首字节轻探：返回 (alive, latency_ms, reason)。
 
-        P1-D 假阳性修复：源退化为 HTML 错误页/CDN 拦截页后不能仅凭 HTTP 200
-        判存活。非 m3u8/FLV 头的 200 响应做首字节嗅探（<html / <!DOCTYPE）
-        与 Content-Type 检查（text/html），命中即判不存活。
+        单次请求读取（HLS/DASH 默认 64 KiB，FLV 仍按 probe_read_limit=512B）：
+        绝大多数 HLS 清单一次 TCP+TLS 握手即可完成判定；仅在清单触顶 64 KiB 时补拉全文。
+        非 #EXTM3U/FLV 的 200 响应会校检 HTML 错误页、DASH 动态 MPD（<MPD + dynamic），
+        并拒绝 HTTP 200 JSON / 纯文本 / XML 错误体，防止假阳性存活。
         """
         h = self.cfg.settings['health']
-        limit = int(h.get('probe_read_limit', 512))
+        base_limit = int(h.get('probe_read_limit', 512))
+        container = infer_container_from_url(url)
+        limit = base_limit if container == 'flv' else max(base_limit, _HLS_PROBE_INITIAL_LIMIT)
         t0 = time.monotonic()
         try:
             st, data, ct, cur = _fetch_playlist(self.net, url, ua, limit)
@@ -53,6 +61,7 @@ class HealthMonitor(object):
                 for depth in range(4):
                     if len(data) >= limit and limit < 393216:
                         st, data, ct, cur = _fetch_playlist(self.net, cur, ua)
+                        limit = 393216
                     text = data.decode('utf-8', 'ignore')
                     if not text.startswith('#EXTM3U') or '#EXT-X-ENDLIST' in text:
                         return False, int((time.monotonic() - t0) * 1000), '非直播'
@@ -69,10 +78,27 @@ class HealthMonitor(object):
             if data[:3] == b'FLV':
                 return True, latency, ''
             if st == 200 and len(data) > 0:
-                head = data[:512].lower()
-                if (b'<html' in head or head.lstrip().startswith(b'<!doctype')
-                        or 'text/html' in (ct or '').lower()):
+                ct_low = (ct or '').lower()
+                head_raw = data[:4096]
+                stripped = head_raw.lstrip(b'\xef\xbb\xbf \t\r\n')
+                head_low = stripped[:1024].lower()
+                if (b'<html' in head_low or head_low.startswith(b'<!doctype')
+                        or 'text/html' in ct_low):
                     return False, latency, 'HTML错误页'
+                if container == 'dash' or 'dash+xml' in ct_low or b'<mpd' in head_low:
+                    if b'<mpd' not in head_low:
+                        return False, latency, '非MPD'
+                    if not _MPD_DYNAMIC_RE.search(head_raw):
+                        return False, latency, '非直播MPD'
+                    return True, latency, ''
+                if ('application/json' in ct_low or 'text/json' in ct_low
+                        or stripped.startswith((b'{', b'['))):
+                    return False, latency, 'JSON错误响应'
+                if 'text/plain' in ct_low:
+                    return False, latency, '文本错误响应'
+                if ('application/xml' in ct_low or 'text/xml' in ct_low
+                        or b'<error' in head_low or head_low.startswith(b'<?xml')):
+                    return False, latency, 'XML错误响应'
                 return True, latency, ''
             return False, latency, 'HTTP %d/空响应' % st
         except Exception as e:  # noqa: BLE001 - 探活异常=不存活, 带原因入历史表
@@ -119,9 +145,11 @@ class HealthMonitor(object):
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'online', '连续%d次探活恢复' % ok_streak))
                 log.info('源 #%s %s -> active', sid, status)
+                return True
             else:
                 conn.execute(
                     'UPDATE sources SET ok_streak=?, fail_streak=0, dead_backoff_until=NULL WHERE id=?', (ok_streak, sid))
+                return False
         else:
             fail_streak += 1
             ok_streak = 0
@@ -133,11 +161,13 @@ class HealthMonitor(object):
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'flaky', '连续%d次探活失败' % fail_streak))
                 log.info('源 #%s active -> flaky', sid)
+                return True
             elif status == 'dead':
                 hours = 24 if fail_streak <= dead_at + 1 else 72
                 conn.execute('UPDATE sources SET fail_streak=?, ok_streak=0, '
                              'dead_since=COALESCE(dead_since,?), dead_backoff_until=? WHERE id=?',
                              (fail_streak, now, iso_plus_hours(hours), sid))
+                return False
             elif fail_streak >= dead_at:
                 conn.execute(
                     "UPDATE sources SET status='dead', fail_streak=?, ok_streak=0, "
@@ -147,20 +177,23 @@ class HealthMonitor(object):
                     'INSERT INTO health_events(source_id, ts, event, reason) VALUES (?,?,?,?)',
                     (sid, now, 'offline', '连续%d次探活失败' % fail_streak))
                 log.info('源 #%s %s -> dead, 下线', sid, status)
+                return True
             else:
                 conn.execute(
                     'UPDATE sources SET fail_streak=?, ok_streak=0 WHERE id=?', (fail_streak, sid))
+                return False
 
     def _guarded(self, conn, fn, *args):
         """一轮事务内隔离单次写入。失败只回滚该 SAVEPOINT，已写入的其他源保留。"""
         conn.execute('SAVEPOINT probe_one')
         try:
-            fn(*args)
+            res = fn(*args)
         except Exception:
             conn.execute('ROLLBACK TO probe_one')
             conn.execute('RELEASE probe_one')
             raise
         conn.execute('RELEASE probe_one')
+        return res
 
     # ---------- 整轮熔断 ----------
     @staticmethod
@@ -315,21 +348,38 @@ class HealthMonitor(object):
                     continue
                 results.append((row['id'],) + res)
         now = utcnow()
-        for sid, ok, ratio, seg_ms, dl_ms, reason in results:
-            try:
-                self.db.execute(
-                    'INSERT INTO throughput_checks(source_id, ts, seg_duration_ms, '
-                    'download_ms, ratio, ok, reason) VALUES (?,?,?,?,?,?,?)',
-                    (sid, now, seg_ms, dl_ms, ratio, ok, reason))
-            except Exception as e:  # noqa: BLE001
-                log.error('吞吐结果写入异常 source=%s: %s', sid, redact_exc(e))
-                continue
-            if ok:
-                ok_count += 1
-            else:
-                fail_count += 1
-        self.apply_throughput_scores()
+        if results:
+            rows = [(sid, now, seg_ms, dl_ms, ratio, ok, reason)
+                    for sid, ok, ratio, seg_ms, dl_ms, reason in results]
+            with self.db.transaction() as conn:
+                self.db.mark_non_deliverable()
+                try:
+                    conn.executemany(
+                        'INSERT INTO throughput_checks(source_id, ts, seg_duration_ms, '
+                        'download_ms, ratio, ok, reason) VALUES (?,?,?,?,?,?,?)', rows)
+                    for _sid, ok, _ratio, _seg_ms, _dl_ms, _reason in results:
+                        if ok:
+                            ok_count += 1
+                        else:
+                            fail_count += 1
+                except Exception:  # noqa: BLE001 - 单行外键等异常降级逐条 SAVEPOINT 写入
+                    for sid, ok, ratio, seg_ms, dl_ms, reason in results:
+                        try:
+                            self._guarded(
+                                conn, conn.execute,
+                                'INSERT INTO throughput_checks(source_id, ts, seg_duration_ms, '
+                                'download_ms, ratio, ok, reason) VALUES (?,?,?,?,?,?,?)',
+                                (sid, now, seg_ms, dl_ms, ratio, ok, reason))
+                        except Exception as e:  # noqa: BLE001
+                            log.error('吞吐结果写入异常 source=%s: %s', sid, redact_exc(e))
+                            continue
+                        if ok:
+                            ok_count += 1
+                        else:
+                            fail_count += 1
+        updated = self.apply_throughput_scores()
         summary = {'probed': len(results), 'ok': ok_count, 'fail': fail_count}
+        self._last_throughput_updated = updated
         log.info('吞吐探测轮 %d: %s', rnd, summary)
         return summary
 
@@ -403,16 +453,32 @@ class HealthMonitor(object):
         for key, rows in grouped.items():
             grouped[key] = (rows + overflow.get(key, []))[:max(0, max_lines)]
         if not channels:
-            return
+            return False
+        # 比对既有 lineups，仅在顺序/成员或 slow 集合实际变化时写库，避免无意义写放大与缓存失效。
+        unique_channels = tuple(dict.fromkeys(channels))
+        editable = [key for key in unique_channels if key not in preserve]
+        existing = {}
+        if editable:
+            marks = ','.join('?' * len(editable))
+            for r in self.db.query(
+                    f'SELECT channel_key, source_id, rank FROM lineups '
+                    f'WHERE channel_key IN ({marks}) ORDER BY channel_key, rank',
+                    tuple(editable)):
+                existing.setdefault(r['channel_key'], []).append((r['source_id'], r['rank']))
+        desired = {
+            key: [(c['id'], i) for i, c in enumerate(grouped.get(key) or [])]
+            for key in editable
+        }
+        changed_keys = [key for key in editable if existing.get(key, []) != desired[key]]
+        if not slow and not changed_keys:
+            return False
         # 候选已在事务外读完。全部频道的 DELETE/INSERT 共用一次提交，
         # 失败则整表重排回滚，已提交的探活结果不受影响。
         with self.db.transaction() as conn:
             # Keep the sources fallback from re-inserting a slow last route.
             if slow:
                 conn.executemany("UPDATE sources SET quality_tier='slow' WHERE id=?", slow)
-            for key in channels:
-                if key in preserve:
-                    continue  # Keep historical ranks for the next recheck. Pending rows stay hidden.
+            for key in changed_keys:
                 cands = grouped.get(key) or []
                 conn.execute('DELETE FROM lineups WHERE channel_key=?', (key,))
                 if cands:
@@ -420,6 +486,7 @@ class HealthMonitor(object):
                         'INSERT INTO lineups(channel_key, source_id, rank, updated_at) '
                         'VALUES (?,?,?,?)',
                         [(key, c['id'], i, now) for i, c in enumerate(cands)])
+        return True
 
     # 探活只读这些列。整行里的 drm_key / 媒体快照不参与存活判定，
     # 每轮带上只会把内联密钥放进并发任务。
@@ -456,7 +523,7 @@ class HealthMonitor(object):
         h = self.cfg.settings['health']
         every = max(1, int(h.get('dead_probe_every_rounds', 4)))
         rnd = int(self.db.get_meta('probe_round', '0') or 0) + 1
-        self.db.set_meta('probe_round', rnd)
+        self.db.set_meta('probe_round', rnd, affects_deliverables=False)
         include_dead = (rnd % every == 0)
 
         if include_dead:
@@ -467,9 +534,9 @@ class HealthMonitor(object):
             targets = self._probe_targets(('active', 'flaky'), rnd)
         if not targets:
             log.info('探活轮 %d: 无目标源', rnd)
-            self.rebuild_lineups()
+            lineups_changed = bool(self.rebuild_lineups())
             return {'round': rnd, 'probed': 0, 'alive': 0, 'dead': 0,
-                    'circuit_open': False}
+                    'circuit_open': False, 'changed': lineups_changed}
 
         concurrency = int(self.cfg.settings['limits']['net_concurrency'])
         ua = self.net.ua
@@ -497,6 +564,7 @@ class HealthMonitor(object):
             # 网络探测已结束，写库不再占着连接等 IO。整轮一次提交。
             log.warning('探活轮 %d: 整轮传输层失败(%d 源), 触发熔断', rnd, len(results))
             with self.db.transaction() as conn:
+                self.db.mark_non_deliverable()
                 for row, alive, latency, reason in results:
                     try:
                         self._guarded(
@@ -509,17 +577,20 @@ class HealthMonitor(object):
                     else:
                         stats['dead'] += 1
             stats['circuit_open'] = True
+            stats['changed'] = False
             log.info('探活轮 %d 完成(熔断): %s', rnd, stats)
             return stats
 
         # 同上：探测结束后一次性提交。单源 SAVEPOINT 失败不影响其他源，
         # 也不把线路重排卷进同一事务（重排失败时探活结果仍已落库）。
+        transitions = 0
         if results:
             with self.db.transaction() as conn:
                 for row, alive, latency, reason in results:
                     try:
-                        self._guarded(
-                            conn, self._apply_check, conn, row, alive, latency, reason)
+                        if self._guarded(
+                                conn, self._apply_check, conn, row, alive, latency, reason):
+                            transitions += 1
                     except Exception as e:  # noqa: BLE001
                         log.error('探活结果处理异常 source=%s: %s', row['id'], redact_exc(e))
                         continue
@@ -527,16 +598,22 @@ class HealthMonitor(object):
                         stats['alive'] += 1
                     else:
                         stats['dead'] += 1
+                if transitions == 0:
+                    self.db.mark_non_deliverable()
         # v10 吞吐探测：熔断轮不跑（网络整体不可达时测出来的吞吐无意义）；
         # 正常轮按 every_rounds 节流，在 rebuild_lineups 之前完成 score 折算
         h = self.cfg.settings['health']
         tp_every = max(1, int(h.get('throughput_every_rounds', 2)))
+        tp_updated = 0
         if h.get('throughput_enabled') and rnd % tp_every == 0:
             try:
+                self._last_throughput_updated = 0
                 self._run_throughput_round(rnd)
+                tp_updated = int(getattr(self, '_last_throughput_updated', 0))
             except Exception as e:  # noqa: BLE001 - 吞吐失败不影响本轮线路重排
                 log.error('吞吐探测轮 %d 异常: %s', rnd, redact_exc(e))
-        self.rebuild_lineups()
+        lineups_changed = bool(self.rebuild_lineups())
         stats['circuit_open'] = False
+        stats['changed'] = bool(transitions or tp_updated or lineups_changed)
         log.info('探活轮 %d 完成: %s', rnd, stats)
         return stats

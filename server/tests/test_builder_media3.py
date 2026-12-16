@@ -137,20 +137,17 @@ class TestMedia3Clearkey(unittest.TestCase):
         self.assertIsNone(ln['clearkey'])
 
     # 6
-    def test_isolation_drm_url_absent_from_txt_and_m3u(self):
-        txt = self._read('live.txt')
+    def test_isolation_drm_url_absent_from_m3u(self):
         m3u = self._read('live.m3u')
-        self.assertIn(WN_DIRECT, txt)                 # direct 正常出现
-        self.assertNotIn(WN_MPD, txt)                 # DRM 线路零次出现
-        self.assertNotIn(WN_MPD, m3u)
-        self.assertNotIn(TVBP_MPD, txt)
+        self.assertIn(WN_DIRECT, m3u)                 # direct 正常出现
+        self.assertNotIn(WN_MPD, m3u)                 # DRM 线路零次出现
         self.assertNotIn(TVBP_MPD, m3u)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
 
     # 7
-    def test_channel_only_media3_absent_from_txt_present_in_media3(self):
-        lines = self._read('live.txt').splitlines()
-        self.assertFalse(any(l.startswith('TVB Plus') for l in lines))   # 频道名不出现
-        self.assertFalse(any(l.endswith(',') for l in lines))            # 无空 URL 行
+    def test_channel_only_media3_absent_from_m3u_present_in_media3(self):
+        m3u = self._read('live.m3u')
+        self.assertNotIn('TVB Plus', m3u)                                # 频道名不出现
         keys = {c['key'] for c in self._media3()['channels']}
         self.assertIn('TVB Plus', keys)                                  # media3 内含该频道
 
@@ -242,15 +239,13 @@ class TestMedia3RouteExclusion(unittest.TestCase):
         self.assertNotIn('C', {c['key'] for c in obj['channels']})
         self.assertNotIn('http://x/c-only.flv', self._media3_urls())
 
-    def test_direct前三件套收集行为不变(self):
-        """工具路由过滤只作用于 live.media3.json；live.txt/live.m3u 的 direct 收集不动。"""
-        txt = self._read('live.txt')
+    def test_direct_m3u收集行为不变(self):
+        """工具路由过滤只作用于 live.media3.json；live.m3u 的 direct 收集不动。"""
         m3u = self._read('live.m3u')
-        # A 的 direct 明文 FLV 仍是前三件套内容（旧行为保留：不因 media3 路由过滤移除）
-        self.assertIn('http://x/a.flv', txt)
+        # A 的 direct 明文 FLV 仍是 live.m3u 内容（旧行为保留：不因 media3 路由过滤移除）
         self.assertIn('http://x/a.flv', m3u)
-        # 非 direct 的 DRM 源仍被前三件套物理隔离（与改动前一致）
-        self.assertNotIn('http://x/a-wn.mpd', txt)
+        # 非 direct 的 DRM 源仍被 live.m3u 物理隔离（与改动前一致）
+        self.assertNotIn('http://x/a-wn.mpd', m3u)
         self.assertNotIn('http://x/a-sample.m3u8', m3u)
 
 

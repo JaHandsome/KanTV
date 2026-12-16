@@ -1,27 +1,29 @@
 # -*- coding: utf-8 -*-
-"""HttpServer：TVBox 订阅 HTTP 服务（P0-5 + P1-E/G + 枢纽 Hub）。
+"""HttpServer：订阅 HTTP 服务（P0-5 + P1-E/G + 枢纽 Hub）。
 
 - ThreadingHTTPServer（请求线程**非 daemon** + block_on_close），只读
   data/output/ 下的原子替换产物。停机时 server_close() 会 join 已进入的
   handler，保证主库在在途请求结束前不被关闭；
-- 路由：GET /live.txt /live.m3u /tvbox_lives_snippet.json /live.media3.json
-  /healthz /api/status /status，未知 404；
+- 静态路由：GET /live.m3u /live.media3.json（支持 ETag/If-None-Match 304 与可选 gzip），
+  状态端点 /healthz /api/status /status，未知 404（已退役旧 TVBox /live.txt 与 /tvbox_lives_snippet.json）；
 - 枢纽四路由（HUB_CONTRACT_V1 v1.1，见 docs/HUB_CONTRACT_V1.md）：
-    GET  /api/hub/v1/subscription      只读投递（无鉴权，支持 If-None-Match -> 304）
+    GET  /api/hub/v1/subscription      只读投递（无鉴权，支持 If-None-Match -> 304 与可选 gzip）
     POST /api/hub/v1/feedback          回流落库（Bearer hub_token，401/202）
     GET  /api/hub/v1/feedback/summary  只读聚合 + 冲突清单 + notices 汇总
     GET  /api/hub/v1/urlkey-vectors    url_key 权威测试向量（无鉴权，不参与 seq；§2.5）
   枢纽逻辑全部在 `app/hub.py`（独立服务层），本文件只做路由与鉴权转发；
-- ⚠️ 老端点行为一字不改（`live.txt` 结构冻结、`/api/status` 与 `/healthz` 不动）；
 - 契约 §4.2：**除 POST /feedback 外所有端点不需鉴权**，故 8420 仍只监听局域网；
 - 唯一的写端点 = POST /feedback（其余无写操作接口）；单请求异常全捕获，绝不杀服务。
 """
+import gzip
+import hashlib
 import io
 import json
 import os
 import threading
 import time
 import traceback
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -32,10 +34,8 @@ from app.logutil import get_logger, redact_access_message, redact_request_target
 log = get_logger('http')
 
 ROUTES = {
-    '/live.txt': ('live.txt', 'text/plain; charset=utf-8'),
     '/live.m3u': ('live.m3u', 'audio/x-mpegurl'),
-    '/tvbox_lives_snippet.json': ('tvbox_lives_snippet.json', 'application/json; charset=utf-8'),
-    # P0 R5-b：第四件套必须可经 HTTP 下载（缺路由则自研轨失效，见设计 §8-①/AC-5.8）
+    # P0 R5-b：Media3 静态产物经 HTTP 下载（支持 ETag/304）
     '/live.media3.json': ('live.media3.json', 'application/json; charset=utf-8'),
 }
 
@@ -44,6 +44,49 @@ HUB_SUBSCRIPTION = '/api/hub/v1/subscription'
 HUB_FEEDBACK = '/api/hub/v1/feedback'
 HUB_SUMMARY = '/api/hub/v1/feedback/summary'
 HUB_VECTORS = '/api/hub/v1/urlkey-vectors'
+
+
+def _etag_of(body):
+    return '"%s"' % hashlib.sha1(body).hexdigest()
+
+
+def _etag_matches(header_value, etag):
+    """If-None-Match 判定：容忍 W/ 弱前缀、引号、逗号列表与 *。"""
+    if not header_value:
+        return False
+    want = etag.strip().strip('"')
+    for part in str(header_value).split(','):
+        p = part.strip()
+        if p == '*':
+            return True
+        if p.startswith('W/'):
+            p = p[2:]
+        if p.strip().strip('"') == want:
+            return True
+    return False
+
+
+def _accepts_gzip(header_value):
+    """客户端显式声明 Accept-Encoding: gzip（且 q > 0）时返回 True。"""
+    if not header_value:
+        return False
+    for part in str(header_value).split(','):
+        item = part.strip().lower()
+        if not item:
+            continue
+        pieces = [p.strip() for p in item.split(';')]
+        if pieces[0] != 'gzip':
+            continue
+        q = 1.0
+        for param in pieces[1:]:
+            if param.startswith('q='):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
 
 
 class _BoundedHTTPServer(ThreadingHTTPServer):
@@ -149,7 +192,12 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                 except OSError:
                     self._send(404, 'text/plain; charset=utf-8', b'not ready')
                     return
-                self._send(200, ctype, body)
+                etag = _etag_of(body)
+                extra = {'ETag': etag}
+                if _etag_matches(self.headers.get('If-None-Match'), etag):
+                    self._send(304, None, b'', extra=extra)
+                    return
+                self._send(200, ctype, body, extra=extra)
             except _TIMEOUT_EXCS:
                 self._request_timeout()
             except Exception:  # noqa: BLE001 - 单请求异常不杀服务
@@ -277,12 +325,21 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
 
         def _send(self, code, ctype, body, extra=None):
             """统一响应。ctype 为 None 时由 extra 里的 Content-Type 提供（枢纽用）。"""
+            extra_headers = dict(extra or {})
+            use_gzip = (code == 200 and bool(body)
+                        and _accepts_gzip(self.headers.get('Accept-Encoding')))
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=6)
             self.send_response(code)
             if ctype is not None:
                 self.send_header('Content-Type', ctype)
-            for k, v in (extra or {}).items():
+            for k, v in extra_headers.items():
                 self.send_header(k, v)
-            self.send_header('Cache-Control', 'no-cache')
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
+            if not any(k.lower() == 'cache-control' for k in extra_headers):
+                self.send_header('Cache-Control', 'no-cache')
             if code != 304:
                 # 304 不得带 body（部分客户端会把带 body 的 304 当 200 处理）
                 self.send_header('Content-Length', str(len(body)))
@@ -290,8 +347,24 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
             if code != 304 and body and not getattr(self, '_head_only', False):
                 self.wfile.write(body)
 
+        def log_request(self, code='-', size='-'):
+            if isinstance(code, HTTPStatus):
+                self._log_status = code.value
+            elif isinstance(code, int):
+                self._log_status = code
+            elif isinstance(code, str) and code.isdigit():
+                self._log_status = int(code)
+            else:
+                self._log_status = None
+            super().log_request(code, size)
+
         def log_message(self, fmt, *args):
-            log.info('%s - %s', self.address_string(), redact_access_message(fmt % args))
+            msg = redact_access_message(fmt % args)
+            path = urlparse(getattr(self, 'path', '') or '/').path
+            if path == '/healthz' and getattr(self, '_log_status', None) == 200:
+                log.debug('%s - %s', self.address_string(), msg)
+            else:
+                log.info('%s - %s', self.address_string(), msg)
 
     return Handler
 

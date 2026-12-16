@@ -198,6 +198,38 @@ class TestSchemaV3Migration(unittest.TestCase):
         self.assertIn('need-key', NON_DELIVERABLE_PROFILES)
         self.assertIn('unsupported-drm', NON_DELIVERABLE_PROFILES)
 
+    def test_v11_to_v12_migration_indexes_and_idempotence(self):
+        """B3：v11 -> v12 幂等迁移，补齐 5 张时间索引并清理冗余 idx_sources_url_key。"""
+        from unittest.mock import patch
+        from app import schema
+        db = Database(self.path)
+        with patch.object(schema, 'SCHEMA_VERSION', 11):
+            db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '11')
+        before_idx = {r['name'] for r in db.query(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertIn('idx_sources_url_key', before_idx)
+        self.assertIn('uq_sources_url_key', before_idx)
+        sid = insert_source(db, 'http://a/v12.m3u8', status='active', av='video')
+        db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
+                   (sid, utcnow()))
+
+        db.migrate()
+        db.migrate()   # 幂等重跑
+        self.assertEqual(db.get_meta('schema_version'), '12')
+        after_idx = {r['name'] for r in db.query(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        for idx_name in ('idx_checks_ts', 'idx_verif_ts', 'idx_tc_ts',
+                         'idx_events_source_ts', 'idx_events_ts', 'uq_sources_url_key'):
+            self.assertIn(idx_name, after_idx)
+        self.assertNotIn('idx_sources_url_key', after_idx)
+        plan = ' '.join(
+            str(r['detail']) for r in db.query(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM health_checks WHERE ts >= ?",
+                ('2026-01-01T00:00:00Z',)))
+        self.assertIn('idx_checks_ts', plan)
+        db.close()
+
 
 class TestStatusView(unittest.TestCase):
     def setUp(self):
@@ -334,6 +366,116 @@ class TestStatusView(unittest.TestCase):
         page = p.render_html()
         for token in ('unsupported', 'drm', 'blacklisted', 'other'):
             self.assertIn(token, page)
+
+    def test_source_origins_uses_sql_group_by(self):
+        """P1：source_origins 聚合在 SQLite 侧 GROUP BY，不做全表 Python 扫描。"""
+        sid = insert_source(self.db, 'http://x/o1', status='active', av='video')
+        self.db.execute(
+            "INSERT INTO source_origins(source_id, origin, first_seen, last_seen) "
+            "VALUES (?,'jsdelivr:a/b@main',?,?)", (sid, utcnow(), utcnow()))
+        p = StatusProvider(self.cfg, self.db, None)
+        sqls = []
+        orig = self.db.query
+
+        def capture(sql, params=()):
+            sqls.append(sql)
+            return orig(sql, params)
+
+        self.db.query = capture
+        cov = p._coverage()
+        self.assertEqual([r['origin'] for r in cov['repositories']], ['jsdelivr:a/b@main'])
+        self.assertEqual(cov['repositories'][0]['total'], 1)
+        self.assertTrue(any('GROUP BY origin' in s and 'source_origins' in s for s in sqls))
+
+    def test_healthz_probe_rate_24h_cached_30s(self):
+        """P1：/healthz 的 24h 探活率复用 30s 缓存，到期后刷新。"""
+        from unittest.mock import patch
+        sid = insert_source(self.db, 'http://x/hz', status='active', av='video')
+        self.db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
+                        (sid, utcnow()))
+        p = StatusProvider(self.cfg, self.db, None)
+        hits = []
+        orig = self.db.query_one
+
+        def spy(sql, params=()):
+            if 'FROM health_checks' in sql:
+                hits.append(sql)
+            return orig(sql, params)
+
+        self.db.query_one = spy
+        clock = [1000.0]
+        with patch('app.status.time.monotonic', side_effect=lambda: clock[0]):
+            self.assertEqual(p.healthz()[1]['probe_alive_rate'], 1.0)
+            self.assertEqual(p.healthz()[1]['probe_alive_rate'], 1.0)
+            self.assertEqual(len(hits), 1)
+            clock[0] += 31.0
+            self.assertEqual(p.healthz()[1]['probe_alive_rate'], 1.0)
+            self.assertEqual(len(hits), 2)
+
+    def test_api_status_exposes_pending_reverify_and_slow_routes(self):
+        """P1：/api/status 暴露待复验数与慢线路数。"""
+        s1 = insert_source(self.db, 'http://x/pr1', key='CCTV1', status='active', av='video')
+        s2 = insert_source(self.db, 'http://x/pr2', key='CCTV2', status='active', av='video')
+        self.db.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (s1,))
+        self.db.execute(
+            "UPDATE sources SET media_verified_at=?, quality_tier='slow' WHERE id=?",
+            (utcnow(), s2))
+        snap = StatusProvider(self.cfg, self.db, None).api_status()
+        self.assertEqual(snap['pending_reverify_count'], 1)
+        self.assertEqual(snap['slow_routes_count'], 1)
+
+    def test_html_fault_banners_only_when_faults_exist_and_no_js(self):
+        """P1：无故障时不显示告警横幅；有故障时输出纯 HTML 横幅（零 JS、无冻结图）。"""
+        import json
+        from app import schema
+        p = StatusProvider(self.cfg, self.db, None)
+        # 无故障态：全部告警字段均为假/空/0，HTML 不渲染任何告警卡片
+        clean_snap = p.snapshot()
+        self.assertEqual(clean_snap['faults'], {
+            'migration_waiting': False,
+            'circuit_open': [],
+            'schema_unsupported': 0,
+            'url_key_collisions': 0,
+            'stale_repos': 0,
+        })
+        clean_html = p.render_html()
+        self.assertNotIn('card alert', clean_html)
+        self.assertNotIn('<script', clean_html.lower())
+
+        # 构造 5 类运维故障
+        sid = insert_source(self.db, 'http://x/mw', key='CCTV1', status='active', av='video')
+        self.db.execute("UPDATE sources SET quality_tier='pending' WHERE id=?", (sid,))
+        self.db.execute(
+            "INSERT INTO hub_notices(reported_at, code, detail) VALUES (?,'schema_unsupported','v3')",
+            (utcnow(),))
+        self.db.set_meta(schema.URL_KEY_REBUILD_STATS_META,
+                         json.dumps({'at': utcnow(), 'recomputed': 1, 'unchanged': 0, 'collisions': 2}))
+        self.db.execute(
+            "INSERT INTO repos(repo, branch, path, channel, enabled, last_fetch, last_ok, note)"
+            " VALUES ('stale/repo','main','live.m3u','jsdelivr',1,'2020-01-01T00:00:00Z',"
+            "'2020-01-01T00:00:00Z','')")
+
+        class FakeSched:
+            last_tick_time = None
+            running = {}
+            history = [{'task': 'probe', 'ts': utcnow(), 'ok': True, 'detail': '熔断',
+                        'stats': {'circuit_open': True}}]
+
+        p2 = StatusProvider(self.cfg, self.db, FakeSched())
+        faults = p2.snapshot()['faults']
+        self.assertTrue(faults['migration_waiting'])
+        self.assertEqual(faults['circuit_open'], ['probe'])
+        self.assertEqual(faults['schema_unsupported'], 1)
+        self.assertEqual(faults['url_key_collisions'], 2)
+        self.assertEqual(faults['stale_repos'], 1)
+        html_out = p2.render_html()
+        self.assertIn('card alert', html_out)
+        self.assertIn('最近任务触发熔断', html_out)
+        self.assertIn('schema_unsupported', html_out)
+        self.assertIn('url_key 重建发生撞键', html_out)
+        self.assertIn('超 7 天未成功拉取', html_out)
+        self.assertNotIn('<script', html_out.lower())
+        self.assertNotIn('freeze_seconds', html_out)
 
 
 class TestCleanupKeepsUnsupported(unittest.TestCase):

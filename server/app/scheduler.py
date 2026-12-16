@@ -9,6 +9,7 @@
 - 每 tick 重读配置（热加载，改周期/阈值下轮生效）；
 - 每个 tick 的每个任务 try/except 到任务粒度，任何异常只记日志继续循环（无人值守硬要求）。
 """
+import copy
 import threading
 import time
 import traceback
@@ -37,6 +38,60 @@ PERIOD_KEYS = {
 }
 
 
+# 回流触发的快速复验默认去抖窗口（秒）与首次复验未过时的二次确认重试延迟（秒，2-5 分钟窗口）
+DEFAULT_REVERIFY_DEBOUNCE_S = 8.0
+DEFAULT_REVERIFY_CONFIRM_S = 180.0
+
+# 记入 scheduler.history['stats'] 的精简标量键白名单（不含 URL 或私密文本）
+_SUMMARY_STAT_KEYS = (
+    'probed', 'alive', 'dead', 'circuit_open',
+    'batch', 'ok', 'fail', 'abnormal', 'timeout', 'reverify_retry_pending', 'demoted',
+    'discovered', 'new', 'dup', 'blocked', 'repos_added',
+    'channels', 'changed', 'scanned', 'promoted',
+)
+
+
+def _compact_stats(res):
+    if not isinstance(res, dict):
+        return None
+    out = {}
+    for k in _SUMMARY_STAT_KEYS:
+        if k in res and isinstance(res[k], (bool, int)):
+            out[k] = res[k]
+    return out or None
+
+
+def _format_task_detail(name, res, elapsed):
+    base = '完成 %.1fs' % elapsed
+    if not isinstance(res, dict):
+        return '完成, 耗时 %.1fs' % elapsed
+    if name == 'probe':
+        if res.get('circuit_open'):
+            return '%s (熔断 dead=%s)' % (base, res.get('dead', 0))
+        if 'alive' in res or 'dead' in res:
+            return '%s (alive=%s dead=%s)' % (base, res.get('alive', 0), res.get('dead', 0))
+    elif name in ('verify', 'reverify'):
+        if res.get('circuit_open'):
+            return '%s (熔断 batch=%s)' % (base, res.get('batch', 0))
+        if 'batch' in res:
+            tail = ' 超时' if res.get('timeout') else ''
+            return '%s (ok=%s fail=%s abnormal=%s%s)' % (
+                base, res.get('ok', 0), res.get('fail', 0), res.get('abnormal', 0), tail)
+    elif name in ('discovery', 'url_lists'):
+        if 'new' in res or 'blocked' in res:
+            return '%s (new=%s dup=%s blocked=%s)' % (
+                base, res.get('new', 0), res.get('dup', 0), res.get('blocked', 0))
+    elif name == 'rebuild':
+        if 'channels' in res:
+            suffix = ' 未变化' if res.get('changed') is False else ''
+            return '%s (channels=%s%s)' % (base, res.get('channels', 0), suffix)
+    elif name == 'drm_reeval':
+        if 'scanned' in res:
+            return '%s (scanned=%s promoted=%s)' % (
+                base, res.get('scanned', 0), res.get('promoted', 0))
+    return '完成, 耗时 %.1fs' % elapsed
+
+
 class Scheduler(threading.Thread):
     """流水线调度线程。"""
 
@@ -46,15 +101,20 @@ class Scheduler(threading.Thread):
         # threading.Thread 已定义内部方法 _stop()，不能用 Event 覆盖它；
         # 否则 join() 收尾时会把 Event 当函数调用并抛 TypeError。
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._reverify_lock = threading.Lock()
+        self._reverify_due_at = None
         # 0 表示该任务本进程还没成功跑过。到期判断用单调钟，不能把 0 当成开机时刻。
         self.last_run = {t: 0.0 for t in TASK_ORDER}
         self.running = {t: False for t in TASK_ORDER}
+        self._last_result = {}
         # P1-E 调度心跳：最近一次 tick 的单调钟读数（healthz 判活依据，None=尚未运行）
         self.last_tick_time = None
         # P1-G 状态页：最近流水线任务结果（内存环形，上限 50 条）
         self.history = []
         # 正式入口与 HTTP/Hub/状态页共享配置；独立工具仍可只传 root。
         self.cfg = cfg if cfg is not None else Config(root)
+        self._last_client_caps = copy.deepcopy(self.cfg.settings.get('client_caps'))
         self.db = Database(self.cfg.db_path)
         self.db.migrate(self.cfg.settings)   # 传 settings：v5 回填需 host 作用域签名参数
         self.net = NetClient(self.cfg)
@@ -62,6 +122,35 @@ class Scheduler(threading.Thread):
         self.verifier = Verifier(self.cfg, self.db, self.net)
         self.health = HealthMonitor(self.cfg, self.db, self.net)
         self.builder = OutputBuilder(self.cfg, self.db)
+
+    def request_reverify(self, delay_s=None):
+        """请求去抖的快速在役复验唤醒（合批突发回流，不等待 verify_hours）。"""
+        if delay_s is None:
+            try:
+                with self.cfg.lock:
+                    delay_s = float(self.cfg.settings.get('reverify_debounce_s',
+                                                          DEFAULT_REVERIFY_DEBOUNCE_S))
+            except (TypeError, ValueError):
+                delay_s = DEFAULT_REVERIFY_DEBOUNCE_S
+        else:
+            try:
+                delay_s = float(delay_s)
+            except (TypeError, ValueError):
+                delay_s = DEFAULT_REVERIFY_DEBOUNCE_S
+        target = time.monotonic() + max(0.0, delay_s)
+        with self._reverify_lock:
+            if self._reverify_due_at is None or target < self._reverify_due_at:
+                self._reverify_due_at = target
+        self._wake_event.set()
+
+    def _reverify_confirm_seconds(self):
+        try:
+            with self.cfg.lock:
+                raw = float(self.cfg.settings.get('reverify_confirm_seconds',
+                                                  DEFAULT_REVERIFY_CONFIRM_S))
+                return max(1.0, raw)
+        except (TypeError, ValueError):
+            return DEFAULT_REVERIFY_CONFIRM_S
 
     # ---------- 周期 ----------
     def _period(self, task):
@@ -95,7 +184,7 @@ class Scheduler(threading.Thread):
     def _run_task(self, name, fn):
         """互斥执行单个任务；异常只记日志（单轮异常不得杀进程）。
 
-        P1-G：每次执行结果写入 history（供 /status 与 /api/status 展示）。
+        P1-G：每次执行结果与精简统计写入 history（供 /status 与 /api/status 展示）。
         """
         if self.running.get(name):
             log.warning('任务 %s 上轮未完成, 本轮跳过', name)
@@ -103,15 +192,19 @@ class Scheduler(threading.Thread):
         self.running[name] = True
         t0 = time.monotonic()
         try:
-            fn()
+            res = fn()
+            self._last_result[name] = res
             finished = time.monotonic()
-            self.last_run[name] = finished
+            if name in self.last_run:
+                self.last_run[name] = finished
             elapsed = finished - t0
-            self._push_history(name, True, '完成, 耗时 %.1fs' % elapsed)
-            log.info('任务 %s 完成, 耗时 %.1fs', name, elapsed)
+            detail = _format_task_detail(name, res, elapsed)
+            self._push_history(name, True, detail, stats=_compact_stats(res))
+            log.info('任务 %s %s', name, detail)
             return True
         except Exception as e:  # noqa: BLE001 - tick 粒度异常兜底
             safe = redact_exc(e)
+            self._last_result.pop(name, None)
             self._push_history(name, False, '异常: %s' % safe)
             log.error('任务 %s 异常: %s\n%s', name, safe,
                       redact_text(traceback.format_exc()))
@@ -119,15 +212,51 @@ class Scheduler(threading.Thread):
         finally:
             self.running[name] = False
 
-    def _push_history(self, task, ok, detail):
+    def _push_history(self, task, ok, detail, stats=None):
         """追加一条任务结果到环形历史（上限 50 条，超出裁剪最旧）。"""
-        self.history.append({'task': task, 'ts': utcnow(), 'ok': bool(ok),
-                             'detail': str(detail)[:120]})
+        entry = {'task': task, 'ts': utcnow(), 'ok': bool(ok),
+                 'detail': str(detail)[:120]}
+        if stats:
+            entry['stats'] = stats
+        self.history.append(entry)
         if len(self.history) > 50:
             del self.history[:-50]
 
+    def _has_active_sources(self):
+        row = self.db.query_one("SELECT 1 AS x FROM sources WHERE status='active' LIMIT 1")
+        return bool(row)
+
+    def _rebuild_lineups_safe(self):
+        try:
+            changed = bool(self.health.rebuild_lineups())
+            log.info('verify 后线路重排完成')
+            return changed
+        except Exception as e:  # noqa: BLE001 - 失败由下一轮探活兜底
+            log.error('verify 后线路重排异常(下一轮探活兜底): %s', redact_exc(e))
+            return False
+
+    @staticmethod
+    def _should_rebuild_after(task, res, extra_changed=False):
+        if extra_changed:
+            return True
+        if isinstance(res, dict):
+            if res.get('circuit_open'):
+                return False
+            if 'changed' in res:
+                return bool(res['changed'])
+            if task == 'discovery':
+                return False
+            return True
+        if task == 'discovery':
+            return False
+        return res is not None
+
+    def _run_rebuild(self, fns):
+        if not self.running.get('rebuild'):
+            self._run_task('rebuild', fns['rebuild'])
+
     def tick(self):
-        """一次调度判定：重读配置 -> 找到期任务 -> 按优先级串行执行。"""
+        """一次调度判定：重读配置 -> 找到期任务 -> 按优先级串行执行并及时发布产物。"""
         # P1-E 心跳：tick 开始即刷新（后续任何异常都不影响心跳判定）。
         # 用单调钟：NTP 回拨时墙上时钟变小，不能把心跳年龄夹成 0。
         self.last_tick_time = time.monotonic()
@@ -149,28 +278,82 @@ class Scheduler(threading.Thread):
                 # DB 仍持旧签名语义时，不向 Hub 暴露新名单；其他配置域照常热更新。
                 self.cfg.settings = previous_settings
                 log.error('url_key 指纹守卫异常(下一轮重试): %s', redact_exc(e))
-        now = time.monotonic()
+            current_caps = copy.deepcopy(self.cfg.settings.get('client_caps'))
+
         fns = self._tick_fns()
+        # 配置热加载修改 client_caps 时自动重判 drm 池（只读库内能力需求，零网络）
+        if current_caps != self._last_client_caps:
+            self._last_client_caps = current_caps
+            reeval = getattr(self.verifier, 'reevaluate_drm_pool', None)
+            if callable(reeval):
+                self._last_result.pop('drm_reeval', None)
+                if self._run_task('drm_reeval', reeval):
+                    res = self._last_result.get('drm_reeval')
+                    if isinstance(res, dict) and (res.get('promoted', 0) > 0 or res.get('demoted', 0) > 0):
+                        self._rebuild_lineups_safe()
+                        self._run_rebuild(fns)
+
+        now = time.monotonic()
         due = [t for t in TASK_ORDER if self._is_due(t, now)]
         if ('verify' in due and 'probe' in due and not self.last_run['verify']
                 and pending_channels(self.db, self.cfg.channels.get('channels') or [])):
             due.remove('verify')
             due.insert(0, 'verify')
-        changed = False
+        elif ('discovery' in due and 'verify' in due
+              and not self._has_active_sources()):
+            # 冷启动 / 无在役源时先执行 discovery 再 verify，避免新发现源空等 2 小时。
+            due.remove('discovery')
+            due.insert(due.index('verify'), 'discovery')
+
+        reverify_due = False
+        with self._reverify_lock:
+            if self._reverify_due_at is not None and now >= self._reverify_due_at:
+                self._reverify_due_at = None
+                reverify_due = True
+
+        # 回流/首击确认触发的快速在役复验：当常规 verify 未到期时独立运行，不等 2h。
+        if reverify_due and 'verify' not in due:
+            rev_fn = getattr(self.verifier, 'run_active_reverify', None)
+            if not callable(rev_fn):
+                rev_fn = fns['verify']
+            self._last_result.pop('reverify', None)
+            if self._run_task('reverify', rev_fn):
+                res = self._last_result.get('reverify')
+                lineups_changed = self._rebuild_lineups_safe()
+                if isinstance(res, dict) and res.get('reverify_retry_pending'):
+                    self.request_reverify(delay_s=self._reverify_confirm_seconds())
+                if self._should_rebuild_after('verify', res, lineups_changed):
+                    self._run_rebuild(fns)
+
         for task in due:
+            self._last_result.pop(task, None)
             if self._run_task(task, fns[task]):
-                changed = True
+                res = self._last_result.get(task)
                 if task == 'verify':
-                    # P0 修复：verify 激活的源立即进 lineups（原实现要等
-                    # 下一轮探活才重排，最长滞后 30min，靠 builder 回退兜底）
-                    try:
-                        self.health.rebuild_lineups()
-                        log.info('verify 后线路重排完成')
-                    except Exception as e:  # noqa: BLE001 - 失败由下一轮探活兜底
-                        log.error('verify 后线路重排异常(下一轮探活兜底): %s', redact_exc(e))
-        # 状态可能变更的任务跑完后，紧跟一次输出重建
-        if changed and not self.running.get('rebuild'):
-            self._run_task('rebuild', fns['rebuild'])
+                    # P0 修复：verify 激活/降级的源立即进 lineups 并立即构建发布，不等待后续 discovery
+                    lineups_changed = self._rebuild_lineups_safe()
+                    if isinstance(res, dict) and res.get('reverify_retry_pending'):
+                        self.request_reverify(delay_s=self._reverify_confirm_seconds())
+                    if self._should_rebuild_after('verify', res, lineups_changed):
+                        self._run_rebuild(fns)
+                elif task == 'probe':
+                    if self._should_rebuild_after('probe', res, False):
+                        self._run_rebuild(fns)
+                elif task == 'discovery':
+                    if self._should_rebuild_after('discovery', res, False):
+                        self._run_rebuild(fns)
+
+        # 独立尊重 UrlListProvider.refresh_minutes（无需等待 6h discovery_hours）
+        if 'discovery' not in due:
+            has_due_ul = getattr(self.discovery, 'has_due_url_lists', None)
+            run_ul = getattr(self.discovery, 'run_url_lists', None)
+            if callable(has_due_ul) and callable(run_ul) and has_due_ul():
+                self._last_result.pop('url_lists', None)
+                if self._run_task('url_lists', run_ul):
+                    res = self._last_result.get('url_lists')
+                    if self._should_rebuild_after('discovery', res, False):
+                        self._run_rebuild(fns)
+
         # 数据清理（低频：每天最多一次）。水位写在 meta 里，必须用墙上时钟：
         # 单调钟在重启后归零，写进去会让清理永远等到开机满一天。
         try:
@@ -184,7 +367,8 @@ class Scheduler(threading.Thread):
                         settings.get('dead_retention_days', 30),
                         settings.get('checks_retention_days', 7),
                         settings.get('orphan_retention_days', 30)):
-                    self.db.set_meta('last_cleanup', str(int(wall)))
+                    self.db.set_meta('last_cleanup', str(int(wall)),
+                                     affects_deliverables=False)
         except Exception as e:  # noqa: BLE001
             log.error('数据清理异常: %s', redact_exc(e))
 
@@ -209,6 +393,15 @@ class Scheduler(threading.Thread):
                 waits.append(1.0)
             else:
                 waits.append(max(1.0, last + p - now))
+        with self._reverify_lock:
+            rev_at = self._reverify_due_at
+        if rev_at is not None:
+            waits.append(max(0.05, rev_at - now))
+        ul_wait_fn = getattr(self.discovery, 'next_url_list_wait', None)
+        if callable(ul_wait_fn):
+            ul_wait = ul_wait_fn()
+            if ul_wait is not None:
+                waits.append(max(1.0, float(ul_wait)))
         return min(min(waits) if waits else 30.0, 30.0)
 
     # ---------- 主循环 ----------
@@ -222,16 +415,19 @@ class Scheduler(threading.Thread):
                  sched.get('verify_hours', '?'),
                  sched.get('probe_minutes', '?'))
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             try:
                 self.tick()
             except Exception as e:  # noqa: BLE001 - 任何 tick 异常不杀线程
                 log.error('调度 tick 异常: %s\n%s', redact_exc(e),
                           redact_text(traceback.format_exc()))
+            if self._stop_event.is_set():
+                break
             try:
-                self._stop_event.wait(self._sleep_seconds())
+                self._wake_event.wait(self._sleep_seconds())
             except Exception as e:  # noqa: BLE001 - P0 僵尸模式防御：休眠计算异常退避而非杀线程
                 log.error('调度休眠计算异常, 退避 30s: %s', redact_exc(e))
-                self._stop_event.wait(30.0)
+                self._wake_event.wait(30.0)
         try:
             self.db.close()
         except Exception:  # noqa: BLE001
@@ -240,3 +436,4 @@ class Scheduler(threading.Thread):
 
     def stop(self):
         self._stop_event.set()
+        self._wake_event.set()

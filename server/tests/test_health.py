@@ -613,6 +613,71 @@ class TestHealth(unittest.TestCase):
             'SELECT COUNT(*) AS c FROM health_checks WHERE source_id=?', (sid,))['c'], 1)
         self.assertFalse(self._in_lineups(sid))
 
+    def test_probe_alive_hls_single_fetch_up_to_64k(self):
+        """HLS 探活单次拉取（最多 64 KiB），>512B 播放列表不得触发第二次 TCP/TLS 请求。"""
+        body = (b'#EXTM3U\n#EXT-X-VERSION:3\n'
+                + b'# ' + b'x' * 700 + b'\n'
+                + b'#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.ts\n')
+        calls = []
+
+        class CountingNet(object):
+            ua = 'test-ua'
+
+            @staticmethod
+            def enc(u):
+                return u
+
+            def fetch(self, url, ua=None, limit=512, timeout=None):
+                calls.append((url, limit))
+                return 200, body[:limit], 'application/vnd.apple.mpegurl'
+
+        m = HealthMonitor(self.cfg, self.db, CountingNet())
+        alive, _lat, reason = m.probe_alive('http://x/live.m3u8')
+        self.assertTrue(alive, reason)
+        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(calls[0][1], 65536)
+
+    def test_probe_alive_mpd_validation_and_http_200_error_bodies(self):
+        """校验 .mpd 动态直播标记，并拒绝 HTTP 200 的 JSON/纯文本/非 MPD XML 错误体。"""
+        routes = {
+            'http://x/live.mpd': (
+                200, b'<?xml version="1.0"?><MPD type="dynamic"><Period/></MPD>',
+                'application/dash+xml'),
+            'http://x/vod.mpd': (
+                200, b'<?xml version="1.0"?><MPD type="static"><Period/></MPD>',
+                'application/dash+xml'),
+            'http://x/bad.mpd': (
+                200, b'<Error><Code>AccessDenied</Code></Error>', 'application/xml'),
+            'http://x/err.json': (
+                200, b'{"code":403,"msg":"token expired"}', 'application/json'),
+            'http://x/err_plain.m3u8': (
+                200, b'access denied by cdn', 'text/plain; charset=utf-8'),
+            'http://x/err_xml.ts': (
+                200, b'<?xml version="1.0"?><Error>403</Error>', 'application/xml'),
+        }
+        m = self._monitor([], routes=routes)
+        self.assertTrue(m.probe_alive('http://x/live.mpd')[0])
+        for bad in ('http://x/vod.mpd', 'http://x/bad.mpd', 'http://x/err.json',
+                    'http://x/err_plain.m3u8', 'http://x/err_xml.ts'):
+            alive, _lat, reason = m.probe_alive(bad)
+            self.assertFalse(alive, (bad, reason))
+
+    def test_throughput_round_batches_writes_in_single_transaction(self):
+        """吞吐探测轮把多条 throughput_checks 合并进单次 DB 事务写入。"""
+        sids = [self._add('http://x/tp%d.m3u8' % i, score=50 - i) for i in range(3)]
+        m = self._monitor(['http://x/tp%d.m3u8' % i for i in range(3)])
+        txns = self._count_transactions(self.db)
+        with patch.object(m, 'probe_throughput', return_value=(1, 0.25, 4000, 1000, '')), \
+                patch.object(m, 'apply_throughput_scores', return_value=0):
+            stats = m._run_throughput_round(1)
+        self.assertEqual(stats['probed'], 3)
+        self.assertEqual(stats['ok'], 3)
+        self.assertEqual(len(txns), 1)
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) AS c FROM throughput_checks')['c'], 3)
+        for sid in sids:
+            self.assertEqual(self.db.query_one(
+                'SELECT COUNT(*) AS c FROM throughput_checks WHERE source_id=?', (sid,))['c'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

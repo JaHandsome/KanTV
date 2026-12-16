@@ -47,8 +47,7 @@ class TestMigrationWindow(unittest.TestCase):
     def test_main_startup_does_not_publish_empty_refresh_before_first_tick(self):
         folder = Path(self.cfg.output_dir)
         folder.mkdir(parents=True, exist_ok=True)
-        products = [folder / name for name in ('live.txt', 'live.m3u', 'live.media3.json',
-                                               'tvbox_lives_snippet.json')]
+        products = [folder / name for name in ('live.m3u', 'live.media3.json')]
         for path in products:
             path.write_bytes(b'previous')
             os.utime(path, (1234567890, 1234567890))
@@ -57,7 +56,7 @@ class TestMigrationWindow(unittest.TestCase):
 
         def first_tick(scheduler):
             self.addCleanup(scheduler.db.close)
-            self.assertEqual(self.db.get_meta('schema_version'), '11')
+            self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
             self.assertEqual(Hub(self.cfg, self.db)._seq_and_generated_at()[0], 1234567890)
             self.assertTrue(all(p.read_bytes() == b'previous' for p in products))
             hub = Hub(self.cfg, self.db)
@@ -91,13 +90,13 @@ class TestMigrationWindow(unittest.TestCase):
             for key in self.keys:
                 self.assertEqual(len(channels[key]), 2)
                 self.assertEqual(channels[key][0]['media']['label'], '1080p')
-            self.assertEqual(len(json.loads(products[2].read_bytes())['channels']), 3)
+            self.assertEqual(len(json.loads(products[1].read_bytes())['channels']), 3)
 
         with (patch.object(main, 'ROOT', self.cfg.root), patch.object(main, 'setup_logging'),
               patch.object(main, 'HttpServer'), patch.object(main.signal, 'signal'),
               patch.object(Scheduler, 'start', first_tick), patch.object(Scheduler, 'join')):
             self.assertEqual(main.main([]), 0)
-        self.assertEqual(ran, ['verify', 'probe', 'discovery', 'rebuild'])
+        self.assertEqual(ran, ['verify', 'rebuild', 'probe', 'discovery'])
 
     def test_no_artifacts_and_partial_channel_recovery(self):
         self.db.migrate()
@@ -129,7 +128,7 @@ class TestMigrationWindow(unittest.TestCase):
         self.db.execute("UPDATE sources SET channel_key='J2',score=999 WHERE id >= 7")
         self.db.execute('UPDATE lineups SET channel_key=(SELECT channel_key FROM sources WHERE id=source_id)')
         self.db.migrate()
-        self.assertEqual(self.db.get_meta('schema_version'), '11')
+        self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
         self.assertEqual(self.db.query("SELECT status,quality_tier,media_verified_at FROM sources WHERE channel_key=''"),
                          [dict(status='candidate', quality_tier='unverified', media_verified_at=None)] * 3)
         self.assertFalse(self.db.query('SELECT 1 FROM lineups WHERE source_id BETWEEN 4 AND 6'))

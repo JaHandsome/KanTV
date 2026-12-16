@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 
 from app import __version__, delivery, urlkey
 from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
@@ -75,7 +76,7 @@ DRM_UUID_UNVERIFIED = True
 _TZ8 = datetime.timezone(datetime.timedelta(hours=8))
 
 # 投递时读取的构建产物（seq 的 mtime 来源，契约 §6「seq 未变时可返回 304」）
-_SEQ_ARTIFACTS = ('live.media3.json', 'live.m3u', 'live.txt')
+_SEQ_ARTIFACTS = ('live.media3.json', 'live.m3u')
 
 # lineups JOIN 与 sources 直查的取列清单与候选集取数已收敛到
 # `app.delivery._LINE_COLS` / `collect_deliverable_lines`（builder/hub 单份实现）。
@@ -104,12 +105,26 @@ def parse_caps(raw):
 class Hub(object):
     """枢纽服务层：读 SQLite 组装投递；接收并落库回流。"""
 
-    def __init__(self, cfg, db):
+    def __init__(self, cfg, db, on_reverify=None):
         self.cfg = cfg
         self.db = db
+        self._on_reverify = on_reverify
         self._t2s_cache = None
         self._subscriptions = OrderedDict()
         self._subscription_config = (None, None)
+        self._sub_lock = threading.Lock()
+        self._local = threading.local()
+        self._cached_raw_token = None
+        self._cached_deliv_sig = None
+        self._deliverable_rev = 0
+
+    def _cfg_snapshot(self):
+        """在 subscription_response 快照期内复用已锁取的配置字典，避免在 DB/JSON 期间持有 cfg.lock。"""
+        snap = getattr(self._local, 'snapshot', None)
+        if snap is not None:
+            return snap
+        with self.cfg.lock:
+            return self.cfg.settings, self.cfg.channels
 
     # ================= ③ 能力与身份协商 =================
     def section(self):
@@ -128,7 +143,8 @@ class Hub(object):
     # ---------- 频道身份（契约 §1）----------
     def _t2s(self, text):
         """繁体->简体字符级预转换（与 parser 同一张 `t2s_map`，按对象身份缓存）。"""
-        mapping = self.cfg.channels.get('t2s_map') or {}
+        _st, ch = self._cfg_snapshot()
+        mapping = ch.get('t2s_map') or {}
         cache = self._t2s_cache
         if cache is not None and cache[0] is mapping:
             return text.translate(cache[1])
@@ -138,8 +154,8 @@ class Hub(object):
 
     def channel_ids(self):
         """服务端权威 channel_id 集合（= channels.json 的 channels 目标键，简体）。"""
-        with self.cfg.lock:
-            return [str(k) for k in (self.cfg.channels.get('channels') or []) if k]
+        _st, ch = self._cfg_snapshot()
+        return [str(k) for k in (ch.get('channels') or []) if k]
 
     def alias_table(self):
         """别名表 name -> channel_id（契约 §1.1 的 1/2/3 步**预展开**）。
@@ -149,20 +165,20 @@ class Hub(object):
         「客户端不得本地维护第二份」的落地方式）。展开顺序保证语义不变：
         真实别名优先于自动生成的 t2s 变体。
         """
-        with self.cfg.lock:
-            aliases = self.cfg.channels.get('aliases') or {}
-            ids = set(self.channel_ids())
-            table = {}
-            for name, key in aliases.items():             # 1) 别名精确（优先级最高）
-                if name and key in ids:
-                    table[str(name)] = str(key)
-            for key in ids:                               # 2) channel_id 自身精确
-                table.setdefault(key, key)
-            for name, key in list(table.items()):         # 3) t2s 变体（不覆盖已有键）
-                conv = self._t2s(name)
-                if conv and conv != name and conv not in table:
-                    table[conv] = key
-            return table
+        _st, ch = self._cfg_snapshot()
+        aliases = ch.get('aliases') or {}
+        ids = set(str(k) for k in (ch.get('channels') or []) if k)
+        table = {}
+        for name, key in aliases.items():             # 1) 别名精确（优先级最高）
+            if name and key in ids:
+                table[str(name)] = str(key)
+        for key in ids:                               # 2) channel_id 自身精确
+            table.setdefault(key, key)
+        for name, key in list(table.items()):         # 3) t2s 变体（不覆盖已有键）
+            conv = self._t2s(name)
+            if conv and conv != name and conv not in table:
+                table[conv] = key
+        return table
 
     def aliases(self):
         """契约 §3 响应体的 `aliases` 数组（按 name 排序，保证响应字节稳定）。"""
@@ -187,9 +203,9 @@ class Hub(object):
         （lineups 优先、sources 兜底、profile 过滤、`media3_deliverable_route`
         过滤、过滤后才截断 max_lines，见其 docstring）；本方法只做参数装配。
         """
-        with self.cfg.lock:
-            max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
-            channels = self.channel_ids()
+        st, ch = self._cfg_snapshot()
+        max_lines = int(st['limits']['max_lines_per_channel'])
+        channels = [str(k) for k in (ch.get('channels') or []) if k]
         return collect_deliverable_lines(self.db, channels, max_lines)
 
     def _route_entry(self, row):
@@ -217,8 +233,8 @@ class Hub(object):
         url_key = (row.get('url_key') or '').strip().lower()
         if len(url_key) != 40:
             # 缺列值 / 长度异常 -> 现场补算（v1.1 §3 的强保证）
-            with self.cfg.lock:
-                params = urlkey.resolve_signed_params(url, self.cfg.settings)
+            st, _ch = self._cfg_snapshot()
+            params = urlkey.resolve_signed_params(url, st)
             url_key = urlkey.url_key(url, params)
             log.info('hub: url_key 缺失或非法，已现场补算 channel=%s url_key=%s',
                      row.get('k'), url_key)
@@ -253,8 +269,7 @@ class Hub(object):
         与 schema.ensure_url_keys_fresh 的 meta 锚点同算法同源）——名单变更即指纹变更，
         客户端据此可知服务端 url_key 语义已切换（陈旧 key 全表重算后投递）。
         """
-        with self.cfg.lock:
-            st = self.cfg.settings
+        st, _ch = self._cfg_snapshot()
         out = []
         raw_global = st.get('signed_url_params')
         if isinstance(raw_global, (list, tuple)):
@@ -279,7 +294,7 @@ class Hub(object):
         return {'global': out, 'by_host': by_host,
                 'fingerprint': urlkey.signed_params_fingerprint(st)}
 
-    def _seq_and_generated_at(self):
+    def _seq_and_generated_at(self, output_dir=None):
         """(seq, generated_at)：由构建产物 mtime 派生的**单调不减**整数（契约 §6）。
 
         - mtime 只会前进 ⇒ seq 单调；`meta.hub_seq` 作为**下限**兜底
@@ -289,8 +304,9 @@ class Hub(object):
           "seq 未变时可返回 304"）。
         - 无任何产物（冷启动）-> seq=0 / epoch，保持确定性。
         """
-        with self.cfg.lock:
-            output_dir = self.cfg.output_dir
+        if output_dir is None:
+            with self.cfg.lock:
+                output_dir = self.cfg.output_dir
         seq = 0
         for name in _SEQ_ARTIFACTS:
             try:
@@ -307,11 +323,12 @@ class Hub(object):
 
     def _groups(self):
         """契约 §3 的 `groups`（id 用 config 的分组键，服务端权威；见 CHANGELOG D5）。"""
-        groups = self.cfg.channels.get('groups') or {}
-        gidx = self.cfg.channels.get('group_index') or {}
+        _st, ch = self._cfg_snapshot()
+        groups = ch.get('groups') or {}
+        gidx = ch.get('group_index') or {}
         used = set()
         for key in self.channel_ids():
-            used.add((self.cfg.channels.get('channel_groups') or {}).get(key) or '卫视')
+            used.add((ch.get('channel_groups') or {}).get(key) or '卫视')
         return [{'id': g, 'title': groups.get(g, g), 'order': gidx.get(g, 99)}
                 for g in sorted(used, key=lambda g: (gidx.get(g, 99), g))]
 
@@ -341,8 +358,8 @@ class Hub(object):
         return caps_set, req_schema
 
     def _build_subscription(self, caps_set, seq, generated_at):
-        """调用方持有 cfg.lock，确保整个载荷使用同一版配置。"""
-        ch = self.cfg.channels
+        """使用同一代配置快照组装订阅载荷。"""
+        _st, ch = self._cfg_snapshot()
         groups_map = ch.get('channel_groups') or {}
         epg_names = ch.get('epg_names') or {}
         logo_tpl = ch.get('logo_template', '')
@@ -430,42 +447,137 @@ class Hub(object):
                 Hub.encode({'error': 'media_reverification_pending',
                             'message': '频道画质复验中，请保留当前订阅并稍后重试'}))
 
+    def _deliverable_signature(self):
+        """仅反映可投递状态（lineups + 活跃视频源 + hub_seq）的稳定指纹。
+
+        与 playback_reports / health_checks / throughput_checks 写入完全解耦；
+        仅在 deliverable_token 变化时调用（稳态 304 与 POST /feedback 零查询）。
+        """
+        h = hashlib.sha1()
+        hub_seq = self.db.get_meta('hub_seq') or ''
+        h.update(('seq:' + str(hub_seq) + '\n').encode('utf-8'))
+        for r in self.db.query(
+                'SELECT channel_key, source_id, rank FROM lineups '
+                'ORDER BY channel_key, rank, source_id'):
+            h.update(('L:%s|%s|%s\n' % (r['channel_key'], r['source_id'], r['rank'])).encode('utf-8'))
+        for r in self.db.query(
+                'SELECT id, channel_key, url_hash, url_key, container, encryption, drm, '
+                'keyformat, kid, drm_key, score, last_verified, profile, width, height, fps, '
+                'bitrate_kbps, video_codec, has_audio, quality_label, quality_tier, '
+                'media_verified_at '
+                "FROM sources WHERE status='active' AND av LIKE 'video%' ORDER BY id"):
+            h.update((
+                'S:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' % (
+                    r['id'], r['channel_key'], r['url_hash'], r['url_key'],
+                    r['container'], r['encryption'], r['drm'], r['keyformat'],
+                    r['kid'], r['drm_key'], r['score'], r['last_verified'],
+                    r['profile'], r['width'], r['height'], r['fps'],
+                    r['bitrate_kbps'], r['video_codec'], r['has_audio'],
+                    r['quality_label'], r['quality_tier'], r['media_verified_at'])
+            ).encode('utf-8'))
+        return h.hexdigest()
+
+    def _deliverable_token(self):
+        fn = getattr(self.db, 'deliverable_token', None)
+        return fn() if callable(fn) else self.db.change_token()
+
     def subscription_response(self, caps=None, client='', schema=None, app='',
                               device='', if_none_match=None):
-        """-> (http_code, headers, body_bytes)。304 时 body 为空（契约 §6）。"""
+        """-> (http_code, headers, body_bytes)。304 时 body 为空（契约 §6）。
+
+        先在 cfg.lock 下原子快照 (settings, channels, output_dir)，随后立即释放 cfg.lock，
+        全部 DB 查询、JSON 编码与 ETag 计算均在锁外执行；缓存键按可投递修订指纹隔离，
+        不受 playback_reports / health_checks / req_schema 抖动影响。
+        """
         with self.cfg.lock:
-            caps_set, req_schema = self._subscription_args(caps, schema, client, app)
+            caps_set, _req_schema = self._subscription_args(caps, schema, client, app)
             # 保留当前配置的强引用，防止热加载后旧对象释放、id 被复用。
             settings, channels = self.cfg.settings, self.cfg.channels
-            previous = self._subscription_config
-            if settings is not previous[0] or channels is not previous[1]:
-                self._subscriptions.clear()
-                self._subscription_config = (settings, channels)
+            output_dir = self.cfg.output_dir
 
-            token = self.db.change_token()
-            seq, generated = self._seq_and_generated_at()
-            key = (seq, id(settings), id(channels), caps_set, req_schema, token)
-            cached = self._subscriptions.get(key)
-            if cached is None:
+        prev_snap = getattr(self._local, 'snapshot', None)
+        self._local.snapshot = (settings, channels)
+        try:
+            raw_token = self._deliverable_token()
+            if raw_token is None:
+                # 存在未提交事务：直出实时结果，不读不写缓存（防回滚污染）。
+                seq, generated = self._seq_and_generated_at(output_dir=output_dir)
                 body = self._subscription_snapshot(caps_set, seq, generated)
                 if body is None:
                     return self._migration_response()
                 etag = self.etag_of(body)
             else:
-                body, etag = cached
+                with self._sub_lock:
+                    previous = self._subscription_config
+                    if settings is not previous[0] or channels is not previous[1]:
+                        self._subscriptions.clear()
+                        self._subscription_config = (settings, channels)
+                    if (self._cached_raw_token == raw_token
+                            and self._cached_deliv_sig is not None):
+                        deliv_sig = self._cached_deliv_sig
+                        deliv_rev = self._deliverable_rev
+                    else:
+                        deliv_sig = None
+                        deliv_rev = None
 
-            if token != self.db.change_token():
-                # 连查 seq 与线路期间有提交，丢弃旧结果，按最新状态直接生成，不污染缓存。
-                seq, generated = self._seq_and_generated_at()
-                body = self._subscription_snapshot(caps_set, seq, generated)
-                if body is None:
-                    return self._migration_response()
-                etag = self.etag_of(body)
-            elif token is not None:
-                self._subscriptions[key] = (body, etag)
-                self._subscriptions.move_to_end(key)
-                if len(self._subscriptions) > 16:
-                    self._subscriptions.popitem(last=False)
+                if deliv_sig is None:
+                    deliv_sig = self._deliverable_signature()
+                    with self._sub_lock:
+                        if self._deliverable_token() == raw_token:
+                            if deliv_sig != self._cached_deliv_sig:
+                                self._deliverable_rev += 1
+                                self._subscriptions.clear()
+                                self._cached_deliv_sig = deliv_sig
+                            self._cached_raw_token = raw_token
+                            deliv_rev = self._deliverable_rev
+
+                seq, generated = self._seq_and_generated_at(output_dir=output_dir)
+                if deliv_rev is None:
+                    # 计算指纹期间发生并发提交：直出最新结果，不读写缓存。
+                    body = self._subscription_snapshot(caps_set, seq, generated)
+                    if body is None:
+                        return self._migration_response()
+                    etag = self.etag_of(body)
+                else:
+                    key = (seq, id(settings), id(channels), caps_set, deliv_rev)
+                    with self._sub_lock:
+                        cached = self._subscriptions.get(key)
+                        if cached is not None:
+                            self._subscriptions.move_to_end(key)
+
+                    if cached is not None:
+                        body, etag = cached
+                    else:
+                        body = self._subscription_snapshot(caps_set, seq, generated)
+                        if body is None:
+                            return self._migration_response()
+                        etag = self.etag_of(body)
+                        after_token = self._deliverable_token()
+                        stale = False
+                        if after_token != raw_token:
+                            if after_token is None or self._deliverable_signature() != deliv_sig:
+                                stale = True
+                        if stale:
+                            # 组装期间可投递状态发生提交，丢弃旧结果并按最新状态直出，不污染缓存。
+                            seq, generated = self._seq_and_generated_at(output_dir=output_dir)
+                            body = self._subscription_snapshot(caps_set, seq, generated)
+                            if body is None:
+                                return self._migration_response()
+                            etag = self.etag_of(body)
+                        else:
+                            with self._sub_lock:
+                                cur_cfg = self._subscription_config
+                                if (settings is cur_cfg[0] and channels is cur_cfg[1]
+                                        and self._deliverable_rev == deliv_rev
+                                        and self._deliverable_token() == after_token):
+                                    self._cached_raw_token = after_token
+                                    self._subscriptions[key] = (body, etag)
+                                    self._subscriptions.move_to_end(key)
+                                    if len(self._subscriptions) > 16:
+                                        self._subscriptions.popitem(last=False)
+        finally:
+            self._local.snapshot = prev_snap
+
         headers = {
             'Content-Type': 'application/json; charset=utf-8',
             'ETag': etag,
@@ -698,7 +810,9 @@ class Hub(object):
 
         known = self._known_url_keys(incoming)
         unknown_url_key = sum(key not in known for key in incoming)
+        flagged = reverify & known
         with self.db.transaction() as conn:
+            self.db.mark_non_deliverable()
             if rows:
                 conn.executemany(
                     'INSERT INTO playback_reports(reported_at, client, app,'
@@ -709,8 +823,9 @@ class Hub(object):
                     ' freeze_longest_seconds, picture_progress_events,'
                     ' freeze_long_segments, freeze_contract_ok, raw_json) '
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
-                conn.executemany('UPDATE sources SET media_verified_at=NULL WHERE url_key=?',
-                                 [(uk,) for uk in reverify & known])
+                if flagged:
+                    conn.executemany('UPDATE sources SET media_verified_at=NULL WHERE url_key=?',
+                                     [(uk,) for uk in flagged])
             if notice_rows:
                 conn.executemany(
                     'INSERT INTO hub_notices(reported_at, client, app, session,'
@@ -720,6 +835,11 @@ class Hub(object):
                 conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '{}')",
                              (HUB_SCHEMA_COUNTS_META,))
             self._count_feedback_hub_schema(conn, payload)
+        if flagged and self._on_reverify is not None:
+            try:
+                self._on_reverify()
+            except Exception as e:  # noqa: BLE001 - 调度唤醒异常不阻断 202 响应
+                log.warning('hub: 触发复验唤醒异常: %s', e)
         log.info('hub: 回流落库 accepted=%d unknown_channel=%d unknown_url_key=%d '
                  'rejected=%d notices=%d unknown_notice_code=%d notice_rejected=%d '
                  'truncated=%d freeze_ok=%d freeze_violation=%d freeze_partial=%d client=%s',
@@ -795,11 +915,6 @@ class Hub(object):
         - `probe_fail_device_ok`  ：服务端判不可用/未知、真机成功 -> 疑似**假阴性**
         """
         deliverables = set(DELIVERABLE_PROFILES)
-        probe = {}
-        for r in self.db.query(
-                'SELECT channel_key, url_key, status, av, profile, last_verified '
-                'FROM sources WHERE url_key IS NOT NULL'):
-            probe[r['url_key']] = r
         agg = self.db.query(
             "SELECT channel_id, url_key, COUNT(*) AS n, "
             "SUM(CASE WHEN outcome='ok' THEN 1 ELSE 0 END) AS ok, "
@@ -817,6 +932,15 @@ class Hub(object):
             "MAX(freeze_longest_seconds) AS frz_longest, "
             "SUM(COALESCE(freeze_long_segments, 0)) AS frz_long_segments "
             'FROM playback_reports GROUP BY channel_id, url_key ORDER BY channel_id')
+        probe = {}
+        report_keys = list({r['url_key'] for r in agg if r['url_key']})
+        for start in range(0, len(report_keys), 500):
+            batch = report_keys[start:start + 500]
+            marks = ','.join('?' * len(batch))
+            for r in self.db.query(
+                    f'SELECT channel_key, url_key, status, av, profile, last_verified '
+                    f'FROM sources WHERE url_key IN ({marks})', batch):
+                probe[r['url_key']] = r
 
         with self.cfg.lock:
             ch = self.cfg.channels
@@ -949,7 +1073,18 @@ class Hub(object):
 
     # ---------- url_key 测试向量（契约 §2.5，只读，不参与 seq）----------
     def vectors_path(self):
-        return os.path.join(self.cfg.root, 'docs', 'urlkey_vectors.json')
+        primary = os.path.join(self.cfg.root, 'docs', 'urlkey_vectors.json')
+        if os.path.isfile(primary):
+            return primary
+        with self.cfg.lock:
+            db_path = self.cfg.db_path
+        secondary = os.path.join(os.path.dirname(db_path), 'urlkey_vectors.json')
+        if os.path.isfile(secondary):
+            return secondary
+        data_fallback = os.path.join(self.cfg.root, 'data', 'urlkey_vectors.json')
+        if data_fallback != secondary and os.path.isfile(data_fallback):
+            return data_fallback
+        return primary
 
     def vectors_response(self, if_none_match=None):
         """`GET /api/hub/v1/urlkey-vectors` -> (code, headers, body)。

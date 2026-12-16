@@ -318,15 +318,23 @@ class TestSubscription(unittest.TestCase):
             self.assertEqual(response('hls-ts', if_none_match=headers['ETag'])[0], 200)
             self.db.set_meta('hub_seq', 42)
             self.assertEqual(response('hls-ts')[1]['X-Hub-Seq'], '42')
+            before_schema = read.call_count
             for schema in range(20):
                 response('hls-ts', schema=schema)
+            # req_schema 不得引发缓存抖动（全部命中同一条缓存）
+            self.assertEqual(read.call_count, before_schema)
+            # 不同 caps/seq 组合超过 16 条时按 LRU 截断至 <=16
+            for seq in range(50, 70):
+                self.db.set_meta('hub_seq', seq)
+                response('hls-ts')
             self.assertLessEqual(len(self.hub._subscriptions), 16)
-            self.assertEqual(read.call_count, 26)
 
     def test_commit_during_subscription_build_cannot_produce_stale_304(self):
         response = self.hub.subscription_response
         _, old, _ = response('hls-ts')
         sid = add_source(self.db, HLS_URL, '无线新闻', status='dead')
+        # dead 源入库不影响可投递指纹（缓存刻意保持命中），此处清空缓存模拟冷路径构建期间并发提交
+        self.hub._subscriptions.clear()
         read = self.hub._line_rows
 
         def concurrent_change():
@@ -769,7 +777,8 @@ class TestMigrationV7(unittest.TestCase):
         self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 41)
         idx = {r['name'] for r in db.query(
             "SELECT name FROM sqlite_master WHERE type='index'")}
-        self.assertIn('idx_sources_url_key', idx)
+        self.assertIn('uq_sources_url_key', idx)
+        self.assertNotIn('idx_sources_url_key', idx)
         db.close()
 
     def test_幂等可重入(self):
@@ -843,10 +852,10 @@ class TestHttpEndToEnd(unittest.TestCase):
         self.port = self.server.httpd.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        # 老产物：live.txt 必须仍可 200
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), 'w',
+        # 保留产物：live.m3u 必须仍可 200
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), 'w',
                   encoding='utf-8') as f:
-            f.write('🌊港澳台,#genre#\nTVB翡翠台,' + HLS_URL + '\n')
+            f.write('#EXTM3U\n#EXTINF:-1,TVB翡翠台\n' + HLS_URL + '\n')
 
     def tearDown(self):
         self.server.shutdown()
@@ -940,17 +949,21 @@ class TestHttpEndToEnd(unittest.TestCase):
                 self.assertEqual(r.status, 304)
         except urllib.error.HTTPError as e:      # urllib 会把 304 当错误抛出
             self.assertEqual(e.code, 304)
-        # 老产物 HEAD 也可用（只补能力，不改 GET 响应体）
-        req3 = urllib.request.Request(self._url('/live.txt'), method='HEAD')
+        # 静态产物 HEAD 也可用（带 ETag 且无 body）
+        req3 = urllib.request.Request(self._url('/live.m3u'), method='HEAD')
         with urllib.request.urlopen(req3, timeout=10) as r:
             self.assertEqual(r.status, 200)
             self.assertTrue(int(r.headers.get('Content-Length')) > 0)
+            self.assertTrue(r.headers.get('ETag'))
             self.assertEqual(r.read(), b'')
 
     def test_老端点行为不变(self):
-        code, hdr, body = self._get('/live.txt')
+        code, hdr, body = self._get('/live.m3u')
         self.assertEqual(code, 200)
-        self.assertIn('#genre#', body.decode('utf-8'))
+        self.assertIn('#EXTM3U', body.decode('utf-8'))
+        # 已退役的 TVBox 端点必须返回 404
+        self.assertEqual(self._get('/live.txt')[0], 404)
+        self.assertEqual(self._get('/tvbox_lives_snippet.json')[0], 404)
         code, _h, _b = self._get('/api/status')
         self.assertEqual(code, 404)          # status_provider=None 时的既有行为
         code, _h, _b = self._get('/nope')
@@ -1412,6 +1425,238 @@ class TestMigrationV8(unittest.TestCase):
         db.conn.commit()
         db.cleanup(retention_days=90)
         db.close()
+
+
+class TestHubCacheLockVectorAndTransport(unittest.TestCase):
+    """覆盖 Deliverable 5（缓存隔离/锁释放/回流定向查询/向量双路径）与 Deliverable 7（静态 ETag/gzip/healthz 日志）。"""
+
+    def setUp(self):
+        self.root = make_root()
+        self.cfg = Config(self.root)
+        self.cfg.settings['http']['host'] = '127.0.0.1'
+        self.cfg.settings['http']['port'] = 0
+        self.db = Database(self.cfg.db_path)
+        self.db.migrate(self.cfg.settings)
+        self.reverify_calls = []
+        self.hub = Hub(self.cfg, self.db, on_reverify=lambda: self.reverify_calls.append(1))
+        self.sid = add_source(self.db, HLS_URL, 'TVB翡翠台', settings=self.cfg.settings)
+        self.uk = self.db.query_one('SELECT url_key FROM sources WHERE id=?', (self.sid,))['url_key']
+
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_feedback_and_health_checks_do_not_invalidate_subscription_cache(self):
+        with patch.object(self.hub, '_line_rows', wraps=self.hub._line_rows) as read:
+            code, hdr, _ = self.hub.subscription_response('hls-ts')
+            self.assertEqual(code, 200)
+            self.assertEqual(read.call_count, 1)
+            etag = hdr['ETag']
+
+            # 同连接回流（ok 与 fail）不得冲掉投递缓存
+            self.hub.record_feedback({'results': [
+                {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'ok'}]})
+            self.hub.record_feedback({'results': [
+                {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'fail'}]})
+            self.assertEqual(
+                self.hub.subscription_response('hls-ts', if_none_match=etag)[0], 304)
+            self.assertEqual(read.call_count, 1)
+
+            # 同连接非投递写入 + 跨连接 health_checks / playback_reports 写入也不得失效缓存
+            self.db.execute(
+                'INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
+                (self.sid, utcnow()), affects_deliverables=False)
+            other = Database(self.db.path)
+            try:
+                other.execute(
+                    'INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
+                    (self.sid, utcnow()))
+                other.execute(
+                    "INSERT INTO playback_reports(reported_at, outcome) VALUES (?,'ok')",
+                    (utcnow(),))
+            finally:
+                other.close()
+            self.assertEqual(
+                self.hub.subscription_response('hls-ts', if_none_match=etag)[0], 304)
+            self.assertEqual(read.call_count, 1)
+
+    def test_record_feedback_invokes_on_reverify_only_for_known_faulty_events(self):
+        self.hub.record_feedback({'results': [
+            {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'ok'}]})
+        self.assertEqual(self.reverify_calls, [])
+        # 未知 url_key 不唤醒
+        self.hub.record_feedback({'results': [
+            {'channel_id': 'TVB翡翠台', 'url_key': '0' * 40, 'outcome': 'fail'}]})
+        self.assertEqual(self.reverify_calls, [])
+        # fail / partial / freeze_seconds > 0 均唤醒，且不改 status/score（§4.1）
+        before = self.db.query_one('SELECT status, score FROM sources WHERE id=?', (self.sid,))
+        for event in ({'outcome': 'fail'}, {'outcome': 'partial'},
+                      {'outcome': 'ok', 'freeze_seconds': 8}):
+            self.reverify_calls.clear()
+            self.hub.record_feedback({'results': [dict(event, url_key=self.uk)]})
+            self.assertEqual(len(self.reverify_calls), 1)
+        after = self.db.query_one('SELECT status, score FROM sources WHERE id=?', (self.sid,))
+        self.assertEqual(dict(before), dict(after))
+
+    def test_subscription_response_releases_cfg_lock_before_db_build(self):
+        entered = threading.Event()
+        release = threading.Event()
+        orig = self.hub._line_rows
+
+        def paused():
+            entered.set()
+            release.wait(5)
+            return orig()
+
+        done = threading.Event()
+        errors = []
+
+        def concurrent_reader():
+            try:
+                self.hub.enabled()
+                self.cfg.reload()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+            finally:
+                done.set()
+
+        with patch.object(self.hub, '_line_rows', paused):
+            t_sub = threading.Thread(target=self.hub.subscription_response, args=('hls-ts',))
+            t_sub.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                t_other = threading.Thread(target=concurrent_reader)
+                t_other.start()
+                self.assertTrue(done.wait(1.0), 'subscription_response 在 DB 查询期间未释放 cfg.lock')
+                t_other.join(2)
+            finally:
+                release.set()
+                t_sub.join(5)
+        self.assertEqual(errors, [])
+
+    def test_feedback_summary_queries_only_reported_url_keys(self):
+        for i in range(5):
+            add_source(self.db, 'https://example.invalid/extra-%d.m3u8' % i,
+                       'TVB翡翠台', settings=self.cfg.settings)
+        sqls = []
+        orig = self.db.query
+
+        def spy(sql, params=()):
+            sqls.append((sql, params))
+            return orig(sql, params)
+
+        self.db.query = spy
+        # 空回流表：零次扫描 sources
+        self.hub.feedback_summary()
+        self.assertFalse(any('FROM sources' in s for s, _ in sqls))
+
+        # 写入 1 条回流后：仅按 WHERE url_key IN (?) 精准查询
+        self.hub.record_feedback({'results': [
+            {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'fail'}]})
+        sqls.clear()
+        self.hub.feedback_summary()
+        src_queries = [(s, p) for s, p in sqls if 'FROM sources' in s]
+        self.assertEqual(len(src_queries), 1)
+        self.assertIn('WHERE url_key IN', src_queries[0][0])
+        self.assertEqual(list(src_queries[0][1]), [self.uk])
+
+    def test_vectors_path_data_fallback_and_fail_closed_404(self):
+        # 既无 docs/urlkey_vectors.json 也无 data/urlkey_vectors.json -> HTTP 404（fail-closed，绝不动态生成）
+        self.assertFalse(os.path.isfile(self.hub.vectors_path()))
+        srv = HttpServer(self.cfg, None, self.hub)
+        port = srv.httpd.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = 'http://127.0.0.1:%d/api/hub/v1/urlkey-vectors' % port
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(url, timeout=5)
+            self.assertEqual(caught.exception.code, 404)
+
+            # data/urlkey_vectors.json 兜底存在 -> 命中并 200 返回
+            data_dir = os.path.dirname(self.cfg.db_path)
+            data_vec = os.path.join(data_dir, 'urlkey_vectors.json')
+            os.makedirs(data_dir, exist_ok=True)
+            sample = [{'url': HLS_URL, 'url_key': self.uk}]
+            with open(data_vec, 'w', encoding='utf-8') as f:
+                json.dump(sample, f)
+            self.assertEqual(self.hub.vectors_path(), data_vec)
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(json.loads(r.read().decode('utf-8')), sample)
+        finally:
+            srv.shutdown()
+
+    def test_static_etag_304_gzip_and_healthz_debug_log(self):
+        import gzip
+        from app.status import StatusProvider
+        m3u_body = ('#EXTM3U\n#EXTINF:-1,TVB翡翠台\n' + HLS_URL + '\n') * 20
+        m3_body = json.dumps({'schema_version': 2, 'channels': [{'key': 'TVB翡翠台'}]})
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), 'w', encoding='utf-8') as f:
+            f.write(m3u_body)
+        with open(os.path.join(self.cfg.output_dir, 'live.media3.json'), 'w', encoding='utf-8') as f:
+            f.write(m3_body)
+
+        class FakeSched:
+            last_tick_time = None
+            running = {}
+            history = []
+
+        sched = FakeSched()
+        status = StatusProvider(self.cfg, self.db, sched)
+        srv = HttpServer(self.cfg, status, self.hub)
+        port = srv.httpd.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = 'http://127.0.0.1:%d' % port
+            # 1) 静态 /live.m3u 与 /live.media3.json ETag + 304
+            for path in ('/live.m3u', '/live.media3.json'):
+                with urllib.request.urlopen(base + path, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    etag = r.headers.get('ETag')
+                    self.assertTrue(etag and etag.startswith('"'))
+                    raw = r.read()
+                req304 = urllib.request.Request(base + path, headers={'If-None-Match': etag})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(req304, timeout=5)
+                self.assertEqual(caught.exception.code, 304)
+                self.assertEqual(caught.exception.read(), b'')
+                # gzip 可选压缩
+                req_gz = urllib.request.Request(base + path, headers={'Accept-Encoding': 'gzip'})
+                with urllib.request.urlopen(req_gz, timeout=5) as rgz:
+                    self.assertEqual(rgz.headers.get('Content-Encoding'), 'gzip')
+                    self.assertIn('Accept-Encoding', rgz.headers.get('Vary', ''))
+                    self.assertEqual(gzip.decompress(rgz.read()), raw)
+
+            # 2) Hub subscription gzip 可选压缩
+            sub_url = base + '/api/hub/v1/subscription?caps=hls-ts'
+            with urllib.request.urlopen(sub_url, timeout=5) as r_plain:
+                self.assertIsNone(r_plain.headers.get('Content-Encoding'))
+                plain_bytes = r_plain.read()
+            req_sub_gz = urllib.request.Request(sub_url, headers={'Accept-Encoding': 'br, gzip'})
+            with urllib.request.urlopen(req_sub_gz, timeout=5) as r_gz:
+                self.assertEqual(r_gz.headers.get('Content-Encoding'), 'gzip')
+                self.assertEqual(gzip.decompress(r_gz.read()), plain_bytes)
+
+            # 3) /healthz 200 记 DEBUG（不刷 INFO）；503 仍记 INFO
+            with self.assertLogs('http', level='DEBUG') as logs_ok:
+                with urllib.request.urlopen(base + '/healthz', timeout=5) as r_ok:
+                    self.assertEqual(r_ok.status, 200)
+            hz_records = [rec for rec in logs_ok.records if '/healthz' in rec.getMessage()]
+            self.assertTrue(hz_records)
+            self.assertTrue(all(rec.levelname == 'DEBUG' for rec in hz_records))
+
+            import time as _time
+            sched.last_tick_time = _time.monotonic() - 999999
+            with self.assertLogs('http', level='INFO') as logs_bad:
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(base + '/healthz', timeout=5)
+                self.assertEqual(caught.exception.code, 503)
+            self.assertTrue(any('/healthz' in rec.getMessage() and rec.levelname == 'INFO'
+                                for rec in logs_bad.records))
+        finally:
+            srv.shutdown()
 
 
 if __name__ == '__main__':

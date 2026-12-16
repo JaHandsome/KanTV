@@ -132,7 +132,8 @@ class TestVerifyTriggersRebuild(unittest.TestCase):
         self.s.last_run = {t: 0.0 for t in self.s.running}
         self.s.tick()
         self.assertIn('rebuild_lineups', calls)
-        self.assertLess(calls.index('rebuild_lineups'), calls.index('rebuild'))
+        idx = calls.index('rebuild_lineups')
+        self.assertIn('rebuild', calls[idx + 1:])
 
     def test_no_rebuild_lineups_when_verify_fails(self):
         calls = []

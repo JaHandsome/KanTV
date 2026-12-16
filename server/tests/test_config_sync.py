@@ -32,7 +32,7 @@ class TestConfigSync(unittest.TestCase):
         for _, filename, default in _DOMAINS:
             self.write(filename, copy.deepcopy(default))
         self.write('settings.json', {
-            'http': {'host': '127.0.0.1', 'port': 0, 'snippet_host': 'example.invalid'},
+            'http': {'host': '127.0.0.1', 'port': 0},
             'hub': {'enabled': True},
         })
         self.old_channels = {'channels': ['测试一台'], 'aliases': {'旧名': '测试一台'},
@@ -167,7 +167,7 @@ class TestConfigSync(unittest.TestCase):
                 else:
                     with open(path, 'w', encoding='utf-8') as f:
                         f.write(bad)
-                self.write('settings.json', {'http': {'snippet_host': 'example.invalid'},
+                self.write('settings.json', {'http': {'host': '127.0.0.1', 'port': 0},
                                              'hub': {'enabled': True}})
                 cfg.reload()
                 self.assertEqual(hub.channel_ids(), self.new_channels['channels'])

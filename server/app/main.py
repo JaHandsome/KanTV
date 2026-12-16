@@ -25,7 +25,7 @@ from app import __version__, schema              # noqa: E402
 from app.builder import OutputBuilder           # noqa: E402
 from app.config import Config                   # noqa: E402
 from app.db import Database                     # noqa: E402
-from app.discovery import SeedProvider, SourceDiscovery  # noqa: E402
+from app.discovery import SourceDiscovery  # noqa: E402
 from app.hub import Hub                          # noqa: E402
 from app.httpserver import HttpServer           # noqa: E402
 from app.logutil import get_logger, redact_exc, redact_text, setup_logging  # noqa: E402
@@ -36,15 +36,16 @@ from app.status import StatusProvider           # noqa: E402
 log = get_logger('main')
 
 
-def seed_if_empty(cfg, db, net):
-    """空库冷启动：自动执行 import_seed 逻辑（种子兜底）。"""
+def seed_if_empty(cfg, db, net=None):
+    """空库冷启动：仅同步本地种子文件（零网络调用，确保 HTTP 秒级绑定且不与调度重复发现）。"""
     row = db.query_one('SELECT COUNT(*) AS c FROM sources')
     if row and row['c'] > 0:
         return
-    log.info('sources 为空, 执行冷启动种子导入...')
+    log.info('sources 为空, 执行本地冷启动种子导入...')
     discovery = SourceDiscovery(cfg, db, net)
-    stats = discovery.run()
-    log.info('冷启动种子导入完成: %s', stats)
+    discovery.ensure_repos()
+    stats = discovery.import_seed()
+    log.info('冷启动本地种子导入完成: %s', stats)
 
 
 EXIT_JOIN_TIMEOUT = 10
@@ -110,8 +111,9 @@ def main(argv):
     scheduler.start()
 
     # HTTP 订阅服务（主线程阻塞）
-    # 枢纽（HUB_CONTRACT_V1）：独立服务层，读 DB + 写回流表，不侵入四模块
-    hub = Hub(cfg, db)
+    # 枢纽（HUB_CONTRACT_V1）：独立服务层，读 DB + 写回流表，不侵入四模块；
+    # 回流标记复验后经去抖回调唤醒调度器，不直接修改源状态或评分（契约 §4.1）。
+    hub = Hub(cfg, db, on_reverify=scheduler.request_reverify)
     if not hub.enabled():
         log.info('枢纽 Hub 未启用（settings.hub.enabled=false），三端点返回 404')
     http = HttpServer(cfg, status_provider, hub)

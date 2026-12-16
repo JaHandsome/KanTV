@@ -162,9 +162,9 @@ class TestConfigReloadTolerance(unittest.TestCase):
 
     def test_reload_updates_when_valid(self):
         cfg = Config(self.tmp)
-        self._write_settings(json.dumps({'http': {'snippet_host': '10.0.0.5'}}))
+        self._write_settings(json.dumps({'http': {'port': 9001}}))
         cfg.reload()
-        self.assertEqual(cfg.settings['http']['snippet_host'], '10.0.0.5')
+        self.assertEqual(cfg.settings['http']['port'], 9001)
 
     def test_partial_reload_keeps_broken_domain_only(self):
         cfg = Config(self.tmp)

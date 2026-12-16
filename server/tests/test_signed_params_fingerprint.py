@@ -201,6 +201,57 @@ class TestRebuild(FingerprintCase):
         self.assertEqual(row['url_key'], key_before)
         self.assertEqual(row['last_seen'], seen_before)   # last_seen 不得被重建刷新
 
+    def test_rebuild_two_phase_collision_loser_already_holds_target_key(self):
+        """二阶段重建：落败行已占用目标 url_key 时不得抛 IntegrityError。"""
+        self.use_list(OLD_LIST)
+        self.disc.ingest([{'url': TVB_A, 'name': '翡翠台'}], 'test')
+        self.disc.ingest([{'url': TVB_C, 'name': '翡翠台'}], 'test')
+        win_id = self.db.query_one('SELECT id FROM sources WHERE url=?', (TVB_A,))['id']
+        lose_id = self.db.query_one('SELECT id FROM sources WHERE url=?', (TVB_C,))['id']
+        target_key = urlkey.url_key(TVB_A, urlkey.resolve_signed_params(TVB_A, NEW_LIST))
+        # 构造最坏场景：获胜行(active)仍持陈旧 key，落败行(candidate)已先占用了 target_key
+        self.db.execute(
+            "UPDATE sources SET status='active', url_key=? WHERE id=?",
+            ('1' * 40, win_id))
+        self.db.execute(
+            "UPDATE sources SET status='candidate', url_key=? WHERE id=?",
+            (target_key, lose_id))
+
+        self.use_list(NEW_LIST)
+        stats = schema.rebuild_url_keys(self.db.conn, self.cfg.settings)
+        self.db.conn.commit()
+        self.assertEqual(stats['collisions'], 1)
+        win = self.db.query_one('SELECT url_key, status FROM sources WHERE id=?', (win_id,))
+        lose = self.db.query_one('SELECT url_key, status FROM sources WHERE id=?', (lose_id,))
+        self.assertEqual(win['url_key'], target_key)
+        self.assertEqual(win['status'], 'active')
+        self.assertIsNone(lose['url_key'])
+        self.assertEqual(lose['status'], COLLISION_ORPHAN_STATUS)
+
+    def test_rebuild_two_phase_key_swap_chain_no_integrity_error(self):
+        """二阶段重建：两行互换旧/新 url_key 链（A->K_b, B->K_a）不触发 UNIQUE 冲突。"""
+        self.use_list(NEW_LIST)
+        u1 = 'http://fixture-53.example.invalid/ch1.m3u8'
+        u2 = 'http://fixture-53.example.invalid/ch2.m3u8'
+        self.disc.ingest([{'url': u1, 'name': 'CCTV1'}, {'url': u2, 'name': 'CCTV2'}], 'test')
+        r1 = self.db.query_one('SELECT id, url_key FROM sources WHERE url=?', (u1,))
+        r2 = self.db.query_one('SELECT id, url_key FROM sources WHERE url=?', (u2,))
+        k1, k2 = r1['url_key'], r2['url_key']
+        self.assertNotEqual(k1, k2)
+        # 人工互换两行 url_key 制造 swap 冲突链
+        self.db.execute('UPDATE sources SET url_key=NULL WHERE id=?', (r1['id'],))
+        self.db.execute('UPDATE sources SET url_key=? WHERE id=?', (k1, r2['id']))
+        self.db.execute('UPDATE sources SET url_key=? WHERE id=?', (k2, r1['id']))
+
+        stats = schema.rebuild_url_keys(self.db.conn, self.cfg.settings)
+        self.db.conn.commit()
+        self.assertEqual(stats['collisions'], 0)
+        self.assertEqual(stats['recomputed'], 2)
+        self.assertEqual(
+            self.db.query_one('SELECT url_key FROM sources WHERE id=?', (r1['id'],))['url_key'], k1)
+        self.assertEqual(
+            self.db.query_one('SELECT url_key FROM sources WHERE id=?', (r2['id'],))['url_key'], k2)
+
 
 # --------------------------- 指纹守卫 ---------------------------
 class TestEnsureFresh(FingerprintCase):

@@ -5,6 +5,7 @@ services:
     build: .
     image: kantv-hub:local
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       - "${IPTV_BIND_ADDRESS:-127.0.0.1}:${IPTV_PORT:-8420}:8420"
     volumes:

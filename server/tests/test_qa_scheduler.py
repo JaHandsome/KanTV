@@ -118,8 +118,16 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.assertIn('verify', calls)
         self.assertIn('discovery', calls)
 
+    def _seed_active(self):
+        now = utcnow()
+        self.sched.db.execute(
+            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
+            " av, score, first_seen, last_seen) VALUES ('http://x/a.m3u8','ha','CCTV1',"
+            "'CCTV1','qa','active','video',50,?,?)", (now, now))
+
     def test_recovery_on_next_tick(self):
         """上一 tick 全崩，下一 tick 恢复正常并完成 rebuild。"""
+        self._seed_active()
         calls = []
         boom = RuntimeError('x')
         self._wire(calls, probe=boom, verify=boom, discovery=boom)
@@ -127,15 +135,16 @@ class TestSchedulerIsolation(unittest.TestCase):
         calls.clear()
         self._wire(calls)
         self.sched.tick()
-        self.assertEqual(calls, ['probe', 'verify', 'discovery', 'rebuild'])   # 含顺序
+        self.assertEqual(calls, ['probe', 'rebuild', 'verify', 'rebuild', 'discovery'])
         self.assertGreater(self.sched.last_run['probe'], 0)
 
     def test_priority_order_probe_first(self):
-        """探活最轻优先：probe -> verify -> discovery -> rebuild。"""
+        """稳态有活跃源时：probe -> rebuild -> verify -> rebuild -> discovery。"""
+        self._seed_active()
         calls = []
         self._wire(calls)
         self.sched.tick()
-        self.assertEqual(calls, ['probe', 'verify', 'discovery', 'rebuild'])
+        self.assertEqual(calls, ['probe', 'rebuild', 'verify', 'rebuild', 'discovery'])
 
     def test_mutex_skips_running_task(self):
         """上轮 verify 未完成（running=True），本轮直接跳过不重复执行。"""
@@ -189,6 +198,136 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.assertIn('probe', calls)
         self.assertEqual(self.sched.db.get_meta('last_cleanup'), str(int(wall)))
 
+    def test_cold_start_runs_discovery_before_verify(self):
+        """冷启动活跃池为空时，discovery 优先于 verify，且各阶段变更立即触发 rebuild。"""
+        calls = []
+        self._wire(calls)
+        self.sched.tick()
+        self.assertEqual(calls, ['probe', 'rebuild', 'discovery', 'verify', 'rebuild'])
+
+    def test_request_reverify_debounces_and_runs_targeted_reverify(self):
+        """回流防抖唤醒：短时间多次 request_reverify 合并为一次定点 reverify，变更立即发布。"""
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+        now_m = time.monotonic()
+        for t in self.sched.last_run:
+            self.sched.last_run[t] = now_m
+        self.sched.db.set_meta('last_cleanup', str(int(time.time())))
+
+        def active_reverify():
+            calls.append('reverify')
+            return {'checked': 1, 'ok': 1, 'fail': 0, 'changed': True, 'reverify_retry_pending': 0}
+
+        self.sched.verifier.run_active_reverify = active_reverify
+        self.sched.health.rebuild_lineups = lambda: calls.append('rebuild_lineups') or True
+        self.sched.discovery.has_due_url_lists = lambda: False
+
+        mono = [1000.0]
+        with mock.patch('app.scheduler.time.monotonic', side_effect=lambda: mono[0]):
+            for t in self.sched.last_run:
+                self.sched.last_run[t] = mono[0]
+            for _ in range(5):
+                self.sched.request_reverify(delay_s=8.0)
+            self.assertEqual(self.sched._reverify_due_at, 1008.0)
+            # 未到防抖点不跑
+            mono[0] = 1005.0
+            self.sched.tick()
+            self.assertEqual(calls, [])
+            # 到防抖点：合并跑一次定点 reverify -> rebuild_lineups -> rebuild
+            mono[0] = 1009.0
+            self.sched.tick()
+            self.assertEqual(calls, ['reverify', 'rebuild_lineups', 'rebuild'])
+            self.assertIsNone(self.sched._reverify_due_at)
+
+    def test_reverify_first_strike_schedules_fast_confirm_retry(self):
+        """活跃复验首次失败后，自动安排 2~5 分钟快确认复验（而非等待 2 小时 verify 周期）。"""
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+        self.sched.discovery.has_due_url_lists = lambda: False
+        self.sched.verifier.run_active_reverify = lambda: {
+            'checked': 1, 'ok': 0, 'fail': 1, 'changed': False, 'reverify_retry_pending': 1}
+        mono = [2000.0]
+        with mock.patch('app.scheduler.time.monotonic', side_effect=lambda: mono[0]):
+            for t in self.sched.last_run:
+                self.sched.last_run[t] = mono[0]
+            self.sched.db.set_meta('last_cleanup', str(int(time.time())))
+            self.sched.request_reverify(delay_s=5.0)
+            mono[0] = 2006.0
+            self.sched.tick()
+            self.assertIsNotNone(self.sched._reverify_due_at)
+            delay = self.sched._reverify_due_at - mono[0]
+            self.assertGreaterEqual(delay, 120.0)
+            self.assertLessEqual(delay, 300.0)
+
+    def test_url_list_refresh_minutes_runs_between_discovery_cycles(self):
+        """UrlListProvider.refresh_minutes 到期时独立于 discovery_hours 触发增量拉取。"""
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+        now_m = time.monotonic()
+        for t in self.sched.last_run:
+            self.sched.last_run[t] = now_m
+        self.sched.db.set_meta('last_cleanup', str(int(time.time())))
+        self.sched.discovery.has_due_url_lists = lambda: True
+
+        def run_lists():
+            calls.append('url_lists')
+            return {'new': 2, 'dup': 0, 'blocked': 0, 'changed': True}
+
+        self.sched.discovery.run_url_lists = run_lists
+        self.sched.tick()
+        self.assertEqual(calls, ['url_lists', 'rebuild'])
+        self.assertEqual(self.sched.history[-2]['task'], 'url_lists')
+        self.assertIn('new=2', self.sched.history[-2]['detail'])
+
+    def test_client_caps_change_triggers_reevaluate_drm_pool(self):
+        """配置热加载变更 client_caps 时自动触发 verifier.reevaluate_drm_pool() 并立即重排发布。"""
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+        now_m = time.monotonic()
+        for t in self.sched.last_run:
+            self.sched.last_run[t] = now_m
+        self.sched.db.set_meta('last_cleanup', str(int(time.time())))
+        self.sched.discovery.has_due_url_lists = lambda: False
+
+        def reload_with_caps():
+            self.sched.cfg.settings = dict(
+                self.sched.cfg.settings,
+                client_caps={'version': 'v2', 'caps': {'dash_clearkey': False}})
+
+        def reeval():
+            calls.append('reevaluate_drm_pool')
+            return {'scanned': 2, 'promoted': 1}
+
+        self.sched.verifier.reevaluate_drm_pool = reeval
+        self.sched.health.rebuild_lineups = lambda: calls.append('rebuild_lineups') or True
+        with mock.patch.object(self.sched.cfg, 'reload', side_effect=reload_with_caps):
+            self.sched.tick()
+        self.assertEqual(calls, ['reevaluate_drm_pool', 'rebuild_lineups', 'rebuild'])
+
+    def test_scheduler_history_records_concise_stats(self):
+        """scheduler.history 记录简洁 stats 与摘要文本（熔断/存活/验证/发现）。"""
+        self._seed_active()
+        self.sched.health = mock.MagicMock()
+        self.sched.health.run.return_value = {'probed': 10, 'alive': 0, 'dead': 10,
+                                              'circuit_open': True, 'changed': False}
+        self.sched.verifier = mock.MagicMock()
+        self.sched.verifier.run.return_value = {'batch': 5, 'ok': 3, 'fail': 2,
+                                                'abnormal': 0, 'changed': False}
+        self.sched.discovery = mock.MagicMock()
+        self.sched.discovery.run.return_value = {'new': 4, 'dup': 1, 'blocked': 1, 'changed': False}
+        self.sched.discovery.has_due_url_lists.return_value = False
+        self.sched.builder = mock.MagicMock()
+        self.sched.tick()
+        by_task = {h['task']: h for h in self.sched.history}
+        self.assertIn('熔断', by_task['probe']['detail'])
+        self.assertIs(by_task['probe']['stats']['circuit_open'], True)
+        self.assertIn('ok=3', by_task['verify']['detail'])
+        self.assertIn('new=4', by_task['discovery']['detail'])
+
 
 class TestAtomicBuildIntegrity(unittest.TestCase):
     def setUp(self):
@@ -209,25 +348,25 @@ class TestAtomicBuildIntegrity(unittest.TestCase):
         self.db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _live_txt(self):
-        p = os.path.join(self.cfg.output_dir, 'live.txt')
+    def _live_m3u(self):
+        p = os.path.join(self.cfg.output_dir, 'live.m3u')
         if not os.path.isfile(p):
             return None
         with open(p, encoding='utf-8') as f:
             return f.read()
 
     def test_interrupted_render_keeps_old_file_intact(self):
-        """渲染中途崩溃（live.m3u 渲染抛异常）-> live.txt 保持上一版完整内容。"""
+        """渲染中途崩溃（live.media3.json 渲染抛异常）-> live.m3u 保持上一版完整内容。"""
         b = OutputBuilder(self.cfg, self.db)
         b.build()
-        old_txt = self._live_txt()
-        self.assertIn('CCTV1', old_txt)
+        old_m3u = self._live_m3u()
+        self.assertIn('CCTV1', old_m3u)
 
-        with mock.patch.object(b, 'render_m3u', side_effect=RuntimeError('render boom')):
+        with mock.patch.object(b, 'render_media3_json', side_effect=RuntimeError('render boom')):
             with self.assertRaises(RuntimeError):
                 b.build()
-        # live.txt 未被破坏（上一版完好，而不是空/半截）
-        self.assertEqual(self._live_txt(), old_txt)
+        # live.m3u 未被破坏（上一版完好，而不是空/半截）
+        self.assertEqual(self._live_m3u(), old_m3u)
         # 没有残留 .tmp
         self.assertEqual([f for f in os.listdir(self.cfg.output_dir) if f.endswith('.tmp')], [])
 
@@ -235,21 +374,20 @@ class TestAtomicBuildIntegrity(unittest.TestCase):
         """os.replace 前一刻崩溃 -> 目标文件仍是旧内容（读者永远看不到半截）。"""
         b = OutputBuilder(self.cfg, self.db)
         b.build()
-        old_txt = self._live_txt()
+        old_m3u = self._live_m3u()
+        # 变更内容确保触发原子写，验证 os.replace 崩溃不损坏旧产物
+        now = utcnow()
+        self.db.execute(
+            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
+            " av, score, first_seen, last_seen) VALUES ('http://x/c2','h2','CCTV2','CCTV2',"
+            "'qa','active','video',20,?,?)", (now, now))
         with mock.patch('app.builder.os.replace', side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 b.build()
-        self.assertEqual(self._live_txt(), old_txt)
+        self.assertEqual(self._live_m3u(), old_m3u)
 
     def test_concurrent_read_never_partial(self):
-        """重建期间并发读取：读到的永远是完整合法内容（原子性验收 P0-5②）。
-
-        平台差异（QA 实测结论，已记录缺陷报告）：
-        - POSIX（NAS 目标环境）：os.replace 与并发读完全兼容，0 错误；
-        - Windows：目标文件被占用时 os.replace 抛 PermissionError —— 构建失败但
-          旧文件保持完整（不会出现半截内容），scheduler 会捕获并在下轮重试。
-          本测试在 Windows 上验证降级契约：内容永不残缺。
-        """
+        """重建期间并发读取：读到的永远是完整合法内容（原子性验收 P0-5②）。"""
         b = OutputBuilder(self.cfg, self.db)
         b.build()
         valid = set()
@@ -260,7 +398,7 @@ class TestAtomicBuildIntegrity(unittest.TestCase):
         def reader():
             while not stop.is_set():
                 try:
-                    with open(os.path.join(self.cfg.output_dir, 'live.txt'),
+                    with open(os.path.join(self.cfg.output_dir, 'live.m3u'),
                               encoding='utf-8') as f:
                         content = f.read()
                     if content:
@@ -272,7 +410,10 @@ class TestAtomicBuildIntegrity(unittest.TestCase):
         t = threading.Thread(target=reader)
         t.start()
         try:
-            for _ in range(30):
+            for i in range(30):
+                self.db.execute(
+                    "UPDATE sources SET url=? WHERE url_hash='h1'",
+                    ('http://x/c1?r=%d' % i,))
                 try:
                     b.build()
                 except PermissionError as e:   # Windows 并发读占用
@@ -283,16 +424,12 @@ class TestAtomicBuildIntegrity(unittest.TestCase):
         # 无论哪个平台：读到的永远是完整版本（有头有尾、以换行结束），绝不残缺
         self.assertTrue(valid)
         for c in valid:
-            self.assertTrue(c.startswith('📺央视CCTV,#genre#'))
+            self.assertTrue(c.startswith('#EXTM3U\n'))
             self.assertTrue(c.endswith('\n'))
         if os.name == 'posix':
             self.assertEqual(read_errors, [])
             self.assertEqual(replace_errors, [])
         else:
-            # Windows 降级契约（QA 实测缺陷，已记报告）：
-            # 1) 替换窗口内读侧可能瞬时 PermissionError（HTTP 层表现为 404 not ready）；
-            # 2) 读占用时 os.replace 可能失败（scheduler 捕获，下轮重试）；
-            # 但任何成功读到的内容必须是完整版本，绝不残缺。
             self.assertTrue(valid, '应至少成功读到一次完整内容')
 
 

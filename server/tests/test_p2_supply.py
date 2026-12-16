@@ -214,6 +214,38 @@ class TestRepoProviderContract(unittest.TestCase):
         ok = self.db.query_one("SELECT * FROM repos WHERE repo='ok/repo'")
         self.assertIsNotNone(ok['last_ok'])
 
+    def test_parallel_fetch_and_jsdelivr_fallback_warning_level(self):
+        """RepoProvider 并发拉取仓库，jsDelivr 失败切 ghproxy 成功时仅记 WARNING（非 ERROR）。"""
+        import threading
+        self.db.execute('DELETE FROM repos')
+        for name in ('p1/repo', 'p2/repo', 'fb/repo'):
+            self.db.execute(
+                "INSERT INTO repos(repo, branch, path, channel, enabled, note)"
+                " VALUES (?,'main','live.m3u','jsdelivr',1,'')", (name,))
+        self.cfg.settings['limits']['net_concurrency'] = 4
+        barrier = threading.Barrier(2, timeout=3.0)
+
+        class ParallelFallbackNet(FakeMinerNet):
+            def fetch(self, url, ua=None, limit=None, timeout=None):
+                if 'p1/repo' in url or 'p2/repo' in url:
+                    barrier.wait()   # 串行执行必然超时，通过即证明真实并发
+                    return (200, M3U_OK.encode('utf-8'), 'text/plain')
+                if 'cdn.jsdelivr.net' in url and 'fb/repo' in url:
+                    raise OSError('jsdelivr timeout')
+                if 'gh-proxy.com' in url and 'fb/repo' in url:
+                    return (200, M3U_OK.encode('utf-8'), 'text/plain')
+                raise OSError('unexpected: ' + url)
+
+        prov = RepoProvider(self.cfg, self.db, ParallelFallbackNet({}))
+        with self.assertLogs('discovery', level='WARNING') as logs:
+            groups = prov.collect()
+        origins = {o for o, _ in groups}
+        self.assertEqual(origins, {'jsdelivr:p1/repo@main', 'jsdelivr:p2/repo@main',
+                                   'jsdelivr:fb/repo@main'})
+        fb_records = [r for r in logs.records if 'fb/repo' in r.getMessage()]
+        self.assertTrue(fb_records)
+        self.assertTrue(all(r.levelname == 'WARNING' for r in fb_records))
+
 
 class TestRepoMiner(unittest.TestCase):
     """挖矿：提取/过滤/校验/限量入库。"""

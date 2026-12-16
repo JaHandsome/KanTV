@@ -13,13 +13,11 @@ from tools.init_config import initialize
 
 
 class PublicConfigTests(unittest.TestCase):
-    def test_documented_playlist_formats_match_client_and_tvbox(self):
+    def test_documented_playlist_formats_match_client(self):
         for path in ('README.md', 'docs/CONFIGURATION.md', 'server/deploy/README.md'):
             with self.subTest(path=path):
                 doc = (SERVER.parent / path).read_text(encoding='utf-8')
                 self.assertTrue(any('KanTV' in line and ':8420/live.m3u' in line
-                                    for line in doc.splitlines()))
-                self.assertTrue(any('TVBox' in line and '/live.txt' in line
                                     for line in doc.splitlines()))
                 self.assertTrue('#EXTM3U' in doc and 'M3U/TXT' not in doc)
         official = (SERVER.parent / 'docs/OFFICIAL_WEBSITES.md').read_text(encoding='utf-8')
@@ -41,7 +39,7 @@ class PublicConfigTests(unittest.TestCase):
     def test_example_is_generated_from_safe_defaults(self):
         example = json.loads((SERVER / 'config/settings.example.json').read_text())
         self.assertEqual(DEFAULT_SETTINGS, example)
-        self.assertEqual('localhost', example['http']['snippet_host'])
+        self.assertNotIn('snippet_host', example['http'])
         self.assertEqual({'enabled': False, 'feedback_token': ''}, example['hub'])
         self.assertEqual({}, example['signed_url_params_by_host'])
         self.assertEqual([], example['network']['private_source_origins'])
@@ -56,7 +54,8 @@ class PublicConfigTests(unittest.TestCase):
             self.assertEqual([], cfg.url_lists['lists'])
             self.assertEqual([], cfg.channels['channels'])
             self.assertEqual([], cfg.settings['network']['private_source_origins'])
-            self.assertEqual('http://localhost:8420/live.txt', cfg.snippet_url())
+            self.assertEqual('http://0.0.0.0:8420', cfg.http_base())
+            self.assertFalse(hasattr(cfg, 'snippet_url'))
 
     def test_invalid_private_origins_reject_initial_configuration_without_echo(self):
         invalid_values = [None, '', {}, True, ['http://10.0.0.1:8080', 'sensitive-invalid']]

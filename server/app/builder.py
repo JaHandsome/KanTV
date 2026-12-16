@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """OutputBuilder：输出构建（P0-5）。
 
-输出格式 100% 移植 iptv_pipeline.build()（架构红线：被电视端验证过的格式不重写）：
-- live.txt：`组名,#genre#` 分组头 + `频道名,url1#url2#url3` 多线路 '#' 拼接；
-- live.m3u：#EXTM3U + x-tvg-url(EPG 模板 epg.51zmt.top) + tvg-logo(gitee suxuang 台标)
-  + group-title，TVB 翡翠/明珠经 epg_names 映射为 tvg-id；
-- tvbox_lives_snippet.json：url 指向 http://<snippet_host>:<port>/live.txt。
+输出产物（已退役旧 TVBox 的 live.txt 与 tvbox_lives_snippet.json）：
+- live.m3u：#EXTM3U + x-tvg-url(EPG 模板) + tvg-logo(台标) + group-title，
+  TVB 翡翠/明珠经 epg_names 映射为 tvg-id（仅 profile='direct'，零 DRM 源）；
+- live.media3.json：全部可投递线路与元数据（Media3 契约 v2）。
 
 数据源从 JSON 文件换成 sqlite（lineups 为主，冷启动无 lineups 时回退直查 sources）。
-全部文件经 atomic_write（.tmp + os.replace）原子替换，HTTP 端永不读到半截文件。
+全部文件经内容比对（忽略 live.media3.json 的 generated_at）后再决定是否 atomic_write
+（.tmp + os.replace），内容未变时跳过写盘与 seq 递增以保持 ETag/304 稳定。
 """
 import json
 import os
@@ -29,7 +29,7 @@ MEDIA3_SCHEMA_VERSION = 2
 
 
 class OutputBuilder(object):
-    """从 lineups/sources 构建 TVBox 订阅三件套。"""
+    """从 lineups/sources 构建 M3U 与 Media3 订阅产物。"""
 
     def __init__(self, cfg, db):
         self.cfg = cfg
@@ -191,33 +191,14 @@ class OutputBuilder(object):
             'rank': rank + 1,
         }
 
-    # ---------- 渲染（与 iptv_pipeline.build 逐行兼容） ----------
-    def render_txt(self, items):
-        """渲染 live.txt（语义收紧：调用方保证 items 已按 profile='direct' 过滤）。
-
-        本函数不加载 DRM 源；某频道只有非 direct 线路时由 _collect_items 整体过滤 ->
-        频道"整体缺席"（而不是输出 `频道名,` 空 URL 行；该行会污染播放器解析）。
-        """
-        ch = self.cfg.channels
-        groups = ch.get('groups') or {}
-        txt = []
-        last = None
-        for it in items:
-            g = groups.get(it['cat'], it['cat'])
-            if g != last:
-                txt.append('%s,#genre#' % g)
-                last = g
-            txt.append('%s,%s' % (it['name'], '#'.join(it['urls'])))
-        return '\n'.join(txt) + '\n'
-
+    # ---------- 渲染 ----------
     def render_m3u(self, items):
         ch = self.cfg.channels
         groups = ch.get('groups') or {}
         logo_tpl = ch.get('logo_template', '')
         epg_names = ch.get('epg_names') or {}
         # m3u 面向 Media3/ExoPlayer 系播放器：x-tvg-url 用 XMLTV（e.xml 的 display-name
-        # 与 tvg-name 同为频道键风格，可直接匹配）；DIYP 动态 api 仅保留在 TVBox 格式
-        # （render_snippet）中，避免 DIYP 系播放器对逗号分隔多 EPG 的兼容风险。
+        # 与 tvg-name 同为频道键风格，可直接匹配）。
         epg = ch.get('epg_xmltv') or ch.get('epg_template', '')
         m3u = ['#EXTM3U', '#EXTM3U x-tvg-url="%s"' % epg]
         for it in items:
@@ -228,23 +209,11 @@ class OutputBuilder(object):
             m3u.append(it['urls'][0])
         return '\n'.join(m3u) + '\n'
 
-    def render_snippet(self):
-        ch = self.cfg.channels
-        snippet = {'lives': [{
-            'name': 'NAS精选直播',
-            'type': 0,
-            'url': self.cfg.snippet_url(),
-            'epg': ch.get('epg_template', ''),
-            'logo': ch.get('logo_template', ''),
-        }]}
-        return json.dumps(snippet, ensure_ascii=False, indent=1) + '\n'
-
     def render_media3_json(self, items):
-        """渲染 live.media3.json（PRD 附件 A 契约，自研客户端主投递）。
+        """渲染 live.media3.json（PRD 附件 A 契约，自研客户端投递）。
 
         含 schema_version / generated_at / client_caps_version / channels[]；
         channel 含 key/name/group/epg_id/logo/lines[]；line 必填 url/container，其余可 null。
-        与前三件套完全隔离：第三方播放器不解析本文件，本文件也不改变前三件套字节结构。
         """
         caps = self.cfg.settings.get('client_caps')
         version = caps.get('version') if isinstance(caps, dict) else None
@@ -284,30 +253,96 @@ class OutputBuilder(object):
         log.error('原子替换失败(重试 3 次): %s (%s)', path, last_err)
         raise last_err
 
+    @staticmethod
+    def _read_existing(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    @staticmethod
+    def _media3_unchanged(existing_text, rendered_text):
+        """比较 live.media3.json 可投递内容（忽略 generated_at 时间戳）。"""
+        if existing_text is None:
+            return False
+        try:
+            old_obj = json.loads(existing_text)
+            new_obj = json.loads(rendered_text)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(old_obj, dict) or not isinstance(new_obj, dict):
+            return False
+        old_obj.pop('generated_at', None)
+        new_obj.pop('generated_at', None)
+        return old_obj == new_obj
+
+    def _current_seq(self, paths):
+        seq = 0
+        for p in paths:
+            try:
+                seq = max(seq, int(os.path.getmtime(p)))
+            except OSError:
+                continue
+        try:
+            floor = int(self.db.get_meta('hub_seq') or 0)
+        except (TypeError, ValueError):
+            floor = 0
+        return max(seq, floor)
+
     # ---------- 主流程 ----------
     def build(self):
-        """构建 4 个输出文件，返回 {channels, files, built_at}。
+        """构建输出文件（live.m3u / live.media3.json），返回 {channels, files, written, changed, built_at}。
 
-        P0 R5：前三件套只消费 profile='direct'（live.txt/live.m3u 零 DRM 源）；
-        追加第 4 件套 live.media3.json（全部可投递线路，含元数据，原子写）。
+        内容比对（忽略 live.media3.json 的 generated_at）：内容未变化时跳过 atomic_write()
+        且不推进 seq/mtime，保护客户端 ETag / 304 Not Modified 命中率。
         """
         # Hub derives seq from artifact mtimes. Even an empty first write advances it.
         if migration_waiting(self.db, self.cfg.channels.get('channels') or []):
             log.info('迁移复验中，保留原有订阅产物')
-            return {'channels': 0, 'files': [], 'built_at': None}
+            return {'channels': 0, 'files': [], 'written': [], 'changed': False, 'built_at': None}
         items = self._collect_items()
         media3_items = self._collect_media3_items()
         out_dir = self.cfg.output_dir
-        files = [os.path.join(out_dir, 'live.txt'),
-                 os.path.join(out_dir, 'live.m3u'),
-                 os.path.join(out_dir, 'tvbox_lives_snippet.json'),
-                 os.path.join(out_dir, 'live.media3.json')]
-        self.atomic_write(files[0], self.render_txt(items))
-        self.atomic_write(files[1], self.render_m3u(items))
-        self.atomic_write(files[2], self.render_snippet())
-        self.atomic_write(files[3], self.render_media3_json(media3_items))
-        result = {'channels': len(items), 'files': files, 'built_at': utcnow()}
-        log.info('构建完成: %d 频道 (media3 %d 频道) -> live.txt/live.m3u/'
-                 'tvbox_lives_snippet.json/live.media3.json',
-                 len(items), len(media3_items))
+        m3u_path = os.path.join(out_dir, 'live.m3u')
+        media3_path = os.path.join(out_dir, 'live.media3.json')
+        files = [m3u_path, media3_path]
+
+        # 先全部渲染，再比对写盘：渲染中途抛异常时不破坏任何既有文件。
+        m3u_text = self.render_m3u(items)
+        media3_text = self.render_media3_json(media3_items)
+
+        old_seq = self._current_seq(files)
+        to_write = []
+        if self._read_existing(m3u_path) != m3u_text:
+            to_write.append((m3u_path, m3u_text))
+        if not self._media3_unchanged(self._read_existing(media3_path), media3_text):
+            to_write.append((media3_path, media3_text))
+
+        written = []
+        for path, text in to_write:
+            self.atomic_write(path, text)
+            written.append(path)
+
+        if not written:
+            log.debug('构建跳过(内容未变化): %d 频道 (media3 %d 频道)',
+                      len(items), len(media3_items))
+            return {'channels': len(items), 'files': files, 'written': [],
+                    'changed': False, 'built_at': None}
+
+        # 同一秒内连续产生真实内容变化时，仍通过 meta.hub_seq 保证 seq 单调递增。
+        new_mtime = 0
+        for p in files:
+            try:
+                new_mtime = max(new_mtime, int(os.path.getmtime(p)))
+            except OSError:
+                continue
+        if old_seq > 0 and new_mtime <= old_seq:
+            self.db.set_meta('hub_seq', str(old_seq + 1))
+
+        result = {'channels': len(items), 'files': files, 'written': written,
+                  'changed': True, 'built_at': utcnow()}
+        log.info('构建完成: %d 频道 (media3 %d 频道) -> %s',
+                 len(items), len(media3_items),
+                 '/'.join(os.path.basename(p) for p in written))
         return result

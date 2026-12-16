@@ -83,18 +83,23 @@ class TestAcceptanceP0(unittest.TestCase):
         with open(os.path.join(self.cfg.output_dir, name), encoding='utf-8') as f:
             return f.read()
 
-    def test_ac_5_1_live_txt_zero_drm(self):
+    def test_ac_5_1_live_m3u_zero_drm(self):
         self._build()
-        txt = self._read('live.txt')
-        for line in txt.splitlines():
+        m3u = self._read('live.m3u')
+        for line in m3u.splitlines():
             self.assertIsNone(DRM_RE.search(line),
-                              'live.txt 命中 DRM 字样: %r' % line)
+                              'live.m3u 命中 DRM 字样: %r' % line)
 
-    def test_ac_5_2_live_txt_structure(self):
+    def test_ac_5_2_retired_tvbox_outputs_not_generated(self):
         self._build()
-        for line in self._read('live.txt').splitlines():
-            self.assertRegex(line, TXT_LINE_RE)
-            self.assertFalse(line.endswith(','))     # 无空 URL 频道
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.cfg.output_dir, 'tvbox_lives_snippet.json')))
+        # TVB翡翠台只有非 direct 线路 -> live.m3u 整体缺席
+        m3u = self._read('live.m3u')
+        self.assertNotIn('TVB翡翠台', m3u)
+        self.assertIn('CCTV1', m3u)
+        self.assertIn('CCTV2', m3u)
 
     def test_ac_5_3_m3u_format_frozen(self):
         self._build()
@@ -104,12 +109,6 @@ class TestAcceptanceP0(unittest.TestCase):
         for line in lines:
             if line.startswith('#EXTINF'):
                 self.assertRegex(line, EXTINF_RE)
-
-    def test_ac_5_4_snippet_keys(self):
-        self._build()
-        snip = json.loads(self._read('tvbox_lives_snippet.json'))
-        self.assertEqual(set(snip['lives'][0].keys()),
-                         {'name', 'type', 'url', 'epg', 'logo'})
 
     def test_ac_5_5_media3_contract(self):
         self._build()

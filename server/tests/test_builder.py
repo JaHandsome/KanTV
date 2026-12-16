@@ -22,7 +22,6 @@ class TestBuilder(unittest.TestCase):
         cfg = make_config()
         cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
         cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
-        cfg.settings['http']['snippet_host'] = '192.168.1.10'
         cfg.settings['http']['port'] = 8420
         cfg.settings['limits']['max_lines_per_channel'] = 3
         self.cfg = cfg
@@ -63,11 +62,14 @@ class TestBuilder(unittest.TestCase):
         add('http://x/live', 'live', 50)
         self._add_lineup('CCTV1', dead, 0)
         self._add_lineup('CCTV1', low, 1)
-        OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as handle:
-            txt = handle.read()
-        self.assertIn('CCTV1,http://x/low#http://x/live\n', txt)
-        self.assertNotIn('http://x/dead', txt)
+        builder = OutputBuilder(self.cfg, self.db)
+        items = builder._collect_items()
+        self.assertEqual(items[0]['urls'], ['http://x/low', 'http://x/live'])
+        builder.build()
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as handle:
+            m3u = handle.read()
+        self.assertIn('http://x/low\n', m3u)
+        self.assertNotIn('http://x/dead', m3u)
 
     def test_other_profiles_do_not_keep_a_direct_lineup_short(self):
         """need-key 占掉 lineups 名额时，direct 清单仍要补上名额之外的直链。"""
@@ -86,11 +88,14 @@ class TestBuilder(unittest.TestCase):
         add('http://x/high', 'high', 50)
         self._add_lineup('CCTV1', blocked, 0)
         self._add_lineup('CCTV1', low, 1)
-        OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as handle:
-            txt = handle.read()
-        self.assertIn('CCTV1,http://x/low#http://x/high\n', txt)
-        self.assertNotIn('need.mpd', txt)
+        builder = OutputBuilder(self.cfg, self.db)
+        items = builder._collect_items()
+        self.assertEqual(items[0]['urls'], ['http://x/low', 'http://x/high'])
+        builder.build()
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as handle:
+            m3u = handle.read()
+        self.assertIn('http://x/low\n', m3u)
+        self.assertNotIn('need.mpd', m3u)
 
     def test_output_format_compatible(self):
         """2 频道 3 线路 -> live.txt/live.m3u 与旧脚本格式逐行一致。"""
@@ -105,15 +110,11 @@ class TestBuilder(unittest.TestCase):
 
         result = OutputBuilder(self.cfg, self.db).build()
         self.assertEqual(result['channels'], 2)
-
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            txt = f.read()
-        expected_txt = (
-            '📺央视CCTV,#genre#\n'
-            'CCTV1,http://h70/cctv1#http://h80/cctv1\n'
-            '🌊港澳台,#genre#\n'
-            'TVB翡翠台,http://x/fct\n')
-        self.assertEqual(txt, expected_txt)
+        self.assertEqual({os.path.basename(p) for p in result['files']},
+                         {'live.m3u', 'live.media3.json'})
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.cfg.output_dir, 'tvbox_lives_snippet.json')))
 
         with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
             m3u = f.read()
@@ -130,13 +131,6 @@ class TestBuilder(unittest.TestCase):
             'http://x/fct\n')
         self.assertEqual(m3u, expected_m3u)
 
-        with open(os.path.join(self.cfg.output_dir, 'tvbox_lives_snippet.json'),
-                  encoding='utf-8') as f:
-            snippet = json.load(f)
-        self.assertEqual(snippet['lives'][0]['url'], 'http://192.168.1.10:8420/live.txt')
-        self.assertEqual(snippet['lives'][0]['name'], 'NAS精选直播')
-        self.assertEqual(snippet['lives'][0]['type'], 0)
-
     def test_group_order_and_fallback(self):
         """分组顺序 央视->卫视->广东->港澳台；无 lineups 时回退直查 sources；dead 不入输出。"""
         self._add_source('http://x/cctv1', 'a1', 'CCTV1', score=10)
@@ -147,17 +141,18 @@ class TestBuilder(unittest.TestCase):
         self._add_source('http://x/aud', 'a6', 'CCTV1', av='audio-only(TS:MP3)')  # 纯音频排除
 
         OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
             lines = f.read().splitlines()
-        groups = [l.split(',#genre#')[0] for l in lines if l.endswith(',#genre#')]
+        extinf = [l for l in lines if l.startswith('#EXTINF:')]
+        groups = [l.split('group-title="', 1)[1].split('"', 1)[0] for l in extinf]
+        chans = [l.rsplit(',', 1)[1] for l in extinf]
         self.assertEqual(groups, ['📺央视CCTV', '📶省级卫视', '☘️广东频道', '🌊港澳台'])
-        chans = [l.split(',')[0] for l in lines if not l.endswith(',#genre#')]
         self.assertEqual(chans, ['CCTV1', '湖南卫视', '广东珠江', 'TVB翡翠台'])
         self.assertNotIn('http://x/dead', '\n'.join(lines))
 
-    def test_lineups过滤dead与音频源live_txt不含(self):
+    def test_lineups过滤dead与音频源live_m3u不含(self):
         """lineups JOIN 路径补 status/av 过滤（P2-3）：lineups 混入 dead/音频源时
-        live.txt/live.m3u 输出不含它们（投递窗口期同口径修复，见 0c70114）。"""
+        live.m3u 输出不含它们（投递窗口期同口径修复，见 0c70114）。"""
         sd = self._add_source('http://x/dead', 'f1', 'CCTV1', status='dead', score=99)
         sa = self._add_source('http://x/aud', 'f2', 'CCTV1', av='audio(AAC音频)', score=98)
         sok = self._add_source('http://x/ok', 'f3', 'CCTV1', score=10)
@@ -166,9 +161,6 @@ class TestBuilder(unittest.TestCase):
         self._add_lineup('CCTV1', sok, 2)
 
         OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            txt = f.read()
-        self.assertEqual(txt, '📺央视CCTV,#genre#\nCCTV1,http://x/ok\n')
         with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
             m3u = f.read()
         self.assertNotIn('http://x/dead', m3u)
@@ -177,7 +169,7 @@ class TestBuilder(unittest.TestCase):
 
     def test_lineups全被status_av过滤时回退sources抓活线(self):
         """窗口期退化场景：lineups 里全是 dead/音频源 -> 过滤后无合格 lineups
-        必须回退 sources（同口径谓词），把仍 active+video 的源写进 live.txt。"""
+        必须回退 sources（同口径谓词），把仍 active+video 的源写进 live.m3u。"""
         sd = self._add_source('http://x/dead', 'g1', 'CCTV1', status='dead', score=99)
         sa = self._add_source('http://x/aud', 'g2', 'CCTV1', av='audio(AAC音频)', score=98)
         self._add_lineup('CCTV1', sd, 0)
@@ -185,9 +177,11 @@ class TestBuilder(unittest.TestCase):
         self._add_source('http://x/live', 'g3', 'CCTV1', score=10)
 
         OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            txt = f.read()
-        self.assertEqual(txt, '📺央视CCTV,#genre#\nCCTV1,http://x/live\n')
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
+            m3u = f.read()
+        self.assertIn('http://x/live', m3u)
+        self.assertNotIn('http://x/dead', m3u)
+        self.assertNotIn('http://x/aud', m3u)
 
     def test_fallback路径status_av过滤行为不变(self):
         """回归锁：回退直查 sources 的 status/av 谓词不因 JOIN 路径修复而改变。"""
@@ -196,11 +190,11 @@ class TestBuilder(unittest.TestCase):
         self._add_source('http://x/ok', 'h3', 'CCTV1', score=10)
 
         OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            txt = f.read()
-        self.assertNotIn('http://x/dead', txt)
-        self.assertNotIn('http://x/aud', txt)
-        self.assertIn('http://x/ok', txt)
+        with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
+            m3u = f.read()
+        self.assertNotIn('http://x/dead', m3u)
+        self.assertNotIn('http://x/aud', m3u)
+        self.assertIn('http://x/ok', m3u)
 
     def test_atomic_write(self):
         """写 tmp 阶段不产生残留 .tmp，替换后内容完整。"""
@@ -292,10 +286,51 @@ class TestBuilder(unittest.TestCase):
         for i in range(5):
             sid = self._add_source('http://x/cctv1-%d' % i, 'm%d' % i, 'CCTV1', score=100 - i)
             self._add_lineup('CCTV1', sid, i)
-        OutputBuilder(self.cfg, self.db).build()
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            line = [l for l in f.read().splitlines() if l.startswith('CCTV1,')][0]
-        self.assertEqual(len(line.split(',', 1)[1].split('#')), 3)
+        builder = OutputBuilder(self.cfg, self.db)
+        items = builder._collect_items()
+        self.assertEqual(len(items[0]['urls']), 3)
+        builder.build()
+        with open(os.path.join(self.cfg.output_dir, 'live.media3.json'), encoding='utf-8') as f:
+            obj = json.load(f)
+        cctv1 = [c for c in obj['channels'] if c['key'] == 'CCTV1'][0]
+        self.assertEqual(len(cctv1['lines']), 3)
+
+    def test_content_diff_skips_write_and_seq_bump_when_unchanged(self):
+        """内容未变时跳过原子写、保持 mtime 与 seq 不变（保 304）；内容变化时必写并推进 seq。"""
+        from unittest import mock
+        from app.hub import Hub
+        s1 = self._add_source('http://x/stable-1.m3u8', 's1', 'CCTV1', score=50)
+        self._add_lineup('CCTV1', s1, 0)
+        b = OutputBuilder(self.cfg, self.db)
+        r1 = b.build()
+        self.assertTrue(r1['changed'])
+        self.assertEqual(len(r1['written']), 2)
+        m3u_path = os.path.join(self.cfg.output_dir, 'live.m3u')
+        m3_path = os.path.join(self.cfg.output_dir, 'live.media3.json')
+        mtime1 = (os.path.getmtime(m3u_path), os.path.getmtime(m3_path))
+        hub = Hub(self.cfg, self.db)
+        seq1, _ = hub._seq_and_generated_at()
+        _, h1, _ = hub.subscription_response('hls-ts')
+
+        # 未变更再次构建：零原子写、seq 与 ETag 稳定（304 命中）
+        with mock.patch.object(OutputBuilder, 'atomic_write',
+                               wraps=OutputBuilder.atomic_write) as aw:
+            r2 = b.build()
+        self.assertFalse(r2['changed'])
+        self.assertEqual(r2['written'], [])
+        self.assertEqual(aw.call_count, 0)
+        self.assertEqual((os.path.getmtime(m3u_path), os.path.getmtime(m3_path)), mtime1)
+        self.assertEqual(hub._seq_and_generated_at()[0], seq1)
+        self.assertEqual(hub.subscription_response('hls-ts', if_none_match=h1['ETag'])[0], 304)
+
+        # 内容变更（即便同一秒内）：写入并强制推进 seq（严格单调）
+        self.db.execute("UPDATE sources SET url='http://x/stable-2.m3u8' WHERE id=?", (s1,))
+        r3 = b.build()
+        self.assertTrue(r3['changed'])
+        self.assertTrue(r3['written'])
+        seq3, _ = hub._seq_and_generated_at()
+        self.assertGreater(seq3, seq1)
+        self.assertEqual(hub.subscription_response('hls-ts', if_none_match=h1['ETag'])[0], 200)
 
 
 if __name__ == '__main__':

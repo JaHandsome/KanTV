@@ -70,23 +70,19 @@ class TestDeliveryIsolation(unittest.TestCase):
             'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
             (key, sid, rank, utcnow()))
 
-    def _txt(self):
-        with open(os.path.join(self.cfg.output_dir, 'live.txt'), encoding='utf-8') as f:
-            return f.read()
-
     def _m3u(self):
         with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
             return f.read()
 
     def test_fallback_path_filters_need_key(self):
-        """冷启动回退路径（无 lineups）也必须隔离：need-key 源不进 live.txt。"""
+        """冷启动回退路径（无 lineups）也必须隔离：need-key 源不进 live.m3u。"""
         self._add('http://x/cctv1-direct.m3u8', 'CCTV1', profile='direct')
         self._add('http://x/cctv1-drm.mpd', 'CCTV1', profile='need-key',
                   container='dash', encryption='cenc', drm='widevine', score=99)
         OutputBuilder(self.cfg, self.db).build()
-        txt = self._txt()
-        self.assertIn('http://x/cctv1-direct.m3u8', txt)
-        self.assertNotIn('http://x/cctv1-drm.mpd', txt)
+        m3u = self._m3u()
+        self.assertIn('http://x/cctv1-direct.m3u8', m3u)
+        self.assertNotIn('http://x/cctv1-drm.mpd', m3u)
 
     def test_lineups_path_filters_need_key(self):
         """lineups 主路径同样按 profile 过滤。"""
@@ -96,20 +92,20 @@ class TestDeliveryIsolation(unittest.TestCase):
         self._lineup('CCTV1', drm, 0)      # rank 0 -> 若不过滤会排最前
         self._lineup('CCTV1', direct, 1)
         OutputBuilder(self.cfg, self.db).build()
-        txt = self._txt()
-        self.assertIn('http://x/d.m3u8', txt)
-        self.assertNotIn('http://x/n.mpd', txt)
+        m3u = self._m3u()
+        self.assertIn('http://x/d.m3u8', m3u)
+        self.assertNotIn('http://x/n.mpd', m3u)
 
     def test_channel_with_only_non_direct_is_absent(self):
-        """只有 need-key 线路的频道 -> 整体缺席（无 `频道名,` 空 URL 行）。"""
+        """只有 need-key 线路的频道 -> 整体缺席 live.m3u。"""
         self._add('http://x/only.mpd', 'CCTV1', profile='need-key',
                   container='dash', encryption='cenc', drm='widevine')
         self._add('http://x/ok.m3u8', 'CCTV2', profile='direct')
         OutputBuilder(self.cfg, self.db).build()
-        lines = self._txt().splitlines()
-        self.assertFalse(any(l.startswith('CCTV1,') for l in lines))
-        self.assertTrue(any(l.startswith('CCTV2,') for l in lines))
-        self.assertFalse(any(l.endswith(',') for l in lines))   # 无空 URL 行
+        m3u = self._m3u()
+        self.assertNotIn('CCTV1', m3u)
+        self.assertIn('CCTV2', m3u)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
 
     def test_cold_start_after_clearing_lineups(self):
         """清空 lineups 后重建：隔离在回退路径同样生效（AC-5.6）。"""
@@ -120,9 +116,9 @@ class TestDeliveryIsolation(unittest.TestCase):
         self._lineup('CCTV2', drm, 1)
         self.db.execute('DELETE FROM lineups')
         OutputBuilder(self.cfg, self.db).build()
-        txt = self._txt()
-        self.assertIn('http://x/d2.m3u8', txt)
-        self.assertNotIn('http://x/n2.mpd', txt)
+        m3u = self._m3u()
+        self.assertIn('http://x/d2.m3u8', m3u)
+        self.assertNotIn('http://x/n2.mpd', m3u)
 
     def test_media3_json_contract(self):
         """AC-5.5：schema_version + line 必填 url/container + 非 direct 带 profile。"""
@@ -147,8 +143,8 @@ class TestDeliveryIsolation(unittest.TestCase):
         self.assertEqual(len(non_direct), 1)
         self.assertEqual(non_direct[0]['profile'], 'media3-json')
         self.assertEqual(non_direct[0]['container'], 'dash')
-        # 归属性（AC-5.7）：该 .mpd 不得出现在 live.txt
-        self.assertNotIn('http://x/ck.mpd', self._txt())
+        # 归属性（AC-5.7）：该 .mpd 不得出现在 live.m3u
+        self.assertNotIn('http://x/ck.mpd', self._m3u())
 
     def test_stored_drm_derived_profile_never_in_live_txt_or_m3u(self):
         """缺陷回归：存量 cenc+clearkey+drm_key 源经 record() 派生后不得进前两件套。
@@ -175,7 +171,6 @@ class TestDeliveryIsolation(unittest.TestCase):
         self.assertEqual(cur['profile'], 'media3-json')
 
         OutputBuilder(self.cfg, self.db).build()
-        self.assertNotIn(url, self._txt())
         self.assertNotIn(url, self._m3u())
         with open(os.path.join(self.cfg.output_dir, 'live.media3.json'), encoding='utf-8') as f:
             obj = json.load(f)

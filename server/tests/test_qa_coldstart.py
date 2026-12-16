@@ -99,11 +99,13 @@ class TestColdStart(unittest.TestCase):
 
         result = OutputBuilder(self.cfg, db).build()
         self.assertEqual(result['channels'], 0)
-        live = os.path.join(self.cfg.output_dir, 'live.txt')
+        live = os.path.join(self.cfg.output_dir, 'live.m3u')
         self.assertTrue(os.path.isfile(live))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
         with open(live, encoding='utf-8') as f:
             content = f.read()
-        self.assertEqual(content.strip(), '')
+        self.assertTrue(content.startswith('#EXTM3U\n'))
+        self.assertNotIn('#EXTINF', content)
         self.assertTrue(content.endswith('\n'))
         db.close()
 
@@ -133,6 +135,28 @@ class TestColdStart(unittest.TestCase):
         app_main.seed_if_empty(self.cfg, db, DeadNet())
         after = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
         self.assertEqual(before, after)     # 只有预置的 1 条，种子未导入
+        db.close()
+
+    def test_seed_if_empty_makes_zero_network_calls(self):
+        """HTTP 绑定前的 seed_if_empty 只导入本地种子与 repos 表，严禁任何网络拉取。"""
+        class CountingNet(DeadNet):
+            def __init__(self):
+                self.calls = []
+
+            def fetch(self, url, ua=None, limit=393216, timeout=None):
+                self.calls.append(('fetch', url))
+                raise AssertionError('seed_if_empty 不得触发网络请求: ' + url)
+
+            def fetch_retry(self, url, **_kw):
+                self.calls.append(('fetch_retry', url))
+                raise AssertionError('seed_if_empty 不得触发网络请求: ' + url)
+
+        db = Database(self.cfg.db_path)
+        db.migrate()
+        net = CountingNet()
+        app_main.seed_if_empty(self.cfg, db, net)
+        self.assertEqual(net.calls, [])
+        self.assertGreater(db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 500)
         db.close()
 
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 迁移 DDL 与迁移钩子（schema v1..v11 的唯一事实来源）。
+"""sqlite 迁移 DDL 与迁移钩子（schema v1..v12 的唯一事实来源）。
 
 url_key 计算统一调用 app.urlkey。
 """
@@ -10,7 +10,7 @@ from app.logutil import get_logger
 
 log = get_logger('schema')
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # v2（P1）：失败候选退避截止时间 + status/channel_key 复合索引（探活查询走索引）
 DDL_V2 = [
@@ -267,6 +267,20 @@ def _apply_ddl_v11(conn):
                     WHERE status='dead' AND dead_since IS NULL""")
 
 
+# v12（性能索引 + 清理重复索引，幂等可重入）：
+# - health_checks(ts)、verifications(ts)、throughput_checks(ts)、health_events(source_id, ts)/(ts)
+#   覆盖 /healthz 24h 存活率统计及 cleanup() 过期裁剪，消除大表全扫描；
+# - 删除与 uq_sources_url_key 重复的非唯一索引 idx_sources_url_key（保留唯一索引）。
+DDL_V12 = [
+    'CREATE INDEX IF NOT EXISTS idx_checks_ts ON health_checks(ts)',
+    'CREATE INDEX IF NOT EXISTS idx_verif_ts ON verifications(ts)',
+    'CREATE INDEX IF NOT EXISTS idx_tc_ts ON throughput_checks(ts)',
+    'CREATE INDEX IF NOT EXISTS idx_events_source_ts ON health_events(source_id, ts)',
+    'CREATE INDEX IF NOT EXISTS idx_events_ts ON health_events(ts)',
+    'DROP INDEX IF EXISTS idx_sources_url_key',
+]
+
+
 # v9（枢纽：回流「画面冻结」字段组，HUB_CONTRACT_CHANGELOG 2026-09-18「两端冻结」）：
 #   playback_reports 加 7 列，**全部 ADD COLUMN、无回填**。
 #
@@ -516,35 +530,50 @@ def rebuild_url_keys(conn, settings):
         r['_new_key'] = uk
         groups.setdefault(uk, []).append(r)
 
-    # 2) 落库：单行者 key 变了才 UPDATE；撞键组按裁定 4 消解
+    # 2) 两阶段落库（防止 uq_sources_url_key 唯一索引在撞键或键交换时触发 IntegrityError）：
+    #    Phase 1: 先把全部撞键落败行及 url_key 发生变化的行的 url_key 置 NULL；
+    #    Phase 2: 再写回幸存者与变更行的新 url_key。
     recomputed = 0
     collisions = 0
+    to_orphan = []       # (COLLISION_ORPHAN_STATUS, verdict_reason, loser_id)
+    to_clear_ids = []    # (row_id,) 需要先置 NULL 腾出唯一键槽位的行
+    to_update = []       # (uk, key_source, now, row_id)
     for uk, g in groups.items():
         if len(g) == 1:
             r = g[0]
             if r['_new_key'] == r.get('url_key'):
                 unchanged += 1
                 continue
-            conn.execute(
-                'UPDATE sources SET url_key=?, key_source=?, url_observed_at=? WHERE id=?',
-                (uk, _key_source(uk, r.get('url') or ''), now, r['id']))
+            if r.get('url_key') is not None:
+                to_clear_ids.append((r['id'],))
+            to_update.append((uk, _key_source(uk, r.get('url') or ''), now, r['id']))
             recomputed += 1
             continue
         collisions += 1
         keep = max(g, key=lambda r: (1 if r.get('status') == 'active' else 0,
                                      r.get('last_seen') or '', r['id']))
         losers = [r for r in g if r['id'] != keep['id']]
-        conn.execute(
-            'UPDATE sources SET url_key=?, key_source=?, url_observed_at=? WHERE id=?',
-            (uk, _key_source(uk, keep.get('url') or ''), now, keep['id']))
+        if keep.get('url_key') is not None and keep.get('url_key') != uk:
+            to_clear_ids.append((keep['id'],))
+        to_update.append((uk, _key_source(uk, keep.get('url') or ''), now, keep['id']))
         recomputed += 1
         log.warning('url_key 重建撞键消解: key=%s 保留 id=%s (status=%s), 转孤儿 id=%s',
                     uk[:12], keep['id'], keep.get('status'), [r['id'] for r in losers])
+        for loser in losers:
+            to_orphan.append((COLLISION_ORPHAN_STATUS,
+                              'url_key collision merged into id=%d' % keep['id'],
+                              loser['id']))
+
+    if to_orphan:
         conn.executemany(
             'UPDATE sources SET url_key=NULL, status=?, verdict_reason=? WHERE id=?',
-            [(COLLISION_ORPHAN_STATUS,
-              'url_key collision merged into id=%d' % keep['id'], r['id'])
-             for r in losers])
+            to_orphan)
+    if to_clear_ids:
+        conn.executemany('UPDATE sources SET url_key=NULL WHERE id=?', to_clear_ids)
+    if to_update:
+        conn.executemany(
+            'UPDATE sources SET url_key=?, key_source=?, url_observed_at=? WHERE id=?',
+            to_update)
     stats = {'recomputed': recomputed, 'unchanged': unchanged, 'collisions': collisions}
     if recomputed or collisions:
         log.info('url_key 全表重建完成: %s', stats)

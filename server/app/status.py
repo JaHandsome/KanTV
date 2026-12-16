@@ -13,17 +13,22 @@
 import html
 import json
 import re
+import threading
 import time
 from collections import Counter
 
 from app import __version__
 from app.db import iso_plus_hours, utcnow
-from app.delivery import active_routes
+from app.delivery import active_routes, migration_waiting
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
 from app.throughput import THROUGHPUT_REALTIME_RATIO, effective_window_ratio, is_slow_ratio
 
 log = get_logger('status')
+
+_ORIGIN_RE = re.compile(r'(?:jsdelivr|ghproxy):[\w.-]+/[\w.-]+@[\w.-]+|urllist:[\w.-]+')
+_PROBE_RATE_CACHE_TTL_S = 30.0
+_STALE_REPO_HOURS = 24 * 7
 
 # 源状态取值域（P0 R3：原 4 类增加 unsupported / drm；v5 增加 collision-orphan。
 # collision-orphan 是 url_key 碰撞消解的落败行——它代表"发生过疑似误合并"，
@@ -141,6 +146,8 @@ class StatusProvider(object):
         self.cfg = cfg
         self.db = db
         self.scheduler = scheduler
+        self._cache_lock = threading.Lock()
+        self._probe_rate_cache = None
 
     # ---------- 调度心跳 ----------
     def _tick_age(self):
@@ -182,14 +189,21 @@ class StatusProvider(object):
         return {'alive': alive, 'last_tick_age_s': age, 'last_build_age_s': build_age}
 
     # ---------- 数据聚合 ----------
-    def _probe_rate_24h(self):
-        """近 24h 探活存活率（无数据返回 None）。"""
+    def _probe_rate_24h(self, use_cache=False):
+        """近 24h 探活存活率（无数据返回 None）。/healthz 复用 30s 缓存，避免高频扫描。"""
+        now = time.monotonic()
+        if use_cache:
+            with self._cache_lock:
+                cached = self._probe_rate_cache
+                if cached is not None and (now - cached[0]) < _PROBE_RATE_CACHE_TTL_S:
+                    return cached[1]
         row = self.db.query_one(
             'SELECT COUNT(*) AS c, COALESCE(SUM(alive), 0) AS a '
             'FROM health_checks WHERE ts >= ?', (iso_plus_hours(-24),))
-        if row and row['c']:
-            return round(float(row['a']) / float(row['c']), 3)
-        return None
+        val = round(float(row['a']) / float(row['c']), 3) if (row and row['c']) else None
+        with self._cache_lock:
+            self._probe_rate_cache = (now, val)
+        return val
 
     def _source_counts(self):
         """显式枚举已知状态 + 'other'（P0 R3：未知状态归 other，杜绝静默丢弃）。
@@ -228,7 +242,7 @@ class StatusProvider(object):
         if row:
             n_null = int(row['c'])
         if n_null > 0 and not getattr(self, '_invariant_warned', False):
-            log.error('数据不变量告警: %d 个 active+video 源 profile IS NULL（将从 live.txt '
+            log.error('数据不变量告警: %d 个 active+video 源 profile IS NULL（将从 live.m3u '
                       '静默消失；检查 schema v3 迁移回填是否生效）', n_null)
             self._invariant_warned = True
 
@@ -244,7 +258,7 @@ class StatusProvider(object):
             n_direct = int(row['c'])
         if n_direct > 0 and not getattr(self, '_invariant_direct_warned', False):
             log.error('数据不变量告警: %d 个 active+video 源 profile=direct 但持有 DRM/'
-                      '非明文加密事实（会泄漏进 live.txt/live.m3u；检查 record() 是否'
+                      '非明文加密事实（会泄漏进 live.m3u；检查 record() 是否'
                       '按 db.delivery_profile 派生 profile）', n_direct)
             self._invariant_direct_warned = True
 
@@ -263,9 +277,15 @@ class StatusProvider(object):
                     (row['width'] or 0) * (row['height'] or 0))
 
         targets = [k for k in (ch.get('channels') or []) if k]
+        slow_routes = 0
         for row in active_routes(self.db, targets, window):
             ratio = effective_window_ratio(row['ratios'])
-            if row['quality_tier'] in ('slow', 'pending', 'rejected') or is_slow_ratio(ratio, limit):
+            if row['quality_tier'] == 'slow' or (
+                    row['quality_tier'] not in ('pending', 'rejected')
+                    and is_slow_ratio(ratio, limit)):
+                slow_routes += 1
+                continue
+            if row['quality_tier'] in ('pending', 'rejected'):
                 continue
             key = row['channel_key']
             lines[key] = lines.get(key, 0) + 1
@@ -276,13 +296,23 @@ class StatusProvider(object):
                 best[key] = {k: row[k] for k in ('width', 'height', 'fps', 'bitrate_kbps', 'quality_label')}
                 best[key]['ratio'] = ratio
         repos = {}
-        for item in self.db.query('SELECT origin,source_id FROM source_origins'):
+        for item in self.db.query(
+                'SELECT origin, COUNT(*) AS total FROM source_origins GROUP BY origin'):
             origin = item['origin']
-            if not re.fullmatch(r'(?:jsdelivr|ghproxy):[\w.-]+/[\w.-]+@[\w.-]+|urllist:[\w.-]+', origin):
+            if not _ORIGIN_RE.fullmatch(origin):
                 continue
-            stats = repos.setdefault(origin, {'origin': origin, 'total': 0, 'qualified': 0})
-            stats['total'] += 1
-            stats['qualified'] += int(item['source_id'] in qualified)
+            repos[origin] = {'origin': origin, 'total': int(item['total']), 'qualified': 0}
+        if qualified and repos:
+            qids = list(qualified)
+            for start in range(0, len(qids), 500):
+                chunk = qids[start:start + 500]
+                marks = ','.join('?' * len(chunk))
+                for item in self.db.query(
+                        f'SELECT origin, COUNT(*) AS q FROM source_origins '
+                        f'WHERE source_id IN ({marks}) GROUP BY origin',
+                        tuple(chunk)):
+                    if item['origin'] in repos:
+                        repos[item['origin']]['qualified'] += int(item['q'])
         groups = ch.get('channel_groups') or {}
         channels = []
         for key in targets:
@@ -296,9 +326,73 @@ class StatusProvider(object):
         return {'4K': labels['4K'],
                 '1080p_plus': labels['4K'] + labels['1080p'],
                 'qualified': len(best),
+                'slow_routes': slow_routes,
                 'repositories': sorted(repos.values(), key=lambda r: (-r['qualified'], r['origin'])),
                 'total': len(channels), 'ok': ok_n, 'partial': warn_n,
                 'missing': len(channels) - ok_n - warn_n, 'channels': channels}
+
+    def _pending_reverify_count(self):
+        """在役目标频道源中等待复验（media_verified_at IS NULL）的数量。"""
+        with self.cfg.lock:
+            targets = [k for k in (self.cfg.channels.get('channels') or []) if k]
+        if not targets:
+            return 0
+        marks = ','.join('?' * len(targets))
+        row = self.db.query_one(
+            f"SELECT COUNT(*) AS c FROM sources "
+            f"WHERE status='active' AND channel_key IN ({marks}) AND media_verified_at IS NULL",
+            tuple(targets))
+        return int(row['c']) if row else 0
+
+    def _operator_faults(self, url_key_rebuild):
+        """聚合需要运维关注的显性故障（无故障时全部为空/0，不渲染告警条）。"""
+        with self.cfg.lock:
+            targets = [k for k in (self.cfg.channels.get('channels') or []) if k]
+        mig_waiting = bool(migration_waiting(self.db, targets))
+
+        # 最近一次 probe / verify / reverify 是否触发熔断（恢复后自动消警）
+        latest_by_task = {}
+        if self.scheduler is not None:
+            for item in getattr(self.scheduler, 'history', ()):
+                t = item.get('task')
+                if t in ('probe', 'verify', 'reverify'):
+                    latest_by_task[t] = item
+        circuit_open = sorted(
+            t for t, item in latest_by_task.items()
+            if (item.get('stats') or {}).get('circuit_open') is True)
+
+        # 客户端协议拒绝（hub_notices.code='schema_unsupported'）
+        schema_unsupported = 0
+        try:
+            row = self.db.query_one(
+                "SELECT COUNT(*) AS c FROM hub_notices WHERE code='schema_unsupported'")
+            if row:
+                schema_unsupported = int(row['c'])
+        except Exception:  # noqa: BLE001 - 旧库无表时不误报
+            schema_unsupported = 0
+
+        collisions = int((url_key_rebuild or {}).get('collisions') or 0)
+
+        # 启用仓库长期未成功（last_ok 缺失或超过 7 天）
+        stale_repos = 0
+        try:
+            cutoff = iso_plus_hours(-_STALE_REPO_HOURS)
+            row = self.db.query_one(
+                'SELECT COUNT(*) AS c FROM repos '
+                'WHERE enabled=1 AND (last_ok IS NULL OR last_ok < ?)',
+                (cutoff,))
+            if row:
+                stale_repos = int(row['c'])
+        except Exception:  # noqa: BLE001
+            stale_repos = 0
+
+        return {
+            'migration_waiting': mig_waiting,
+            'circuit_open': circuit_open,
+            'schema_unsupported': schema_unsupported,
+            'url_key_collisions': collisions,
+            'stale_repos': stale_repos,
+        }
 
     def _url_key_rebuild(self):
         """ARCH P1-6：最近一次 url_key 全表重建统计（meta 锚点，只读）。
@@ -317,16 +411,21 @@ class StatusProvider(object):
 
     def snapshot(self):
         """聚合完整状态快照（json 可序列化）。"""
+        cov = self._coverage()
+        rebuild_stats = self._url_key_rebuild()
         return {
             'version': __version__,
             'generated_at': utcnow(),
             'scheduler': self._scheduler_view(),
-            'probe_alive_rate_24h': self._probe_rate_24h(),
+            'probe_alive_rate_24h': self._probe_rate_24h(use_cache=False),
             'sources': self._source_counts(),
             'data_invariant': self._data_invariant(),
             # ARCH P1-6：补算率可观测（最近一次重建的 recomputed/unchanged/collisions）
-            'url_key_rebuild': self._url_key_rebuild(),
-            'coverage': self._coverage(),
+            'url_key_rebuild': rebuild_stats,
+            'pending_reverify_count': self._pending_reverify_count(),
+            'slow_routes_count': cov.get('slow_routes', 0),
+            'faults': self._operator_faults(rebuild_stats),
+            'coverage': cov,
             'recent_tasks': list(getattr(self.scheduler, 'history', [])[-20:])
                             if self.scheduler is not None else [],
         }
@@ -346,7 +445,7 @@ class StatusProvider(object):
             'scheduler_alive': s['alive'],
             'last_tick_age_s': s['last_tick_age_s'],
             'last_build_age_s': s['last_build_age_s'],
-            'probe_alive_rate': self._probe_rate_24h(),
+            'probe_alive_rate': self._probe_rate_24h(use_cache=True),
             'active_sources': self._source_counts()['active'],
         }
         return (503 if degraded else 200), data
@@ -398,16 +497,47 @@ class StatusProvider(object):
                 '<div class="card alert">'
                 '<div class="k">数据不变量告警</div><div class="v">'
                 '%d 个 active+video 源 profile IS NULL</div>'
-                '<div class="sub" style="margin:6px 0 0">这些频道将从 live.txt 静默消失，'
+                '<div class="sub" style="margin:6px 0 0">这些频道将从 live.m3u 静默消失，'
                 '请检查 schema v3 迁移回填</div></div>' % n_null)
         if n_direct > 0:
             cards.append(
                 '<div class="card alert">'
                 '<div class="k">数据不变量告警</div><div class="v">'
                 '%d 个 active+video 源 direct 但持有 DRM/非明文加密</div>'
-                '<div class="sub" style="margin:6px 0 0">这些 DRM 源会泄漏进 live.txt/live.m3u，'
+                '<div class="sub" style="margin:6px 0 0">这些 DRM 源会泄漏进 live.m3u，'
                 '请检查 record() 是否按 db.delivery_profile 派生 profile</div></div>' % n_direct)
-        invariant_html = ''.join(cards)
+        faults = snap.get('faults') or {}
+        if faults.get('migration_waiting'):
+            cards.append(
+                '<div class="card alert">'
+                '<div class="k">运行故障告警</div><div class="v">迁移复验暂停发布 (HTTP 503)</div>'
+                '<div class="sub" style="margin:6px 0 0">当前存在待复验迁移频道，首轮验证通过前保留既有订阅产物</div></div>')
+        if faults.get('circuit_open'):
+            tasks_str = esc(', '.join(faults['circuit_open']))
+            cards.append(
+                '<div class="card alert">'
+                '<div class="k">运行故障告警</div><div class="v">最近任务触发熔断 (%s)</div>'
+                '<div class="sub" style="margin:6px 0 0">整批网络传输层失败，已冻结源状态与线路，请检查外网或 DNS</div></div>'
+                % tasks_str)
+        if int(faults.get('schema_unsupported') or 0) > 0:
+            cards.append(
+                '<div class="card alert">'
+                '<div class="k">协议兼容告警</div><div class="v">客户端上报 schema_unsupported (%d 次)</div>'
+                '<div class="sub" style="margin:6px 0 0">存在旧版客户端拒绝应用当前 Hub 订阅，请检查 App 版本与 /api/hub/v1/feedback/summary</div></div>'
+                % int(faults['schema_unsupported']))
+        if int(faults.get('url_key_collisions') or 0) > 0:
+            cards.append(
+                '<div class="card alert">'
+                '<div class="k">身份键告警</div><div class="v">url_key 重建发生撞键 (%d 组)</div>'
+                '<div class="sub" style="margin:6px 0 0">落败行已转为 collision-orphan 保留，请核对 signed_url_params 配置是否过宽</div></div>'
+                % int(faults['url_key_collisions']))
+        if int(faults.get('stale_repos') or 0) > 0:
+            cards.append(
+                '<div class="card alert">'
+                '<div class="k">源仓库告警</div><div class="v">%d 个启用仓库超 7 天未成功拉取</div>'
+                '<div class="sub" style="margin:6px 0 0">请检查 repos.json 有效性与 jsDelivr/ghproxy 连通性</div></div>'
+                % int(faults['stale_repos']))
+        invariant_html = '<div class="cards">%s</div>' % ''.join(cards) if cards else ''
         return _PAGE_TMPL.format(
             version=esc(snap['version']), generated_at=esc(snap['generated_at']),
             scheduler_alive='<span%s>%s</span>' % (alive_style, alive_s),

@@ -109,6 +109,9 @@ class Database(object):
         if d:
             os.makedirs(d, exist_ok=True)
         self._lock = threading.Lock()
+        # 非投递写（回流/探活日志等）在本连接产生的 total_changes 累计，用于 deliverable_token 去耦
+        self._ignored_changes = 0
+        self._txn_non_deliverable = False
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute('PRAGMA journal_mode=WAL')
@@ -142,7 +145,7 @@ class Database(object):
                 return
             ddl_map = {1: schema.DDL_V1, 2: schema.DDL_V2, 3: schema.DDL_V3,
                        4: schema.DDL_V4, 6: schema.DDL_V6, 7: schema.DDL_V7,
-                       8: schema.DDL_V8, 10: schema.DDL_V10}
+                       8: schema.DDL_V8, 10: schema.DDL_V10, 12: schema.DDL_V12}
             for version in range(current + 1, schema.SCHEMA_VERSION + 1):
                 for stmt in ddl_map.get(version, []):
                     self.conn.execute(stmt)
@@ -168,30 +171,40 @@ class Database(object):
         if self.conn.in_transaction:
             self.conn.rollback()
 
-    def execute(self, sql, params=()):
+    def execute(self, sql, params=(), affects_deliverables=True):
         """单条写（带锁短事务），返回 cursor。"""
         with self._lock:
+            before = self.conn.total_changes
             try:
                 cur = self.conn.execute(sql, params)
                 self.conn.commit()
+                if not affects_deliverables:
+                    self._ignored_changes += (self.conn.total_changes - before)
                 return cur
             except BaseException:
                 self._rollback_quiet()
                 raise
 
-    def executemany(self, sql, seq_of_params):
+    def executemany(self, sql, seq_of_params, affects_deliverables=True):
         """批量写（带锁短事务）。"""
         with self._lock:
+            before = self.conn.total_changes
             try:
                 cur = self.conn.executemany(sql, seq_of_params)
                 self.conn.commit()
+                if not affects_deliverables:
+                    self._ignored_changes += (self.conn.total_changes - before)
                 return cur
             except BaseException:
                 self._rollback_quiet()
                 raise
 
+    def mark_non_deliverable(self):
+        """在 transaction() 内标记本事务不影响可投递数据（不触发 Hub 缓存失效）。"""
+        self._txn_non_deliverable = True
+
     @contextlib.contextmanager
-    def transaction(self):
+    def transaction(self, affects_deliverables=True):
         """多语句原子事务：同一把锁内批量提交，任一语句异常整体回滚。
 
         注意：with 块内必须用 conn.execute（裸连接），
@@ -200,15 +213,21 @@ class Database(object):
         # sqlite3 不会在 SAVEPOINT 前隐式 BEGIN，否则第一次 RELEASE 就会提交。
         # commit() 本身抛错时 CPython __exit__ 不会自动回滚，这里显式回滚清理事务态。
         with self._lock:
+            before = self.conn.total_changes
+            self._txn_non_deliverable = not affects_deliverables
             try:
                 if not self.conn.in_transaction:
                     # 在首个读快照前等写锁，避免 WAL 读后升级触发 SQLITE_BUSY_SNAPSHOT。
                     self.conn.execute('BEGIN IMMEDIATE')
                 yield self.conn
                 self.conn.commit()
+                if self._txn_non_deliverable:
+                    self._ignored_changes += (self.conn.total_changes - before)
             except BaseException:
                 self._rollback_quiet()
                 raise
+            finally:
+                self._txn_non_deliverable = False
 
     def change_token(self):
         """同一连接的 DML/DDL 与其他连接的提交共同决定缓存有效性。"""
@@ -216,6 +235,15 @@ class Database(object):
             if self.conn.in_transaction:
                 return None  # 未提交的数据不能进缓存，回滚不会减少 total_changes
             return (self.conn.total_changes,
+                    self.conn.execute('PRAGMA schema_version').fetchone()[0],
+                    self.conn.execute('PRAGMA data_version').fetchone()[0])
+
+    def deliverable_token(self):
+        """投递相关变更令牌：忽略本连接标记为非投递的写入（如回流/探活日志）。"""
+        with self._lock:
+            if self.conn.in_transaction:
+                return None
+            return (self.conn.total_changes - self._ignored_changes,
                     self.conn.execute('PRAGMA schema_version').fetchone()[0],
                     self.conn.execute('PRAGMA data_version').fetchone()[0])
 
@@ -235,8 +263,9 @@ class Database(object):
         row = self.query_one('SELECT value FROM meta WHERE key=?', (key,))
         return row['value'] if row else default
 
-    def set_meta(self, key, value):
-        self.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', (key, str(value)))
+    def set_meta(self, key, value, affects_deliverables=True):
+        self.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)',
+                     (key, str(value)), affects_deliverables=affects_deliverables)
 
     def cleanup(self, retention_days=90, dead_retention_days=30,
                 checks_retention_days=7, orphan_retention_days=30):
