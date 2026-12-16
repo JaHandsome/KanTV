@@ -14,6 +14,13 @@ internal class TvDirectionalKeyGate {
         return false
     }
 
+    /** null 消费长按重复，首次左右键按短按交给菜单和选台逻辑。 */
+    fun effectiveRepeat(keyCode: Int, repeatCount: Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT ->
+            if (shouldHandleDown(keyCode, repeatCount)) 0 else null
+        else -> repeatCount
+    }
+
     fun release(keyCode: Int) {
         if (downKey == keyCode) downKey = null
     }

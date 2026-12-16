@@ -5,6 +5,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -19,6 +20,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 隐私纪律：日志只记计数与状态，不记来源 URL 与媒体字节。
  */
 class MseMirrorServer(
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
     /** 诊断日志（只记路径与计数，不记 URL/媒体字节）；测试可注入。 */
     private val debugLog: (String) -> Unit = {},
 ) : Closeable {
@@ -192,94 +194,60 @@ class MseMirrorServer(
         }
     }
 
-    /** 解析 init moov 内所有 tkhd 的 track_id（多 trak 时全收）。解析失败返回空集。 */
+    /** 每层只走到父 box 边界。验证扩展长度后再转 Int，避免无符号长度溢出。 */
+    private inline fun ByteBuffer.boxes(
+        start: Int,
+        end: Int,
+        visit: (type: String, payload: Int, limit: Int) -> Unit,
+    ) {
+        var pos = start
+        while (end - pos >= 8) {
+            val remaining = end - pos
+            val shortSize = getInt(pos).toLong() and 0xffff_ffffL
+            val header = if (shortSize == 1L) 16 else 8
+            if (remaining < header) return
+            val size = when (shortSize) {
+                0L -> remaining.toLong()
+                1L -> getLong(pos + 8)
+                else -> shortSize
+            }
+            if (size < header || size > remaining) return
+            val next = pos + size.toInt()
+            visit(String(array(), pos + 4, 4, Charsets.US_ASCII), pos + header, next)
+            pos = next
+        }
+    }
+
     private fun parseInitTrackIds(bytes: ByteArray): Set<Int> {
+        val data = ByteBuffer.wrap(bytes)
         val ids = HashSet<Int>()
         fun walk(start: Int, end: Int, depth: Int) {
-            var pos = start
-            while (pos + 8 <= end) {
-                var size = ((bytes[pos].toInt() and 0xFF) shl 24) or ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
-                    ((bytes[pos + 2].toInt() and 0xFF) shl 8) or (bytes[pos + 3].toInt() and 0xFF)
-                val type = String(bytes, pos + 4, 4, Charsets.US_ASCII)
-                var header = 8
-                if (size == 1 && pos + 16 <= end) {
-                    size = java.lang.Long.parseLong(
-                        bytes.sliceArray(pos + 8 until pos + 16).joinToString("") { "%02x".format(it) }, 16,
-                    ).toInt()
-                    header = 16
-                }
-                if (size < 8 || pos + size > end) return
-                when {
-                    type == "tkhd" && pos + header + 20 <= end -> {
-                        val version = bytes[pos + header].toInt()
-                        val base = pos + header + 4
-                        val id = if (version == 0) {
-                            ((bytes[base + 8].toInt() and 0xFF) shl 24) or ((bytes[base + 9].toInt() and 0xFF) shl 16) or
-                                ((bytes[base + 10].toInt() and 0xFF) shl 8) or (bytes[base + 11].toInt() and 0xFF)
-                        } else {
-                            ((bytes[base + 16].toInt() and 0xFF) shl 24) or ((bytes[base + 17].toInt() and 0xFF) shl 16) or
-                                ((bytes[base + 18].toInt() and 0xFF) shl 8) or (bytes[base + 19].toInt() and 0xFF)
-                        }
-                        ids.add(id)
+            data.boxes(start, end) { type, payload, limit ->
+                if (type == "tkhd" && payload < limit) {
+                    val offset = when (data.get(payload).toInt()) {
+                        0 -> 12
+                        1 -> 20
+                        else -> return@boxes
                     }
-                    type in CONTAINER_BOXES && depth < 4 -> walk(pos + header, pos + size, depth + 1)
+                    if (limit - payload >= offset + 4) ids.add(data.getInt(payload + offset))
+                } else if (type in CONTAINER_BOXES && depth < 4) {
+                    walk(payload, limit, depth + 1)
                 }
-                pos += size
             }
         }
         walk(0, bytes.size, 0)
         return ids
     }
 
-    /** 解析 moof/traf/tfhd 的 track_id（flags bit0=track_id 存在）。解析失败返回 null。 */
+    /** tfhd 的 track_ID 紧随 version/flags，bit 0 仅表示后面另有 base_data_offset。 */
     private fun parseFragmentTrackId(bytes: ByteArray): Int? {
-        var pos = 0
-        val end = bytes.size
-        while (pos + 8 <= end) {
-            var size = ((bytes[pos].toInt() and 0xFF) shl 24) or ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
-                ((bytes[pos + 2].toInt() and 0xFF) shl 8) or (bytes[pos + 3].toInt() and 0xFF)
-            val type = String(bytes, pos + 4, 4, Charsets.US_ASCII)
-            var header = 8
-            if (size == 1 && pos + 16 <= end) {
-                size = java.lang.Long.parseLong(
-                    bytes.sliceArray(pos + 8 until pos + 16).joinToString("") { "%02x".format(it) }, 16,
-                ).toInt()
-                header = 16
-            }
-            if (size < 8 || pos + size > end) return null
-            if (type == "moof") {
-                // 在 moof 内找 traf → tfhd
-                var inner = pos + header
-                val moofEnd = pos + size
-                while (inner + 8 <= moofEnd) {
-                    val iSize = ((bytes[inner].toInt() and 0xFF) shl 24) or ((bytes[inner + 1].toInt() and 0xFF) shl 16) or
-                        ((bytes[inner + 2].toInt() and 0xFF) shl 8) or (bytes[inner + 3].toInt() and 0xFF)
-                    val iType = String(bytes, inner + 4, 4, Charsets.US_ASCII)
-                    if (iSize < 8 || inner + iSize > moofEnd) return null
-                    if (iType == "traf") {
-                        var j = inner + 8
-                        val trafEnd = inner + iSize
-                        while (j + 8 <= trafEnd) {
-                            val jSize = ((bytes[j].toInt() and 0xFF) shl 24) or ((bytes[j + 1].toInt() and 0xFF) shl 16) or
-                                ((bytes[j + 2].toInt() and 0xFF) shl 8) or (bytes[j + 3].toInt() and 0xFF)
-                            val jType = String(bytes, j + 4, 4, Charsets.US_ASCII)
-                            if (jSize < 8 || j + jSize > trafEnd) return null
-                            if (jType == "tfhd" && j + 16 <= trafEnd) {
-                                // fullbox: j+8=version, j+9..11=flags, j+12..15=track_id
-                                val flags = ((bytes[j + 9].toInt() and 0xFF) shl 16) or
-                                    ((bytes[j + 10].toInt() and 0xFF) shl 8) or (bytes[j + 11].toInt() and 0xFF)
-                                if (flags and 0x1 == 0) return null
-                                return ((bytes[j + 12].toInt() and 0xFF) shl 24) or ((bytes[j + 13].toInt() and 0xFF) shl 16) or
-                                    ((bytes[j + 14].toInt() and 0xFF) shl 8) or (bytes[j + 15].toInt() and 0xFF)
-                            }
-                            j += jSize
-                        }
-                    }
-                    inner += iSize
+        val data = ByteBuffer.wrap(bytes)
+        data.boxes(0, bytes.size) { type, moof, moofEnd ->
+            if (type == "moof") data.boxes(moof, moofEnd) { child, traf, trafEnd ->
+                if (child == "traf") data.boxes(traf, trafEnd) { box, payload, end ->
+                    if (box == "tfhd" && end - payload >= 8) return data.getInt(payload + 4)
                 }
-                return null
             }
-            pos += size
         }
         return null
     }
@@ -294,7 +262,7 @@ class MseMirrorServer(
         private set
 
     fun noteFragmentArrived() {
-        lastFragmentArrivedAtMs = System.currentTimeMillis()
+        lastFragmentArrivedAtMs = elapsedMs()
     }
 
     fun diagnosticsSnapshot(): DiagnosticsSnapshot = synchronized(lock) {
@@ -364,12 +332,12 @@ class MseMirrorServer(
     }
 
     /** 逐行读取请求头（UTF-8 行读取，body 字节不被预缓冲吞掉）。 */
-    private fun readRequestHeader(input: java.io.InputStream): List<String>? {
+    internal fun readRequestHeader(input: java.io.InputStream): List<String>? {
         val lines = ArrayList<String>()
         val current = StringBuilder()
-        while (true) {
+        repeat(MAX_HEADER_BYTES) {
             val byte = input.read()
-            if (byte < 0) return if (lines.isNotEmpty()) lines else null
+            if (byte < 0) return null
             if (byte == '\n'.code) {
                 var line = current.toString()
                 if (line.endsWith('\r')) line = line.dropLast(1)
@@ -381,6 +349,7 @@ class MseMirrorServer(
                 current.append(byte.toChar())
             }
         }
+        return null
     }
 
     /**
@@ -527,6 +496,7 @@ class MseMirrorServer(
     private fun stopServerOnly() {
         generation++
         running = false
+        lastFragmentArrivedAtMs = 0L
         try { server?.close() } catch (_: Exception) { }
         server = null
         acceptThread?.interrupt()
@@ -556,6 +526,7 @@ class MseMirrorServer(
 
     private companion object {
         const val TARGET_DURATION_SECONDS = 4
+        const val MAX_HEADER_BYTES = 16 * 1024
         const val MAX_FRAGMENTS = 24
         const val MAX_TRACK_BYTES = 48L * 1024 * 1024
         const val PUBLISHED_WINDOW = 8

@@ -1,5 +1,6 @@
 package com.kantv.app.playback
 
+import com.kantv.app.ui.PlaybackUxPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -160,6 +161,38 @@ class PlaybackRouteTest {
 
         assertEquals(1, runtime.releaseCount)
         assertEquals(1, runtime.stopCount)
+    }
+
+    @Test
+    fun canceledHubFallbackCanReselectSameChannelButCannotCloseLaterRoute() {
+        val engine = RouteRecordingEngine()
+        var launched: RouteSession? = null
+        val coordinator = PlaybackCoordinator(
+            engineFactory = PlaybackEngineFactory { engine }, scheduler = RouteScheduler(),
+            diagnostics = PlaybackDiagnostics(), elapsedRealtimeMs = { 0L },
+            onStateChanged = {}, onFirstFrame = {},
+            onOfficialWeb = { session, _ -> launched = session },
+            hubFallbackRoute = ::officialRoute,
+        )
+        val native = PlaybackRoute.Native("hub", listOf(request("hub")))
+        val first = coordinator.selectRoute(native)
+        engine.emit(PlaybackEvent.Error(first.sessionId, PlaybackErrorKind.AUTHORIZATION, 401))
+        val web = requireNotNull(launched)
+        fun accepts(id: Long, generation: Long, canceled: Boolean) = PlaybackUxPolicy.acceptsWebReturn(
+            web, id, generation, canceled, coordinator::acceptsOfficialWebResult,
+        )
+        assertTrue(accepts(0L, 0L, true))
+        assertTrue(accepts(web.sessionId, web.routeGeneration, true))
+        assertTrue(accepts(web.sessionId, web.routeGeneration, false))
+        assertFalse(accepts(0L, 0L, false))
+        assertFalse(accepts(first.sessionId, first.routeGeneration, true))
+        coordinator.stop()
+        assertFalse(PlaybackUxPolicy.shouldDismissInsteadOfRestart(
+            "hub", false, "hub", PlaybackUiState.Loading("hub"), webPlayerClosed = true, hasActiveSession = true,
+        ))
+        val next = coordinator.selectRoute(native)
+        assertFalse(accepts(0L, 0L, true))
+        assertTrue(coordinator.acceptsNativeDiagnostics(next.sessionId))
     }
 
     private fun coordinator(

@@ -32,7 +32,7 @@ class WebLivePlaybackEngine(
     override fun setEventListener(listener: (PlaybackEvent) -> Unit) { this.listener = listener }
 
     override fun play(sessionId: Long, request: PlaybackRequest) {
-        // 软复位:只让旧会话/解析作废,不拆除 delegate 的播放管线;delegate.play() 自身完成复位。
+        // 直连由 delegate.play 替换媒体项，异步解析期间则不能留下旧媒体。
         resetSelectionState()
         source = request
         externalId = sessionId
@@ -42,6 +42,7 @@ class WebLivePlaybackEngine(
             delegate.play(current, request)
             return
         }
+        delegate.stop()
         listener(PlaybackEvent.Loading(sessionId))
         job = scope.launch {
             try {
@@ -52,6 +53,7 @@ class WebLivePlaybackEngine(
                 throw cancelled
             } catch (error: Exception) {
                 if (generation == current && externalId == sessionId) {
+                    delegate.stop()
                     val kind = (error as? WebLiveResolutionException)?.kind ?: PlaybackErrorKind.TEMPORARY_NETWORK
                     listener(PlaybackEvent.Error(sessionId, kind, -10_010))
                 }

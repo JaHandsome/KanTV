@@ -28,7 +28,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS - 1L,
-                wallNowMs = 0L,
             ),
         )
         // 到点即重建；判定只看分片到达事实，不依赖宿主侧播放器是否预建（v38 起恒非 null）。
@@ -38,7 +37,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             ),
         )
         assertEquals("FIRST_FRAGMENT_TIMEOUT", policy.reasonFor(0L))
@@ -47,14 +45,13 @@ class MirrorRecoveryPolicyTest {
     @Test
     fun fragmentStallTimeoutCountsFromLastArrival() {
         val policy = policy()
-        // 收到过分片之后：按墙上时钟距最后一个分片 30s 判定，与 server 起点无关。
+        // 收到过分片之后：按单调时钟距最后一个分片 30s 判定，与 server 起点无关。
         assertEquals(
             MirrorRecoveryPolicy.Decision.NONE,
             policy.decide(
                 lastArrivalAtMs = lastArrivalAtMs,
                 startedAtMs = startedAtMs,
-                elapsedNowMs = startedAtMs + 10L,
-                wallNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS - 1L,
+                elapsedNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS - 1L,
             ),
         )
         assertEquals(
@@ -62,8 +59,7 @@ class MirrorRecoveryPolicyTest {
             policy.decide(
                 lastArrivalAtMs = lastArrivalAtMs,
                 startedAtMs = startedAtMs,
-                elapsedNowMs = startedAtMs + 10L,
-                wallNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS,
+                elapsedNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS,
             ),
         )
         assertEquals("ACCEPTED_FRAGMENT_STALL", policy.reasonFor(lastArrivalAtMs))
@@ -82,7 +78,6 @@ class MirrorRecoveryPolicyTest {
                     lastArrivalAtMs = 0L,
                     startedAtMs = startedAtMs,
                     elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                    wallNowMs = 0L,
                 ),
             )
         }
@@ -96,7 +91,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             ),
         )
         assertTrue(policy.gaveUp())
@@ -107,7 +101,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS * 2,
-                wallNowMs = 0L,
             ),
         )
     }
@@ -121,7 +114,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             )
         }
         policy.noteRecoveryBudgetReset()
@@ -130,7 +122,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             )
         }
         assertFalse(policy.gaveUp())
@@ -140,7 +131,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS - 1L,
-                wallNowMs = 0L,
             ),
         )
     }
@@ -159,7 +149,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             ),
         )
     }
@@ -176,8 +165,7 @@ class MirrorRecoveryPolicyTest {
             policy.decide(
                 lastArrivalAtMs = lastArrivalAtMs,
                 startedAtMs = startedAtMs,
-                elapsedNowMs = startedAtMs + 10L,
-                wallNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS,
+                elapsedNowMs = lastArrivalAtMs + MirrorRecoveryPolicy.STALL_RECOVERY_TIMEOUT_MS,
             ),
         )
     }
@@ -188,7 +176,6 @@ class MirrorRecoveryPolicyTest {
                 lastArrivalAtMs = 0L,
                 startedAtMs = startedAtMs,
                 elapsedNowMs = startedAtMs + MirrorRecoveryPolicy.FIRST_FRAGMENT_TIMEOUT_MS,
-                wallNowMs = 0L,
             )
         }
         assertTrue(policy.gaveUp())

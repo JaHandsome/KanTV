@@ -49,6 +49,23 @@ class WebPlaybackPreloaderAdoptionPolicyTest {
     }
 
     @Test
+    fun redirectRearmsMuteAndInvalidatesOldLanding() {
+        val document = PreloadedDocument()
+        assertFalse(document.claimMute())
+        document.commit(landed)
+        assertTrue(document.claimMute())
+        assertFalse(document.claimMute())
+        document.commit("https://other.invalid/login")
+        assertFalse(PreloaderAdoptionPolicy.canAdopt(page, page, true, document.navigated, document.lastLocation))
+        assertTrue(document.claimMute())
+        assertFalse(document.claimMute())
+        document.commit("about:blank")
+        assertFalse(document.claimMute())
+        document.commit(landed)
+        assertTrue(document.claimMute())
+    }
+
+    @Test
     fun anUnlandedSessionIsRefusedSoTheCallerClosesIt() {
         assertTrue(PreloaderAdoptionPolicy.canRetain(landed))
         assertTrue(PreloaderAdoptionPolicy.canRetain("https://www.yicai.com/tv"))

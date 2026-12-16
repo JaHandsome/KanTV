@@ -5,6 +5,8 @@ object OfficialWebLoginPolicy {
     const val PREFS = "official_web_login"
     const val KEY_VERIFIED_AT = "yicai_last_verified_at_ms"
 
+    internal const val LOGIN_SCRIPT = "javascript:void(window.ShowUserLogin&&window.ShowUserLogin(''))"
+
     private const val DAY_MS = 24L * 60L * 60L * 1_000L
 
     internal fun needsFirstYicaiLogin(provider: OfficialWebProvider, lastVerifiedAtMs: Long): Boolean =
@@ -43,10 +45,20 @@ object OfficialWebLoginPolicy {
         host: String?,
         port: Int,
         path: String?,
-    ): Boolean = sameProviderPage ||
-        allowsYicaiLoginHandoff(provider, loginFlowActive, scheme, host, port, path)
+    ): Boolean = scheme == "https" && (sameProviderPage ||
+        allowsYicaiLoginHandoff(provider, loginFlowActive, scheme, host, port, path))
 
-    /** 是否应在首帧可用后记录"登录已验证"时间戳（第一财经专用，只记一次）。 */
+    /** 弹窗和最终装入主会话的地址都必须独立通过同一检查。 */
+    internal fun allowsNavigation(provider: OfficialWebProvider, loginFlowActive: Boolean, uri: String): Boolean {
+        val parsed = runCatching { java.net.URI(uri) }.getOrNull() ?: return false
+        if (parsed.host == null || parsed.rawUserInfo != null) return false
+        return allowsTopLevelNavigation(
+            provider, SupportedWebLivePage.from(uri)?.provider == provider, loginFlowActive,
+            parsed.scheme, parsed.host, parsed.port, parsed.rawPath,
+        )
+    }
+
+    /** 仅认证 UI 能证明一财登录成功，不能用首帧代替。 */
     fun shouldRecordVerifiedLogin(
         provider: OfficialWebProvider,
         lastVerifiedAtMs: Long,

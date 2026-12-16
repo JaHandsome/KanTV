@@ -9,6 +9,7 @@ import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.PlaybackUiState
+import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
@@ -64,6 +65,42 @@ internal object PlaybackUxPolicy {
             activeChannelId == requestedChannelId &&
             playbackState !is PlaybackUiState.Idle &&
             playbackState !is PlaybackUiState.Failed
+
+    /** 没有携带路由信息的退出只归属于本次启动，带标识的过期回调不能回退到当前会话。 */
+    fun acceptsWebReturn(
+        launched: RouteSession?,
+        sessionId: Long,
+        generation: Long,
+        canceledOrMissing: Boolean,
+        isCurrent: (Long, Long) -> Boolean,
+    ): Boolean {
+        if (launched == null) return false
+        val unidentified = sessionId == 0L && generation == 0L
+        if (unidentified && !canceledOrMissing) return false
+        if (!unidentified && (sessionId != launched.sessionId || generation != launched.routeGeneration)) return false
+        return isCurrent(launched.sessionId, launched.routeGeneration)
+    }
+
+    suspend fun waitForChannel(
+        find: () -> ChannelEntity?,
+        active: () -> Boolean,
+        preparing: () -> Unit,
+        unavailable: () -> Unit,
+        play: (ChannelEntity) -> Unit,
+        returnToList: () -> Unit,
+    ) {
+        if (!active()) return
+        find()?.let { play(it); return }
+        preparing()
+        for (delayMs in longArrayOf(400L, 1_200L, 2_500L)) {
+            kotlinx.coroutines.delay(delayMs)
+            if (!active()) return
+            find()?.let { play(it); return }
+        }
+        unavailable()
+        kotlinx.coroutines.delay(2_500L)
+        if (active()) returnToList()
+    }
 
     /** Paired Hub builds receive channels via HubSubscriptionCoordinator; never duplicate via /live.m3u. */
     fun shouldAutoImportDefaultNasM3u(hubConfigured: Boolean): Boolean = !hubConfigured

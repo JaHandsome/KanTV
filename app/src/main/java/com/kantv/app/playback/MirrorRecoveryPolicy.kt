@@ -9,7 +9,7 @@ package com.kantv.app.playback
  *    v38 起播放器随 server.start 预建，宿主侧"mirrorPlayer == null"不再是
  *    "还没收到分片"的可用判据，必须按"距 server 起点"判定，否则钩子没装上时
  *    会话永远挂起。
- * B. **断流**：收到过分片之后 [stallRecoveryTimeoutMs] 墙上时钟无新分片。
+ * B. **断流**：收到过分片之后 [stallRecoveryTimeoutMs] 内无新分片。
  *
  * 预算与闩锁：
  * - 每次 RECOVER 消耗一次重建预算（[maxRecoveryAttempts]）；
@@ -17,9 +17,7 @@ package com.kantv.app.playback
  * - 闩锁复位点（[noteRecoveryBudgetReset]）：流恢复产出（首个分片到达、播放器挂载）
  *   与手动 reload，二者语义相同——预算与放弃闩锁一并清零。
  *
- * 时钟口径：零分片分支用单调时钟（`startedAtMs`/`elapsedNowMs`，
- * `SystemClock.elapsedRealtime`），断流分支用墙上时钟（`lastArrivalAtMs`/`wallNowMs`，
- * `System.currentTimeMillis`），与搬移前 Activity 内的取数完全一致。
+ * 两种超时均使用单调时钟。回前台后不能把后台经过的时间计入断流。
  */
 internal class MirrorRecoveryPolicy(
     /** 零分片超时：server 启动后多久没收到第一个分片就重建。 */
@@ -47,20 +45,18 @@ internal class MirrorRecoveryPolicy(
      * 预算耗尽 → GIVE_UP（闩锁置位，只此一次）。
      */
     fun decide(
-        /** server 内"最后一个分片到达"的墙上时间戳；0 = 启动以来从未收到分片。 */
+        /** server 内"最后一个分片到达"的单调时间戳；0 = 启动以来从未收到分片。 */
         lastArrivalAtMs: Long,
         /** server 起点（单调时钟）；零分片超时从这里起算。 */
         startedAtMs: Long,
         /** 当前单调时钟（SystemClock.elapsedRealtime）。 */
         elapsedNowMs: Long,
-        /** 当前墙上时钟（System.currentTimeMillis），只用于断流分支。 */
-        wallNowMs: Long,
     ): Decision {
         if (giveUpNotified) return Decision.NONE
         val stalled = when {
             lastArrivalAtMs == 0L ->
                 elapsedNowMs - startedAtMs >= firstFragmentTimeoutMs
-            else -> wallNowMs - lastArrivalAtMs >= stallRecoveryTimeoutMs
+            else -> elapsedNowMs - maxOf(lastArrivalAtMs, startedAtMs) >= stallRecoveryTimeoutMs
         }
         if (!stalled) return Decision.NONE
         return if (recoveryAttempts >= maxRecoveryAttempts) {

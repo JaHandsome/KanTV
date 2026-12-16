@@ -514,8 +514,8 @@ class PlaybackCoordinator(
         if (kind == PlaybackErrorKind.AUTHORIZATION || kind == PlaybackErrorKind.UNSUPPORTED_FORMAT) {
             terminalFailure = true
             pendingRecoveryOnResume = false
-            onStateChanged(PlaybackUiState.Failed(activeChannelId.orEmpty(), kind))
             engine?.stop()
+            onStateChanged(PlaybackUiState.Failed(activeChannelId.orEmpty(), kind))
             return
         }
         scheduleReopenOrFail(kind)
@@ -720,8 +720,8 @@ class PlaybackCoordinator(
             cooldownAttempt++
             cooldownDueMs = elapsedRealtimeMs() + delay
             recoveryGeneration++
-            onStateChanged(PlaybackUiState.Failed(activeChannelId.orEmpty(), kind, delay))
             engine?.stop()
+            onStateChanged(PlaybackUiState.Failed(activeChannelId.orEmpty(), kind, delay))
             scheduleCooldown()
             return
         }

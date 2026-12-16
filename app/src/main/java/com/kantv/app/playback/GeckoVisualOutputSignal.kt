@@ -62,3 +62,11 @@ internal object GeckoVisualOutputClassifier {
     private const val MAX_NEUTRAL_CHROMA = 3
     private val NEUTRAL_LUMA_RANGE = 112..144
 }
+
+internal fun acceptsVisualCapture(
+    generation: Long,
+    currentGeneration: Long,
+    captureSequence: Long,
+    visualCaptureSequence: Long,
+    inFlight: Boolean,
+): Boolean = inFlight && generation == currentGeneration && captureSequence == visualCaptureSequence

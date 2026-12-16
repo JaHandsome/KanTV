@@ -9,6 +9,10 @@ enum class GeckoPlaybackStrategy(val usesMseMirror: Boolean) {
     NATIVE_PAGE(false),
     ;
 
+    internal fun adoptedAudioScript(): String =
+        "javascript:void(window.__kantvPreloadMute=${if (usesMseMirror) 1 else 0}," +
+            "document.querySelectorAll('video').forEach(function(v){v.muted=$usesMseMirror}))"
+
     companion object {
         const val EXTRA = "kantvGeckoPlaybackStrategy"
 

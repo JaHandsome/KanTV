@@ -20,11 +20,12 @@ internal object NativePagePrepareScript {
     ): String {
         val labelLiteral = label?.let { JSONObject.quote(it) } ?: "null"
         val selectorLiteral = JSONObject.quote(videoSelector)
+        val clickState = if (label == null) "" else
+            "var clicked = false, exactMisses = 0, labelFound = false, labelClicked = false;"
         val channelClick = if (label == null) {
             ""
         } else {
             """
-                |var clicked = false, exactMisses = 0, labelFound = false, labelClicked = false;
                 |function normText(s) { return String(s || '').replace(/\s+/g, ''); }
                 |function reportLabelState() {
                 |    try {
@@ -66,6 +67,7 @@ internal object NativePagePrepareScript {
                 window.postMessage({ __kantvAudioClockObserve: ${diagnosticsEnabled && !muteWebAudio} }, '*');
                 var label = $labelLiteral;
                 var tries = 0;
+                $clickState
                 function uniqueVisibleVideo() {
                     var candidates = document.querySelectorAll($selectorLiteral);
                     var visible = [];
@@ -86,11 +88,13 @@ internal object NativePagePrepareScript {
                         var v = uniqueVisibleVideo();
                         if (v) {
                             if ($muteWebAudio && !v.muted) v.muted = true;
-                            if (!$muteWebAudio && v.muted) v.muted = false;
+                            if (!window.__kantvPreloadMute) {
+                                if (!$muteWebAudio && v.muted) v.muted = false;
+                            }
                             if (!v.ended && v.paused) v.play().catch(function () { });
                             // 已稳定出流即收工:不再每秒扫 DOM 直到 5 分钟上限;
                             // 中途卡顿由原生进度看门狗接管。
-                            if (!v.paused && !v.ended && v.readyState >= 3) {
+                            if ((label === null || clicked) && !v.paused && !v.ended && v.readyState >= 3) {
                                 clearInterval(timer);
                                 return;
                             }

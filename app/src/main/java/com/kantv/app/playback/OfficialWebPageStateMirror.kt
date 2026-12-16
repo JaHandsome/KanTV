@@ -74,8 +74,6 @@ internal class OfficialWebPageStateMirror(
     var pageLoginRequested = false
     /** 登录完成后已用正常呈现重启过本页；只做一次。 */
     var restartedAfterLogin = false
-    /** 二维码已经出现过（用于判定"扫码成功"）。 */
-    var qrPanelSeen = false
     /** 本会话已记录登录完成；只做一次。 */
     var loginVerifiedRecorded = false
     /** 页面上的登录弹窗（二维码）是否已出现；用来决定给用户讲哪一步。 */
@@ -103,34 +101,28 @@ internal class OfficialWebPageStateMirror(
      * 也不会去点开页面自己的登录入口，二维码因此永远不出现。
      * 这里只消费注入脚本白名单化的布尔事实，不含账号、二维码或任何页面文本。
      */
-    private fun handleLoginSignals(state: JSONObject) {
+    internal fun handleLoginSignals(state: JSONObject) {
+        if (pageProvider() != OfficialWebProvider.YICAI) return
         val loginRequiredSignal = state.optBoolean("loginRequired")
-        val authenticatedUi = state.optBoolean("authenticatedUi")
         val loginEntryAvailable = state.optBoolean("loginEntryAvailable")
         loginDialogVisibleForUser = state.optBoolean("loginDialogVisible")
-        // 二维码出现过没有：面板拿到尺寸就说明出现过。
-        if (state.optInt("panelW", -1) > 0) qrPanelSeen = true
-        // **扫码成功**的判定不能只认站点那个头像选择器（.m-login .u-login img.f-avatar）：
-        // 实测扫码之后站点不一定渲染它，于是"登录完成"永远检测不到、页面一直停在扫码页。
-        // 可靠的判据是行为事实：**先看见过二维码，之后页面不再要求登录、而且已经在播**。
-        val scanPlaying = state.optBoolean("hasVideo") &&
-            state.optInt("ready", 0) >= 2 &&
-            !state.optBoolean("paused", true)
-        // 兜底：站点那边其实已经登录、只是 app 的记录丢了（例如清了应用数据）——此时页面不需要
-        // 登录又在播，也应该判为已登录。加一个稳定期，避免刚起播、登录提示还没出现的瞬间误判。
-        val settled = android.os.SystemClock.elapsedRealtime() - mirrorStartedAtMs() > LOGIN_SETTLE_MS
-        loginAuthenticated = authenticatedUi ||
-            (qrPanelSeen && !loginRequiredSignal && scanPlaying) ||
-            (settled && !qrPanelSeen && !loginRequiredSignal && scanPlaying)
-        // **首开即登录**：第一财经必须登录才能看完整内容，所以不等页面把免费试用跑完，
-        // 第一次打开这个频道就直接把登录引导摆出来。否则用户要先看一段试用、试用结束才被告知
-        // 要登录——那不是他想要的顺序。
-        val firstTimeLogin = pageProvider() == OfficialWebProvider.YICAI &&
-            OfficialWebLoginPolicy.needsFirstYicaiLogin(
-                pageProvider(),
-                yicaiVerifiedAtMs(),
-            )
-        if ((loginRequiredSignal || firstTimeLogin) && !loginMessageShown) {
+        // 免费试看也会持续出画，二维码消失也可能只是用户关闭了弹窗。
+        loginAuthenticated = state.optBoolean("authenticatedUi")
+        if (loginAuthenticated) {
+            loginMessageShown = false
+            loginFlowActive = false
+            if (!loginVerifiedRecorded) {
+                loginVerifiedRecorded = true
+                markYicaiVerifiedNow()
+                restartWithNormalPresentation()
+            }
+            return
+        }
+        val firstTimeLogin = OfficialWebLoginPolicy.needsFirstYicaiLogin(pageProvider(), yicaiVerifiedAtMs())
+        val needsLogin = loginRequiredSignal || firstTimeLogin
+        loginFlowActive = needsLogin || loginEntryAvailable || loginDialogVisibleForUser
+        if (!loginFlowActive) loginMessageShown = false
+        if ((needsLogin || loginDialogVisibleForUser) && !loginMessageShown) {
             // 页面已经明确要求登录，此时再对用户说"正在加载…请稍候"就是叫他干等。
             // 二维码由页面自己渲染（脚本已替用户点开那个他本来就要点的登录入口），扫一次即可；
             // 登录状态保存在应用内，下次不用再扫。
@@ -142,8 +134,7 @@ internal class OfficialWebPageStateMirror(
                 it.visibility = View.VISIBLE
             }
         }
-        if (pageProvider() != OfficialWebProvider.YICAI) return
-        val hasVideo = state.optBoolean("hasVideo")
+        if (!needsLogin || loginDialogVisibleForUser) return
         // 站点通常把"登录"绑成普通元素的 click、且不可键盘聚焦：方向键选不中它，脚本里的合成
         // click 又被当成不可信事件忽略。于是按页面报来的坐标**合成一次真实触摸**——GeckoView 会
         // 把它当平台输入交给页面，等同于用户自己点了一下，站点的登录二维码才会弹出来。
@@ -151,25 +142,13 @@ internal class OfficialWebPageStateMirror(
         val loginX = state.optInt("loginEntryX", -1)
         val loginY = state.optInt("loginEntryY", -1)
         // 由 app 直接调用页面的登录入口：这是"首开即弹二维码"的可靠通道。
-        if ((loginRequiredSignal || firstTimeLogin) && !pageLoginRequested) {
+        if (!pageLoginRequested) {
             pageLoginRequested = true
             requestPageLogin()
         }
-        if ((loginRequiredSignal || firstTimeLogin) && !loginTapSent && loginX >= 0 && loginY >= 0) {
+        if (!loginTapSent && loginX >= 0 && loginY >= 0) {
             loginTapSent = true
             tapLoginEntry(loginX, loginY)
-        }
-        loginFlowActive = OfficialWebLoginPolicy.requiresYicaiLogin(
-            pageProvider(), hasVideo, loginRequiredSignal)
-        // 页面出现登录入口而尚无认证 UI：视为登录流程进行中（放行回跳白名单）。
-        if (!loginFlowActive && loginEntryAvailable && !authenticatedUi) loginFlowActive = true
-        // 登录完成（无论由哪种事实判出）：记下时间戳，并**刷新这个频道**、切回正常呈现。
-        // 用户要的顺序就是"扫完码 → 刷新 → 正常看到直播画面"；不刷新就会一直停在扫码页。
-        if (loginAuthenticated && !loginVerifiedRecorded) {
-            loginVerifiedRecorded = true
-            markYicaiVerifiedNow()
-            loginFlowActive = false
-            restartWithNormalPresentation()
         }
     }
 
@@ -504,8 +483,6 @@ internal class OfficialWebPageStateMirror(
 
     private companion object {
         const val MAX_JS_INTEGER = 9_007_199_254_740_991L
-        /** 兜底判定前的稳定期：刚起播时登录提示可能还没出现，不能立刻当成已登录。 */
-        const val LOGIN_SETTLE_MS = 20_000L
     }
 }
 

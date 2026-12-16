@@ -76,6 +76,7 @@ import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackTrackKind
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.SupportedWebLivePage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -176,6 +177,20 @@ internal fun PlaybackCoordinator.startedFeedbackRequest(
     is PlaybackRoute.OfficialWeb -> selected?.takeIf {
         acceptsOfficialWebResult(session.sessionId, session.routeGeneration)
     }
+}
+
+internal suspend fun <T> importResultIfAlive(
+    alive: () -> Boolean,
+    load: suspend () -> T,
+): Result<T>? {
+    val result = try {
+        Result.success(withContext(Dispatchers.IO) { load() })
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
+    return result.takeIf { alive() }
 }
 
 internal fun PlaybackFeedbackCollector.recordNativeFailure(kind: PlaybackErrorKind) {
@@ -303,6 +318,8 @@ class MainActivity : AppCompatActivity() {
     private val epgRepository by lazy { DefaultEpgRepository.shared(this) }
     private var firstChannelOpening = false
     private var webPlayerClosed = false
+    private var launchedWebSession: RouteSession? = null
+    private var channelAvailabilityJob: Job? = null
     private var screen = Screen.FULLSCREEN
     private var importing = false
     private var defaultPlaylistMode: String? = null
@@ -333,17 +350,25 @@ class MainActivity : AppCompatActivity() {
     private val officialWebPlayer = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val routeSessionId = result.data?.getLongExtra(PlaybackRouteIntent.EXTRA_SESSION_ID, 0L) ?: 0L
         val routeGeneration = result.data?.getLongExtra(PlaybackRouteIntent.EXTRA_ROUTE_GENERATION, 0L) ?: 0L
-        if (!coordinator.acceptsOfficialWebResult(routeSessionId, routeGeneration)) {
-            return@registerForActivityResult
-        }
+        val canceled = result.resultCode == RESULT_CANCELED || result.data == null
+        if (!PlaybackUxPolicy.acceptsWebReturn(
+                launchedWebSession, routeSessionId, routeGeneration, canceled, coordinator::acceptsOfficialWebResult,
+            )
+        ) return@registerForActivityResult
+        launchedWebSession = null
+        webPlayerClosed = true
+        playerView.visibility = View.VISIBLE
         pendingPlayOnStart = null
         coordinator.stop()
         // 网页播放期间拉到的订阅在这里补应用：原来只有"回主页且原生播放进入 Idle/Failed"
         // 才补，用户一直用网页播放时服务端线路变更会一直不生效。
         applyDeferredHubSubscription()
         scope.launch { refreshRecentsAndFavoritesCache() }
+        if (canceled) {
+            showChannelGroups()
+            return@registerForActivityResult
+        }
         val offset = result.data?.getIntExtra("channelOffset", 0) ?: 0
-        webPlayerClosed = true
         val chosenId = result.data?.getStringExtra("selectedChannelId")
         if (result.data?.getBooleanExtra(com.kantv.app.playback.PlaybackFallbackContract.RESULT_CHANNEL_FALLBACK, false) == true && chosenId != null) {
             // 消费后立即清空回退目标，并严格拒绝回退到当前频道或其等价身份，防止自回退循环。
@@ -365,7 +390,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (chosenId != null) {
             val manualSource = ManualSourceIntentExtras.read(result.data)
-            playWhenChannelAvailable(chosenId, manualSource, attempt = 0)
+            playWhenChannelAvailable(chosenId, manualSource)
             return@registerForActivityResult
         }
         when (result.data?.getStringExtra("destination")) {
@@ -610,6 +635,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        cancelChannelWait()
         activityStarted = false
         lifecycleEpoch++
         directionalKeyGate.reset()
@@ -718,6 +744,9 @@ class MainActivity : AppCompatActivity() {
             keyCode = event.keyCode,
             overlayShowing = sourceMenu?.isShowing == true,
             onOverlay = {
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    directionalKeyGate.effectiveRepeat(event.keyCode, event.repeatCount) == null
+                ) return true
                 if (sourceMenu?.handleKey(event) == true) true else super.dispatchKeyEvent(event)
             },
             onContinue = { dispatchNonMenuKeyEvent(event) },
@@ -737,7 +766,7 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         if (::searchPanel.isInitialized && searchPanel.isShowing) {
-            if (searchPanel.handleKey(event)) return true
+            if (searchPanel.handleKey(event, directionalKeyGate)) return true
             return super.dispatchKeyEvent(event)
         }
         val guardedDirectional = event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT) &&
@@ -1383,30 +1412,23 @@ class MainActivity : AppCompatActivity() {
      * 播放宿主返回的频道若当前列表里还没有（导入/刷新竞态、或频道刚被重命名合并），
      * 原先会静默什么都不做，用户停在黑屏上。这里改为短时自动重试，仍找不到才给一次提示。
      */
-    private fun playWhenChannelAvailable(
-        channelId: String,
-        manualSource: ManualSourceSelection?,
-        attempt: Int,
-    ) {
-        val channel = channels.firstOrNull { it.id == channelId }
-        if (channel != null) {
-            play(channel, manualSource)
-            return
+    private fun playWhenChannelAvailable(channelId: String, manualSource: ManualSourceSelection?) {
+        cancelChannelWait()
+        channelAvailabilityJob = scope.launch {
+            PlaybackUxPolicy.waitForChannel(
+                find = { channels.firstOrNull { it.id == channelId } },
+                active = { activityStarted && !isFinishing && !isDestroyed },
+                preparing = { showStatus("正在准备这个频道…") },
+                unavailable = { showStatus("这个频道暂时不可用，正在回到频道列表…") },
+                play = { play(it, manualSource) },
+                returnToList = ::showChannelGroups,
+            )
         }
-        val retryDelaysMs = longArrayOf(400L, 1_200L, 2_500L)
-        if (attempt >= retryDelaysMs.size) {
-            showStatus("这个频道暂时不可用，正在回到频道列表…")
-            scope.launch {
-                kotlinx.coroutines.delay(2_500L)
-                if (!isFinishing) showChannelGroups()
-            }
-            return
-        }
-        if (attempt == 0) showStatus("正在准备这个频道…")
-        scope.launch {
-            kotlinx.coroutines.delay(retryDelaysMs[attempt])
-            if (!isFinishing) playWhenChannelAvailable(channelId, manualSource, attempt + 1)
-        }
+    }
+
+    private fun cancelChannelWait() {
+        channelAvailabilityJob?.cancel()
+        channelAvailabilityJob = null
     }
 
     private fun play(
@@ -1416,6 +1438,7 @@ class MainActivity : AppCompatActivity() {
         recordPreviousForFallback: Boolean = true,
         preserveFailureRetryUsed: Boolean = false,
     ) {
+        cancelChannelWait()
         initialRestoreCompleted = true
         val hasActiveSession = ::coordinator.isInitialized &&
             coordinator.currentSelectionToken()?.channelId == channel.id
@@ -1529,8 +1552,8 @@ class MainActivity : AppCompatActivity() {
         PlaybackActivityFlag.release(nativePlaybackOwner)
         finishHubFeedback()
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
-        playerView.visibility = View.GONE
         if (screen != Screen.FULLSCREEN) {
+            playerView.visibility = View.VISIBLE
             webPlayerClosed = true
             coordinator.stop()
             return
@@ -1544,6 +1567,8 @@ class MainActivity : AppCompatActivity() {
         )
         // 2026-09-15：WebView 宿主已删除，官网页只剩 GeckoView 一条路；
         val target = GeckoMirrorLiveActivity::class.java
+        launchedWebSession = session
+        playerView.visibility = View.GONE
         officialWebPlayer.launch(android.content.Intent(this, target)
             .putExtra("pageUrl", route.page.url)
             .putExtra("channelId", route.channelId)
@@ -1587,6 +1612,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 全屏上下键 250ms 防抖换台：连续按键先即时更新底部频道条，停手后再发起一次连接。 */
     private fun scheduleRelativeChannelZap(offset: Int) {
+        cancelChannelWait()
         val target = zapDebouncer.step(channels, activeChannelId, offset) { it.id } ?: return
         showChannelOsd(target, autoHide = false)
         osdHandler.removeCallbacks(commitZapRunnable)
@@ -1596,7 +1622,7 @@ class MainActivity : AppCompatActivity() {
     private fun commitPendingZap() {
         val target = zapDebouncer.consumePending(channels) { it.id } ?: return
         if (!activityStarted || isFinishing || isDestroyed || screen != Screen.FULLSCREEN) return
-        if (target.id == activeChannelId &&
+        if (!webPlayerClosed && target.id == activeChannelId &&
             currentPlaybackState !is PlaybackUiState.Idle &&
             currentPlaybackState !is PlaybackUiState.Failed
         ) {
@@ -1867,6 +1893,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChannelSources(channel: ChannelEntity, subtitle: String? = null) {
+        cancelChannelWait()
         val menuGeneration = sourceMenu?.generation
         val origin = screen
         scope.launch {
@@ -1928,6 +1955,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChannelActions(channel: ChannelEntity) {
+        cancelChannelWait()
         val overlay = sourceMenu ?: PlaybackMenuOverlay(this, root).also { sourceMenu = it }
         val isFav = channel.id in favoriteChannelIds
         overlay.show(
@@ -2085,13 +2113,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private suspend fun <T> loadImport(load: suspend () -> T): Result<T>? =
+        importResultIfAlive({ !isFinishing && !isDestroyed }, load)
+
     private fun addOfficialChannels(pages: List<SupportedWebLivePage>) {
         if (importing) return
         val origin = screen
         importing = true
         showStatus("正在添加官网频道…")
         scope.launch {
-            val result = runCatching { withContext(Dispatchers.IO) { repository.addOfficialWebPages(pages) } }
+            val result = loadImport { repository.addOfficialWebPages(pages) } ?: return@launch
             importing = false
             result.onSuccess { added ->
                 showSettingsResult("已添加或保留 ${added.size} 个官网频道，重复频道已合并；当前播放不变", origin)
@@ -2147,9 +2178,7 @@ class MainActivity : AppCompatActivity() {
                 importing = true
                 showStatus("正在添加直播频道…")
                 scope.launch {
-                    val result = runCatching {
-                        withContext(Dispatchers.IO) { repository.addWebLivePage(address.page.url) }
-                    }
+                    val result = loadImport { repository.addWebLivePage(address.page.url) } ?: return@launch
                     importing = false
                     result.onSuccess { channel ->
                         showSettingsResult("已添加 ${channel.name}；当前播放不变", origin)
@@ -2162,13 +2191,11 @@ class MainActivity : AppCompatActivity() {
         importing = true
         showStatus("正在导入频道…")
         scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val attempt = PlaylistAttempt()
-                    val text = PlaylistLoader().fromUrl(url)
-                    repository.import(text, url, attempt)
-                }
-            }
+            val result = loadImport {
+                val attempt = PlaylistAttempt()
+                val text = PlaylistLoader().fromUrl(url)
+                repository.import(text, url, attempt)
+            } ?: return@launch
             importing = false
             result.onSuccess { finishImport(it, origin) }.onFailure {
                 showSettingsResult("导入失败，请检查地址和网络后重试", origin)
@@ -2182,12 +2209,10 @@ class MainActivity : AppCompatActivity() {
         importing = true
         showStatus("正在导入频道…")
         scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val text = readText(uri)
-                    repository.import(text, "content://local-playlist")
-                }
-            }
+            val result = loadImport {
+                val text = readText(uri)
+                repository.import(text, "content://local-playlist")
+            } ?: return@launch
             importing = false
             result.onSuccess { finishImport(it, origin) }.onFailure { showSettingsResult("文件无法读取或格式不受支持", origin) }
         }
@@ -2214,7 +2239,7 @@ class MainActivity : AppCompatActivity() {
                     val ordered = withContext(Dispatchers.Default) {
                         com.kantv.app.catalog.ChannelDirectory.ordered(imported)
                     }
-                    if (screen != origin || activeChannelId != previousChannel) return@launch
+                    if (isFinishing || isDestroyed || screen != origin || activeChannelId != previousChannel) return@launch
                     channels = ordered
                     activeChannelId = null
                     initialRestoreCompleted = true
@@ -2299,6 +2324,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearOverlay() {
+        cancelChannelWait()
         cancelPendingZap()
         // 仅暂停终态回退计时，不清空 pendingTerminalFallback；回到 FULLSCREEN 后若仍处于终态失败则继续回退。
         cancelFailureOrchestration(clearPendingFallback = false)

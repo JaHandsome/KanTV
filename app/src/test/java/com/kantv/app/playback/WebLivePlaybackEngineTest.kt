@@ -96,6 +96,24 @@ class WebLivePlaybackEngineTest {
         assertTrue(backend.plays.isEmpty())
     }
 
+    @Test fun stopsPreviousMediaBeforeResolutionAndAgainBeforeFailure() = runTest {
+        val backend = Backend()
+        val result = CompletableDeferred<PlaybackRequest>()
+        val engine = WebLivePlaybackEngine(backend, Resolver { result.await() }, backgroundScope)
+        val stopsAtFailure = mutableListOf<Int>()
+        engine.setEventListener { if (it is PlaybackEvent.Error) stopsAtFailure += backend.stops }
+        engine.play(1, PlaybackRequest("a", "https://media.example.invalid/a.m3u8"))
+        engine.stopForSelectionChange()
+        assertEquals(0, backend.stops)
+        engine.play(2, page)
+        assertEquals(1, backend.stops)
+        runCurrent()
+        result.completeExceptionally(WebLiveResolutionException(PlaybackErrorKind.TEMPORARY_NETWORK))
+        runCurrent()
+        assertEquals(listOf(2), stopsAtFailure)
+        assertEquals(1, backend.plays.size)
+    }
+
     private class Resolver(val resolveBlock: suspend (PlaybackRequest) -> PlaybackRequest) : WebLiveResolver {
         override fun supports(uri: String) = TvbLiveResolver.channelId(uri) != null
         override suspend fun resolve(request: PlaybackRequest) = resolveBlock(request)
@@ -109,7 +127,9 @@ class WebLivePlaybackEngineTest {
         override fun recoverToLive(sessionId: Long) = Unit
         override fun pause() = Unit
         override fun resume() = Unit
-        override fun stop() = Unit
+        var stops = 0
+        override fun stop() { stops++ }
+        override fun stopForSelectionChange() = Unit
         override fun release() = Unit
     }
 }

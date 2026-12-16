@@ -286,6 +286,7 @@ class ChannelBrowsePanel(
         val focusedChannel = activity.currentFocus?.tag as? ChannelEntity
         val focusedPos = list.focusedChild?.let(list::getChildAdapterPosition) ?: RecyclerView.NO_POSITION
         channelTitleView?.text = "${selectedGroupTitle ?: "全部频道"} · ${groupChannels.size} 台"
+        pendingChannelPosition = pendingPositionInList(pendingChannelPosition, groupChannels.size)
         adapter.updateChannels(groupChannels, host.currentChannel()?.id, favoriteIds.toSet())
         if (focusedChannel != null) {
             val newIndex = groupChannels.indexOfFirst { it.id == focusedChannel.id }
@@ -623,9 +624,12 @@ internal fun initialChannelFocusIndex(
     return channels.indexOfFirst { it.id == anchor }.coerceAtLeast(0)
 }
 
+internal fun pendingPositionInList(pending: Int?, count: Int): Int? =
+    if (count > 0) pending?.coerceIn(0, count - 1) else null
+
 /** null delegates to the host. Returning the current index consumes a boundary key. */
 internal fun verticalChannelTarget(focused: Int, offset: Int, count: Int, pending: Int? = null): Int? {
-    val current = pending ?: focused
+    val current = pendingPositionInList(pending, count) ?: focused
     if (current !in 0 until count) return null
     return (current.toLong() + offset).coerceIn(0L, count - 1L).toInt()
 }

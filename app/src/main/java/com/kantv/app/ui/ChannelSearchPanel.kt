@@ -275,9 +275,10 @@ class ChannelSearchPanel(
      * 面板键处理。返回 true = 已消费；false = 交回宿主走系统默认焦点遍历/点击。
      * 搜索面板显示期间宿主应先调用本方法。
      */
-    fun handleKey(event: KeyEvent): Boolean {
+    internal fun handleKey(event: KeyEvent, gate: TvDirectionalKeyGate): Boolean {
         if (!isShowing || event.action != KeyEvent.ACTION_DOWN) return false
         val focusedResult = activity.currentFocus?.takeIf { resultButtons.contains(it) }
+        val repeat = gate.effectiveRepeat(event.keyCode, event.repeatCount) ?: return true
         return when (event.keyCode) {
             KeyEvent.KEYCODE_BACK -> {
                 if (searchBackExitsSystemInput(systemInputVisible())) hideSystemInput() else host.dismissSearch()
@@ -291,7 +292,7 @@ class ChannelSearchPanel(
             }
             // 短按右键 = 打开操作菜单（看这个频道 / 查看节目单 / 选择播放来源）；长按重复不重复弹出。
             KeyEvent.KEYCODE_DPAD_RIGHT -> if (focusedResult != null) {
-                if (searchResultRightOpensActions(event.repeatCount)) {
+                if (searchResultRightOpensActions(repeat)) {
                     (focusedResult.tag as? ChannelSearchHit)?.let { host.showChannelActions(it.item.channel) }
                 }
                 true

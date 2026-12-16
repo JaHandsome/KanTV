@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "KanTV MSE Mirror Bridge",
-  "version": "1.21",
+  "version": "1.22",
   "browser_specific_settings": {
     "gecko": {
       "id": "kantv-mirror@kantv.local"
@@ -20,7 +20,7 @@
         "https://www.yangshipin.cn/*",
         "https://yangshipin.cn/*",
         "https://*.gdtv.cn/*",
-        "https://*.yicai.com/*"
+        "https://www.yicai.com/tv*"
       ],
       "js": [
         "startup-resource.js",

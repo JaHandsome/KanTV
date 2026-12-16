@@ -468,30 +468,13 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                 target: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny> {
-                if (target !== session) return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                if (target !== session || geckoSession !== session) return GeckoResult.fromValue(AllowOrDeny.DENY)
                 val uri = request.uri
-                // 只保护顶层导航不跳出同 provider 官网域；子资源/SPA 内部跳转全部放行。
-                // javascript: URL（主域 hook 注入）必须放行。
-                if (request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_CURRENT) {
-                    return GeckoResult.fromValue(AllowOrDeny.ALLOW)
-                }
-                if (uri == "about:blank" || uri.startsWith("javascript:")) {
-                    return GeckoResult.fromValue(AllowOrDeny.ALLOW)
-                }
-                val sameProvider = SupportedWebLivePage.from(uri)?.provider == page.provider
-                // 第一财经登录回跳（yicai.smgbb.cn/api/setcookie）是唯一允许的跨域顶层导航；
-                // 白名单校验在纯函数里，其他跨域一律拒绝（安全边界）。
-                val parsed = runCatching { java.net.URI(uri) }.getOrNull()
-                val allowed = com.kantv.app.playback.OfficialWebLoginPolicy.allowsTopLevelNavigation(
-                    provider = page.provider,
-                    sameProviderPage = sameProvider,
-                    loginFlowActive = loginFlowActive,
-                    scheme = parsed?.scheme,
-                    host = parsed?.host,
-                    port = parsed?.port ?: -1,
-                    path = parsed?.path,
-                )
-                if (BuildConfig.DEBUG && !uri.startsWith("javascript:")) {
+                // 仅当前窗口保留宿主脚本注入。新窗口即使最终折叠到同一会话也必须走官网白名单。
+                val current = request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_CURRENT
+                val allowed = (current && (uri == "about:blank" || uri.startsWith("javascript:"))) ||
+                    com.kantv.app.playback.OfficialWebLoginPolicy.allowsNavigation(page.provider, loginFlowActive, uri)
+                if (BuildConfig.DEBUG && current && uri != "about:blank" && !uri.startsWith("javascript:")) {
                     android.util.Log.d("KanTvMirror", "onLoadRequest target=${request.target} allow=$allowed")
                 }
                 return GeckoResult.fromValue(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
@@ -508,7 +491,11 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
              */
             override fun onNewSession(target: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                 if (target === session) {
-                    handler.post { if (geckoSession === session) session.loadUri(uri) }
+                    handler.post {
+                        if (geckoSession === session && !stopped && !destroyed &&
+                            com.kantv.app.playback.OfficialWebLoginPolicy.allowsNavigation(page.provider, loginFlowActive, uri)
+                        ) session.loadUri(uri)
+                    }
                 }
                 return null
             }
@@ -648,24 +635,20 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         // 接管热会话时不重新导航（页面已在预热期加载完成）；冷创建才从这里出发。
         setupMirrorExtension(geckoRuntime, session, navigate = adopted == null)
         if (adopted != null) {
-            // 预热期没有我们的呈现脚本（只有每秒静音兜底），接管后补呈现注入并解除静音。
+            // 接管后补呈现注入。镜像模式保持静音，原页播放才解除静音。
             // 解除静音做 0/1/2 秒三次：预热器最后一注静音可能已在 Gecko 线程队列里、
             // 晚于第一次解除到达——三次覆盖后，迟到的静音注入必然被压过。
-            fun unmuteNow() {
+            fun applyAdoptedAudio() {
                 if (geckoSession === session && !stopped && !destroyed) {
                     runCatching {
-                        // 先关掉预热器的常驻静音器(否则它会在 1s 内重新压掉解除),再解除静音。
-                        session.loadUri(
-                            "javascript:void(window.__kantvPreloadMute=0," +
-                                "document.querySelectorAll('video').forEach(function(v){v.muted=false}))",
-                        )
+                        session.loadUri(playbackStrategy.adoptedAudioScript())
                     }
                 }
             }
             handler.post {
-                unmuteNow()
-                handler.postDelayed({ unmuteNow() }, 1_000L)
-                handler.postDelayed({ unmuteNow() }, 2_000L)
+                applyAdoptedAudio()
+                handler.postDelayed({ applyAdoptedAudio() }, 1_000L)
+                handler.postDelayed({ applyAdoptedAudio() }, 2_000L)
                 if (geckoSession === session && !stopped && !destroyed) {
                     runCatching { session.loadUri(javascriptUri(pagePreparationAndPresentationScript())) }
                     // 接管时页面 onPageStop 早已过去(在预热器里),主域镜像钩子必须在这里
@@ -762,7 +745,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             sender: WebExtension.MessageSender,
         ): GeckoResult<Any>? {
             val obj = message as? JSONObject ?: return null
-            if (sender.session !== geckoSession) return null
+            if (destroyed || geckoSession == null || sender.session !== geckoSession) return null
             val messageGeneration = sessionGeneration
             val messageSession = sender.session
             fun currentMessage(): Boolean = com.kantv.app.diagnostics.isCurrentGeckoMessage(
@@ -943,6 +926,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             mirrorServer = null
         }
         val server = MseMirrorServer(
+            elapsedMs = android.os.SystemClock::elapsedRealtime,
             debugLog = { message ->
                 if (BuildConfig.DEBUG) android.util.Log.d("KanTvMirror", message)
             },
@@ -1110,7 +1094,6 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     private fun maybeRecoverStalledMirror() {
         val server = mirrorServer ?: return
         if (stopped || destroyed || geckoSession == null) return
-        val now = System.currentTimeMillis()
         val lastArrival = server.lastFragmentArrivedAtMs
         // v38 起播放器随 server.start 预建（prebuildMirrorPlayer），mirrorPlayer 从 t≈0 就非 null：
         // 零分片超时必须改按"server 启动以来从未收到分片"判定，否则钩子没装上时会话永远挂起。
@@ -1119,7 +1102,6 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             lastArrivalAtMs = lastArrival,
             startedAtMs = mirrorStartedAtMs,
             elapsedNowMs = android.os.SystemClock.elapsedRealtime(),
-            wallNowMs = now,
         )
         if (decision == com.kantv.app.playback.MirrorRecoveryPolicy.Decision.NONE) return
         val watchdogReason = mirrorRecovery.reasonFor(lastArrival)
@@ -1348,7 +1330,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             // 极简形式：单条表达式，不用 IIFE、不用 try/catch。
             // 之前那版有语法错误（unexpected token ')'），**每一次注入都没执行**——
             // 这正是"坐标对、事件也送达，页面却毫无反应"的真正原因。
-            session.loadUri("javascript:window.ShowUserLogin&&window.ShowUserLogin('')")
+            session.loadUri(com.kantv.app.playback.OfficialWebLoginPolicy.LOGIN_SCRIPT)
         }
     }
 
@@ -1414,9 +1396,11 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             geckoCaptureIssueToListenerMs = -1, geckoCaptureClassifyMs = -1, geckoCapturePostLagMs = -1,
         ))
         var apiCallMs = -1L
+        fun currentCapture() = !stopped && !destroyed && !isFinishing &&
+            com.kantv.app.playback.acceptsVisualCapture(
+                observedGeneration, sessionGeneration, captureSequence, visualCaptureSequence, nativeVisualProbeInFlight,
+            )
         fun recordCapture(listenerAtMs: Long, classifyMs: Long, postedAtMs: Long) {
-            // This guard only protects the new observation. Existing visual policy is unchanged.
-            if (observedGeneration != sessionGeneration || captureSequence != visualCaptureSequence) return
             val appliedAtMs = android.os.SystemClock.elapsedRealtime()
             probeValues = probeValues.copy(geckoObserver = probeValues.geckoObserver.copy(
                 geckoCaptureSequence = captureSequence, geckoCaptureApiCallMs = apiCallMs,
@@ -1443,9 +1427,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                 val postedAtMs = android.os.SystemClock.elapsedRealtime()
                 val classifyMs = (postedAtMs - listenerAtMs).coerceIn(0L, 86_400_000L)
                 handler.post {
-                    if (observedGeneration != sessionGeneration || stopped || destroyed || isFinishing) {
-                        return@post
-                    }
+                    if (!currentCapture()) return@post
                     recordCapture(listenerAtMs, classifyMs, postedAtMs)
                     nativeVisualProbeInFlight = false
                     // 像素结果只作为**证据**交给看门狗统一决策（不再由像素路径自行重建），
@@ -1471,7 +1453,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             }, {
                 val listenerAtMs = android.os.SystemClock.elapsedRealtime()
                 handler.post {
-                    if (observedGeneration == sessionGeneration) {
+                    if (currentCapture()) {
                         recordCapture(listenerAtMs, -1, listenerAtMs)
                         nativeVisualProbeInFlight = false
                         // 读回失败同样是**结果**，必须记下来：以前这条路径什么都不写，
@@ -1485,11 +1467,9 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                 }
             })
         }.onFailure {
-            if (observedGeneration == sessionGeneration) {
-                if (captureSequence == visualCaptureSequence) {
-                    apiCallMs = (android.os.SystemClock.elapsedRealtime() - apiStartedAtMs).coerceIn(0L, 86_400_000L)
-                    probeValues = probeValues.copy(geckoObserver = probeValues.geckoObserver.copy(geckoCaptureApiCallMs = apiCallMs))
-                }
+            if (currentCapture()) {
+                apiCallMs = (android.os.SystemClock.elapsedRealtime() - apiStartedAtMs).coerceIn(0L, 86_400_000L)
+                probeValues = probeValues.copy(geckoObserver = probeValues.geckoObserver.copy(geckoCaptureApiCallMs = apiCallMs))
                 nativeVisualProbeInFlight = false
                 lastVisualSampleOutcome = "NO_SAMPLE"
                 lastVisualSampleCallbackMs =
@@ -2042,7 +2022,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     /** 浏览浮层键处理：判定全部交给 ChannelBrowseNav，语义与 MainActivity 浏览页一致。 */
     private fun handleBrowseKey(event: KeyEvent): Boolean {
         if (::searchPanel.isInitialized && searchPanel.isShowing) {
-            if (searchPanel.handleKey(event)) return true
+            if (searchPanel.handleKey(event, directionalKeyGate)) return true
             return super.dispatchKeyEvent(event)
         }
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
@@ -2050,14 +2030,15 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (browseDecision(keyCode) == ChannelBrowseNav.Decision.MOVE_FOCUS) {
             if (browsePanel.moveVerticalFocus(if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)) return true
         }
+        val repeat = directionalKeyGate.effectiveRepeat(keyCode, event.repeatCount) ?: return true
         // 频道列表里短按右键 = 展开操作面板（观看 / 节目单 / 切换线路），与搜索页口径一致。
         if (browseScreen == ChannelBrowseNav.Page.CHANNELS && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            if (browseDecision(keyCode, event.repeatCount) == ChannelBrowseNav.Decision.SHOW_ACTIONS) {
+            if (browseDecision(keyCode, repeat) == ChannelBrowseNav.Decision.SHOW_ACTIONS) {
                 (currentFocus?.tag as? ChannelEntity)?.let(::showChannelActions)
             }
             return true
         }
-        when (browseDecision(keyCode, event.repeatCount)) {
+        when (browseDecision(keyCode, repeat)) {
             ChannelBrowseNav.Decision.OPEN_FOCUSED_GROUP -> {
                 currentFocus?.takeIf { it.tag is ChannelBrowsePanel.GroupTarget }?.performClick()
                 return true
@@ -2282,6 +2263,9 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         // 浮层优先于 Activity 默认键。操作菜单（含来源选择）可以叠在浏览面板之上，
         // 因此先判菜单；浏览键语义整体交给 ChannelBrowseNav + ChannelBrowsePanel（同 MainActivity）。
         if (menu?.isShowing == true) {
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                directionalKeyGate.effectiveRepeat(event.keyCode, event.repeatCount) == null
+            ) return true
             return if (menu?.handleKey(event) == true) true else super.dispatchKeyEvent(event)
         }
         if (browseShowing) return handleBrowseKey(event)
@@ -2289,7 +2273,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         // 理由一：登录框通常要求真实用户手势（isTrusted）才会弹出，脚本里的合成点击会被忽略。
         // 理由二：只有让遥控器进得去，用户才能处理扫码之后的确认步骤。
         // 返回键与菜单键仍归 app，保证用户随时能离开、能换台。
-        if (loginMessageShown &&
+        if (page.provider == com.kantv.app.playback.OfficialWebProvider.YICAI && loginMessageShown &&
             event.keyCode != KeyEvent.KEYCODE_BACK &&
             event.keyCode != KeyEvent.KEYCODE_MENU) {
             return super.dispatchKeyEvent(event)
@@ -2327,6 +2311,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         com.kantv.app.playback.PlaybackActivityFlag.acquire(playbackOwner)
         if (stopped) {
             stopped = false
+            mirrorStartedAtMs = android.os.SystemClock.elapsedRealtime()
             diagnosticEvent(com.kantv.app.diagnostics.DiagnosticEntryKind.FOREGROUND)
             mirrorPlayer?.playWhenReady = true
             // 回前台优先接管刚才暂存的会话（若预热器还留着它）。
@@ -2343,7 +2328,6 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             resumeSuspendedMs = suspendedForMs
             lastHeartbeatAtMs = android.os.SystemClock.elapsedRealtime()
             samplingSuspendedAtMs = 0L
-            mirrorStartedAtMs = android.os.SystemClock.elapsedRealtime()
             startNativeProgressWatchdog()
             // 后台期间采样循环已结束：回前台必须重启，否则报告与 KanTvDiag 心跳永久静默。
             startDiagnosticSampling()
@@ -2352,6 +2336,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
 
     override fun onStop() {
         stopped = true
+        directionalKeyGate.reset()
         browseLoadGeneration++
         samplingSuspendedAtMs = android.os.SystemClock.elapsedRealtime()
         pageState.invalidateDiagnosticObservation()
@@ -2366,7 +2351,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         mirrorStartedAtMs = 0L
         // 无感重开（2026-09-20）：离开播放页（回列表/退后台）时把还活着的会话交给预热器
         // 暂存，同一频道再次打开直接复用热会话，不用重新付一遍 WASM 初始化。
-        retainSessionForReopen()
+        if (!restartedAfterLogin) retainSessionForReopen()
         closeWebRuntime()
         com.kantv.app.playback.PlaybackActivityFlag.release(playbackOwner)
         super.onStop()
@@ -2380,7 +2365,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (view != null && view.session === current) view.releaseSession()
         geckoSession = null
         // 传真实落地 URL：页面若已跳到别处，下次接管会因不匹配而拒绝（错页不被复用）。
-        com.kantv.app.playback.WebPlaybackPreloader.retain(current, page.url, currentUrl)
+        com.kantv.app.playback.WebPlaybackPreloader.retain(current, page.url, currentUrl, mirrorExtension)
     }
 
     override fun onDestroy() {
@@ -2389,14 +2374,14 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         nativeProgressWatchdogJob = null
         stopDiagnosticSampling()
         handler.removeCallbacksAndMessages(null)
-        offerExecutor.shutdownNow()
         menu?.dismiss()
         if (::browsePanel.isInitialized) browsePanel.release()
         if (::searchPanel.isInitialized) searchPanel.release()
         finalizeDiagnosticSession(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         if (BuildConfig.KANTV_DIAGNOSTICS) diagnosticRecorder.close()
-        stopMirrorPlayback()
         closeWebRuntime()
+        offerExecutor.shutdownNow()
+        stopMirrorPlayback()
         super.onDestroy()
     }
 

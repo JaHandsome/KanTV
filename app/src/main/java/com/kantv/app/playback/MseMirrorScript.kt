@@ -244,6 +244,7 @@ object MseMirrorScript {
     fun geckoInstallScript(endpoint: String): String = """
         (function () {
             if (window.__kantvMirror) return;
+            window.__kantvMirror = true;
             var ENDPOINT = ${'"'}$endpoint${'"'};
             var batch = [];
             var batchBytes = 0;
