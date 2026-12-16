@@ -5,11 +5,9 @@ import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelIdentity
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackRequest
-import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.RouteSourceKind
-import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
 
 /**
@@ -54,11 +52,9 @@ internal object PlaybackUxPolicy {
         hasManualSource: Boolean,
         activeChannelId: String?,
         playbackState: PlaybackUiState,
-        webPlayerClosed: Boolean,
         hasActiveSession: Boolean,
     ): Boolean =
         !hasManualSource &&
-            !webPlayerClosed &&
             hasActiveSession &&
             activeChannelId == requestedChannelId &&
             playbackState !is PlaybackUiState.Idle &&
@@ -158,19 +154,6 @@ internal object PlaybackUxPolicy {
             if (known1 != null && known1 == known2) return true
         }
         return false
-    }
-
-    fun resolveOfficialWebFallbackTarget(
-        currentChannelId: String,
-        currentChannel: ChannelEntity?,
-        previousChannelId: String?,
-        channels: List<ChannelEntity>,
-    ): String? {
-        if (previousChannelId.isNullOrBlank() || previousChannelId == currentChannelId) return null
-        val previousChannel = channels.firstOrNull { it.id == previousChannelId }
-        if (channels.isNotEmpty() && previousChannel == null) return null
-        if (isSameChannelEntity(previousChannel, previousChannelId, currentChannel, currentChannelId)) return null
-        return previousChannelId
     }
 
     fun resolveFallbackChannel(
@@ -398,16 +381,6 @@ internal object PlaybackUxPolicy {
         else -> "正在为您返回其他频道"
     }
 
-    fun sanitizeBlockedMessage(rawMessage: String): String =
-        if (rawMessage == PlaybackRouteClassifier.EMPTY_ROUTE_MESSAGE || rawMessage.contains("导入播放源")) {
-            "这个频道暂时无法播放"
-        } else {
-            rawMessage
-        }
-
-    /** From Settings, BACK returns to channel list when no active native playback exists or a web player was closed (avoiding login-loop re-entry). */
-    fun shouldOpenChannelsFromSettingsBack(activeChannelId: String?, webPlayerClosed: Boolean): Boolean =
-        activeChannelId == null || webPlayerClosed
 
     fun channelOsdContent(channelName: String, isFavorite: Boolean): String {
         val name = channelName.replace('\r', ' ').replace('\n', ' ').trim().ifBlank { "当前频道" }
@@ -458,8 +431,6 @@ internal data class ManualSourceSelection(
     val uriHash: String,
     val hubRoute: String?,
     val routeSourceKind: RouteSourceKind,
-    val officialProvider: String? = null,
-    val officialPageUrlHash: String? = null,
 ) {
     fun resolveIn(requests: List<PlaybackRequest>): PlaybackRequest? {
         requests.firstOrNull { candidate ->
@@ -476,14 +447,6 @@ internal data class ManualSourceSelection(
                 candidate.hubUrlKey == hubUrlKey
             }?.let { return it }
         }
-        if (officialProvider != null && officialPageUrlHash != null) {
-            requests.firstOrNull { candidate ->
-                val page = SupportedWebLivePage.from(candidate.uri)
-                page != null &&
-                    page.provider.name == officialProvider &&
-                    uriHashOf(page.url) == officialPageUrlHash
-            }?.let { return it }
-        }
         if (hubUrlKey == null) {
             requests.firstOrNull { candidate ->
                 uriHashOf(candidate.uri) == uriHash &&
@@ -495,14 +458,11 @@ internal data class ManualSourceSelection(
 
     companion object {
         fun from(request: PlaybackRequest): ManualSourceSelection {
-            val page = SupportedWebLivePage.from(request.uri)
             return ManualSourceSelection(
                 hubUrlKey = request.hubUrlKey?.takeIf { it.isNotBlank() },
                 uriHash = uriHashOf(request.uri),
                 hubRoute = request.hubRoute?.takeIf { it.isNotBlank() },
                 routeSourceKind = request.routeSourceKind,
-                officialProvider = page?.provider?.name,
-                officialPageUrlHash = page?.let { uriHashOf(it.url) },
             )
         }
 

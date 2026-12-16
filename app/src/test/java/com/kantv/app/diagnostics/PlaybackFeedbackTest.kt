@@ -15,7 +15,6 @@ import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackEvent
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackUiState
-import com.kantv.app.playback.RouteSession
 import com.kantv.app.recordNativeFailure
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -34,15 +33,14 @@ class PlaybackFeedbackTest {
 
     // ---------- 采集 ----------
 
-    @Test fun webFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
+    @Test fun backupFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
         val engine = FakeEngine()
         val collector = PlaybackFeedbackCollector(nowMs = { 1_000L })
         val records = mutableListOf<PlaybackFeedbackResult>()
         val key = session()
         val channel = requireNotNull(key.channelId)
         val native = PlaybackRequest(channel, "https://example.invalid/live", hubUrlKey = urlKey, hubRoute = key.route)
-        val page = PlaybackRequest(channel, "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        lateinit var web: RouteSession
+        val backup = PlaybackRequest(channel, "https://example.invalid/backup")
         fun finish() {
             collector.finish()?.let(records::add)
         }
@@ -56,16 +54,11 @@ class PlaybackFeedbackTest {
                 collector.recordNativeFailure(kind)
                 finish()
             },
-            onOfficialWeb = { session, _ ->
-                assertEquals(FeedbackFailReason.HTTP_403, records.single().failReason)
-                finish()
-                web = session
-            },
         )
-        coordinator.select(listOf(native, page))
+        coordinator.select(listOf(native, backup))
         collector.begin(key)
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-        assertTrue(coordinator.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
+        assertEquals(FeedbackFailReason.HTTP_403, records.single().failReason)
         collector.onFirstFrame()
         coordinator.stop()
 

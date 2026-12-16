@@ -65,12 +65,11 @@ class CatalogSnapshotTest {
         assertEquals(count, changes.saved.getValue("new").position)
     }
 
-    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndNativePriority() {
-        val official = source("official", "web", official = true)
+    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndSourceOrder() {
         val shared = source("shared", "local", "feed")
         val legacy = source("legacy")
         val existing = seed(
-            row("local", 2, official, shared, legacy).copy(name = "CCTV5", identityKey = "cctv-5"),
+            row("local", 2, shared, legacy).copy(name = "CCTV5", identityKey = "cctv-5"),
             row("server", 6, source("stale", "feed")).copy(name = "CCTV-5 体育", identityKey = "hub:sports"),
             row("gone", 9, source("expired", "feed")),
             row("other", 10, source("other", "local")).copy(name = "CCTV5+", identityKey = "cctv-5plus"),
@@ -94,23 +93,29 @@ class CatalogSnapshotTest {
         assertEquals("CCTV5", kept.name)
         assertEquals("hub:sports", kept.identityKey)
         assertEquals(
-            listOf(source("shared", "hub", "local"), source("new", "hub"), legacy, official),
+            listOf(source("shared", "hub", "local"), source("new", "hub"), legacy),
             CatalogSourceCodec.decode(box.decrypt(kept.encryptedRequest)),
         )
     }
 
-    @Test fun hubOnlyEncryptsAnEmptyArrayForARealNewPlaceholder() {
-        val snapshot = box.snapshot(emptyList())
-        val cursor = MergeCursor(snapshot.retained())
-        cursor.merge(row("missing", 0).copy(identityKey = "hub:missing"), fromHub = true)
-        cursor.merge(row("retired", 1), fromHub = true)
-        val changes = snapshot.changes(cursor.populated(setOf("missing")), aliases = null)
-        assertEquals("missing", changes.changed.single().id)
-        assertEquals(1, box.emptyEncryptions)
-        val next = box.snapshot(changes.changed)
-        val nextChanges = next.changes(next.rows, aliases = null)
-        assertTrue(nextChanges.changed.isEmpty())
-        assertEquals(1, box.emptyEncryptions)
+    @Test fun emptyHubRowsAreDiscardedUnlessAnIndependentSourceSurvives() {
+        val user = source("user", "local-import")
+        val oldHub = source("removed", "hub-subscription")
+        val snapshot = box.snapshot(seed(
+            row("removed", 1, oldHub).copy(identityKey = "hub:removed"),
+            row("shared", 2, user, oldHub).copy(identityKey = "hub:shared"),
+        ))
+        val cursor = MergeCursor(snapshot.retained(setOf("hub-subscription")))
+        for (id in listOf("missing", "removed", "shared")) {
+            cursor.merge(row(id, cursor.nextPosition).copy(identityKey = "hub:$id"), fromHub = true)
+        }
+        val changes = snapshot.changes(cursor.populated(), aliases = null)
+        assertEquals(setOf("shared"), changes.saved.keys)
+        assertEquals(listOf("removed"), changes.removedIds)
+        val kept = changes.changed.single()
+        assertEquals(2, kept.position)
+        assertEquals(listOf(user), CatalogSourceCodec.decode(box.decrypt(kept.encryptedRequest)))
+        assertEquals(0, box.emptyEncryptions)
     }
 
     @Test fun aliasDedupeReusesCiphertextWhenOnlyMetadataChanges() {

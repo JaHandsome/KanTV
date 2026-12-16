@@ -11,19 +11,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class DiagnosticReportStoreTest {
-    @Test
-    fun foregroundSamplingGateRestartsOnceWithoutDuplicateCallbacks() {
-        val gate = DiagnosticSamplingGate()
-        assertTrue(gate.start())
-        assertFalse(gate.start())
-        assertTrue(gate.shouldReschedule())
-        assertTrue(gate.stop())
-        assertFalse(gate.stop())
-        assertFalse(gate.shouldReschedule())
-        assertTrue(gate.start())
-        assertFalse(gate.start())
-        assertTrue(gate.shouldReschedule())
-    }
 
     @Test
     fun slowFullIdentityInventoryDoesNotBlockMinimalStartLane() {
@@ -41,16 +28,6 @@ class DiagnosticReportStoreTest {
         releaseFull.countDown()
         fullThread.join(1_000)
         assertFalse(fullThread.isAlive)
-    }
-
-    @Test
-    fun webMainFrameGenerationIsMonotonicAcrossReloads() {
-        val counter = DiagnosticGenerationCounter()
-        assertEquals(0L, counter.current())
-        assertEquals(1L, counter.next())
-        assertEquals(2L, counter.next())
-        assertEquals(3L, counter.next())
-        assertEquals(3L, counter.current())
     }
 
     @Test

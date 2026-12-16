@@ -70,7 +70,7 @@ data class ChannelVariantMerge(val keep: ChannelVariantInput, val removeIds: Lis
  *
  * 合并后：普通频道保留 position 最靠前的行；枢纽身份组保留真正持有该 `hub:` 身份的行 ID，
  * 但继承组内最靠前的 position，避免合并后频道跳位或丢失枢纽线路注册。显示名取组内最短者，
- * 来源做并集（official 优先、owner 保留），元数据字段逐级回填。
+ * 来源做并集（保留 owner 和源顺序），元数据字段逐级回填。
  */
 object ChannelVariantMerger {
     private const val KNOWN_IDENTITY_PREFIX = "known:"

@@ -44,7 +44,7 @@ internal class DiagnosticProducerWatermark(startElapsedMs: Long) {
     }
 }
 
-/** Writer-lane cost only; independent of Gecko TaskQueue and bounded to one slow log per 15 seconds. */
+/** Writer-lane cost only; bounded to one slow log per 15 seconds. */
 internal class DiagnosticWriterTimingPolicy {
     private var lastLoggedElapsedMs = Long.MIN_VALUE
 

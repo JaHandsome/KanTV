@@ -1,16 +1,13 @@
 package com.kantv.app.catalog
 
 import android.content.Context
-import com.kantv.app.util.Hashing
-import com.kantv.app.playback.OfficialWebChannelCatalog
-import com.kantv.app.playback.SupportedWebLivePage
-import kotlinx.coroutines.Dispatchers
+import android.content.SharedPreferences
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 interface CatalogBootstrapStore {
-    var officialRevision: String?
+    var retiredOfficialScrubRevision: String?
+    var pendingRemovedChannelIds: Set<String>
     var bundledChecked: Boolean
     var dedupedRevision: String?
         get() = null
@@ -18,11 +15,11 @@ interface CatalogBootstrapStore {
 }
 
 data class CatalogBootstrapResult(
-    val updatedOfficial: Boolean,
+    val scrubbed: Boolean,
     val checkedBundled: Boolean,
     val ranDedupe: Boolean = false,
 ) {
-    val reusedLocal: Boolean get() = !updatedOfficial && !checkedBundled && !ranDedupe
+    val reusedLocal: Boolean get() = !scrubbed && !checkedBundled && !ranDedupe
 }
 
 /** No network work. Persist completion only after the associated database operation succeeds. */
@@ -33,32 +30,39 @@ class CatalogBootstrapper(
     suspend fun prepare(
         revision: String,
         hasChannels: suspend () -> Boolean,
-        ensureOfficial: suspend () -> Unit,
+        scrub: suspend (beforeDelete: (Set<String>) -> Unit) -> ScrubResult,
+        removeViewingState: suspend (Set<String>) -> Unit,
         ensureBundled: suspend () -> Unit,
         onPreparing: suspend (firstInstall: Boolean) -> Unit = {},
         ensureDeduped: (suspend () -> Unit)? = null,
     ): CatalogBootstrapResult = mutex.withLock {
+        val scrubNeeded = store.retiredOfficialScrubRevision != RetiredOfficialWebCleanup.REVISION
+        if (scrubNeeded) {
+            // Room and SharedPreferences cannot commit atomically. Keep the IDs across a crash
+            // between the Room commit and pruning viewing state, and replay before marking done.
+            val pending = store.pendingRemovedChannelIds
+            val result = scrub { ids -> store.pendingRemovedChannelIds = pending + ids }
+            val removed = pending + result.removedChannelIds
+            if (removed.isNotEmpty()) {
+                removeViewingState(removed)
+                store.pendingRemovedChannelIds = emptySet()
+            }
+            store.retiredOfficialScrubRevision = RetiredOfficialWebCleanup.REVISION
+        }
         upgradeGuard?.run()
         val existing = hasChannels()
-        val officialNeeded = !existing || store.officialRevision != revision
         val bundledNeeded = !existing || !store.bundledChecked
-        if (officialNeeded || bundledNeeded) onPreparing(!existing)
-        if (officialNeeded) {
-            ensureOfficial()
-            store.officialRevision = revision
-            // ensureOfficialWebChannels() already runs the full identity-safe variant dedupe.
-            store.dedupedRevision = revision
-        }
         if (bundledNeeded) {
+            onPreparing(!existing && !store.bundledChecked)
             ensureBundled()
             store.bundledChecked = true
         }
-        val dedupeNeeded = !officialNeeded && existing && ensureDeduped != null && store.dedupedRevision != revision
+        val dedupeNeeded = existing && ensureDeduped != null && store.dedupedRevision != revision
         if (dedupeNeeded) {
             ensureDeduped!!()
             store.dedupedRevision = revision
         }
-        CatalogBootstrapResult(officialNeeded, bundledNeeded, dedupeNeeded)
+        CatalogBootstrapResult(scrubNeeded, bundledNeeded, dedupeNeeded)
     }
 
     /**
@@ -79,34 +83,30 @@ class CatalogBootstrapper(
     private companion object { val mutex = Mutex() }
 }
 
-class SharedPreferencesBootstrapStore(context: Context) : CatalogBootstrapStore {
-    private val prefs = context.getSharedPreferences("catalog_bootstrap", Context.MODE_PRIVATE)
-    override var officialRevision: String?
-        get() = prefs.getString("official_revision", null)
-        set(value) { check(prefs.edit().putString("official_revision", value).commit()) }
+class SharedPreferencesBootstrapStore internal constructor(
+    private val prefs: SharedPreferences,
+) : CatalogBootstrapStore {
+    constructor(context: Context) : this(context.getSharedPreferences("catalog_bootstrap", Context.MODE_PRIVATE))
+
+    override var retiredOfficialScrubRevision: String?
+        get() = prefs.getString("retired_official_scrub_revision", null)
+        set(value) {
+            val editor = prefs.edit().putString("retired_official_scrub_revision", value)
+            // The old installer marked identity-policy-3 complete with the page catalogue hash.
+            // Keep that work valid so this upgrade cannot merge surviving rows a second time.
+            val previous = prefs.getString("official_revision", null)
+            if (previous != null && dedupedRevision == previous) {
+                editor.putString("deduped_revision", "identity-policy-3")
+            }
+            check(editor.remove("official_revision").commit())
+        }
+    override var pendingRemovedChannelIds: Set<String>
+        get() = prefs.getStringSet("pending_removed_channel_ids", emptySet()).orEmpty()
+        set(value) { check(prefs.edit().putStringSet("pending_removed_channel_ids", value).commit()) }
     override var bundledChecked: Boolean
         get() = prefs.getBoolean("bundled_checked", false)
         set(value) { check(prefs.edit().putBoolean("bundled_checked", value).commit()) }
     override var dedupedRevision: String?
         get() = prefs.getString("deduped_revision", null)
         set(value) { check(prefs.edit().putString("deduped_revision", value).commit()) }
-}
-
-object OfficialCatalogRevision {
-    // The install decision is part of the revision so a whitelist correction also runs against
-    // an existing database instead of being skipped as an unchanged directory.
-    val current: String by lazy {
-        val definition = officialCatalogRevisionDefinition(
-            OfficialWebChannelCatalog.pages,
-            OfficialWebChannelCatalog::isInstalled,
-        )
-        Hashing.sha256Hex(definition.toByteArray(Charsets.UTF_8))
-    }
-}
-
-internal fun officialCatalogRevisionDefinition(
-    pages: List<SupportedWebLivePage>,
-    isInstalled: (SupportedWebLivePage) -> Boolean,
-): String = "identity-policy-3\n" + pages.joinToString("\n") {
-    listOf(it.tvgId, it.name, it.url, it.groupTitle, isInstalled(it).toString()).joinToString("\u001F")
 }

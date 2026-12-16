@@ -1,67 +1,40 @@
 package com.kantv.app.catalog
 
-import com.kantv.app.playback.OfficialWebChannelCatalog
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
 class CatalogBootstrapperTest {
     private class Store : CatalogBootstrapStore {
-        override var officialRevision: String? = null
+        override var retiredOfficialScrubRevision: String? = null
+        override var pendingRemovedChannelIds = emptySet<String>()
         override var bundledChecked = false
         override var dedupedRevision: String? = null
     }
 
-    @Test fun secondLaunchDoesNotSeedReadAssetOrRefreshOfficialAgain() = runTest {
+    @Test fun alreadyScrubbedCatalogSkipsDecryptEvenWhenDedupeRevisionChanges() = runTest {
         val store = Store()
-        var present = false
-        var official = 0
+        var scrubs = 0
         var bundled = 0
         var dedupes = 0
-        suspend fun run() = CatalogBootstrapper(store).prepare(
-            revision = "same",
-            hasChannels = { present },
-            ensureOfficial = { official++; present = true },
+        suspend fun run(revision: String) = CatalogBootstrapper(store).prepare(
+            revision = revision,
+            hasChannels = { true },
+            scrub = { scrubs++; ScrubResult(emptySet()) },
+            removeViewingState = { error("nothing was deleted") },
             ensureBundled = { bundled++ },
             ensureDeduped = { dedupes++ },
         )
-        assertFalse(run().reusedLocal)
-        assertTrue(run().reusedLocal)
-        assertEquals(1, official)
+        assertTrue(run("first").scrubbed)
+        assertTrue(run("first").reusedLocal)
+        val upgraded = run("second")
+        assertFalse(upgraded.scrubbed)
+        assertTrue(upgraded.ranDedupe)
+        assertTrue(run("second").reusedLocal)
+        assertEquals(1, scrubs)
         assertEquals(1, bundled)
-        assertEquals(0, dedupes)
-        assertEquals("same", store.dedupedRevision)
-    }
-
-    @Test fun steadyStateDedupeRunsOnceOnUpgradeAndSkipsSubsequentStarts() = runTest {
-        val store = Store().apply {
-            officialRevision = "rev-1"
-            bundledChecked = true
-            dedupedRevision = null
-        }
-        var dedupes = 0
-        val first = CatalogBootstrapper(store).prepare(
-            revision = "rev-1",
-            hasChannels = { true },
-            ensureOfficial = { error("official should not rerun") },
-            ensureBundled = { error("bundled should not rerun") },
-            ensureDeduped = { dedupes++ },
-        )
-        assertTrue(first.ranDedupe)
-        assertFalse(first.reusedLocal)
-        assertEquals(1, dedupes)
-        assertEquals("rev-1", store.dedupedRevision)
-
-        val second = CatalogBootstrapper(store).prepare(
-            revision = "rev-1",
-            hasChannels = { true },
-            ensureOfficial = { error("official should not rerun") },
-            ensureBundled = { error("bundled should not rerun") },
-            ensureDeduped = { dedupes++ },
-        )
-        assertFalse(second.ranDedupe)
-        assertTrue(second.reusedLocal)
-        assertEquals(1, dedupes)
+        assertEquals(2, dedupes)
+        assertEquals("second", store.dedupedRevision)
     }
 
     @Test fun standaloneDedupeGuardSkipsUnchangedRevisionAndRetriesAfterFailure() = runTest {
@@ -85,39 +58,115 @@ class CatalogBootstrapperTest {
         assertEquals("rev-2", store.dedupedRevision)
     }
 
-    @Test fun changedDirectoryOnlyUpdatesOfficialAndPreservesBundledDecision() = runTest {
-        val store = Store().apply { officialRevision = "old"; bundledChecked = true }
-        var official = 0
-        var bundled = 0
-        val result = CatalogBootstrapper(store).prepare("new", { true }, { official++ }, { bundled++ })
-        assertEquals(1, official)
-        assertEquals(0, bundled)
-        assertTrue(result.updatedOfficial)
+    @Test fun upgradeCleansMixedAndEmptyRowsAndOnlyTheirDeletedViewingState() = runTest {
+        val bootstrap = FakeSharedPreferences().apply {
+            edit().putString("official_revision", "previous-page-hash")
+                .putString("deduped_revision", "previous-page-hash")
+                .putBoolean("bundled_checked", true)
+                .apply()
+        }
+        val store = SharedPreferencesBootstrapStore(bootstrap)
+        val prefs = FakeSharedPreferences().apply { edit().putBoolean("datastore_migrated", true).apply() }
+        val viewing = AppPreferences({ prefs }, { error("already migrated") })
+        val user = CatalogSource("https://example.invalid/a", mapOf("X-Test" to "test"), false, setOf("local-import"))
+        val hub = CatalogSource("https://example.invalid/b", emptyMap(), false, setOf("hub-subscription"))
+        val flagged = CatalogSource("https://example.invalid/page", emptyMap(), true)
+        val page = CatalogSource("https://www.gdtv.cn/tvChannelDetail/43", emptyMap(), false)
+        fun row(id: String, position: Int, vararg sources: CatalogSource) = ChannelEntity(
+            id, position, "CCTV1", "CCTV-1", "Group", "logo", CatalogSourceCodec.encode(sources.toList()), "cctv-1",
+        )
+        val mixed = row("mixed", 7, user, flagged, page, hub)
+        val deleted = row("deleted", 4, flagged)
+        val native = row("untouched", 10, hub)
+        var rows = listOf(deleted, mixed, row("unmarked", 8, page), row("empty", 9), native)
+        rows.forEach {
+            viewing.recordRecentChannel(it.id)
+            viewing.setFavoriteChannel(it.id, true)
+        }
+        viewing.saveLastChannel(deleted)
+        var reads = 0
+        suspend fun prepare() = CatalogBootstrapper(store).prepare(
+            revision = "identity-policy-3",
+            hasChannels = { rows.isNotEmpty() },
+            scrub = { beforeDelete ->
+                val snapshot = CatalogSnapshot(rows, { reads++; it }, { it })
+                val changes = RetiredOfficialWebCleanup.changes(snapshot)
+                val ids = changes.removedIds.toSet()
+                assertEquals(setOf("unmarked", "empty", "deleted"), ids)
+                assertEquals(listOf("mixed"), changes.changed.map { it.id })
+                beforeDelete(ids)
+                rows = changes.saved.values.toList()
+                ScrubResult(ids)
+            },
+            removeViewingState = viewing::removeChannels,
+            ensureBundled = { error("already checked") },
+            ensureDeduped = { error("identities must not merge") },
+        )
+        assertTrue(prepare().scrubbed)
+        assertFalse(bootstrap.contains("official_revision"))
+        assertEquals("identity-policy-3", store.dedupedRevision)
+        assertEquals(listOf(row("mixed", 7, user, hub), native), rows)
+        assertSame(native, rows.last())
+        assertNull(viewing.lastChannelId())
+        assertNull(viewing.resolveLastChannel(rows))
+        assertEquals(listOf("mixed", "untouched"), viewing.favoriteChannelIds())
+        assertEquals(listOf("untouched", "mixed"), viewing.recentChannelIds())
+        viewing.saveLastChannel(mixed)
+        viewing.removeChannels(setOf("deleted"))
+        assertEquals("mixed", viewing.lastChannelId())
+        assertTrue(prepare().reusedLocal)
+        assertEquals(5, reads)
+        val again = RetiredOfficialWebCleanup.changes(CatalogSnapshot(rows, { it }, { error("unchanged") }))
+        assertTrue(again.changed.isEmpty())
+        assertTrue(again.removedIds.isEmpty())
     }
 
-    @Test fun failedPreparationDoesNotPersistSuccessAndNextLaunchRetries() = runTest {
+    @Test fun interruptedViewingStateCleanupReplaysRemovedIdsAfterDatabaseCommit() = runTest {
         val store = Store()
-        var threw = false
-        try { CatalogBootstrapper(store).prepare("v1", { false }, { error("storage") }, {}) }
-        catch (_: IllegalStateException) { threw = true }
-        assertTrue(threw)
-        assertNull(store.officialRevision)
+        var committed = false
+        var attempts = 0
+        suspend fun prepare() = CatalogBootstrapper(store).prepare(
+            revision = "v1",
+            hasChannels = { false },
+            scrub = { beforeDelete ->
+                val ids = if (committed) emptySet() else setOf("removed")
+                if (ids.isNotEmpty()) beforeDelete(ids)
+                committed = true
+                ScrubResult(ids)
+            },
+            removeViewingState = { ids ->
+                assertEquals(setOf("removed"), ids)
+                if (++attempts == 1) error("preferences unavailable")
+            },
+            ensureBundled = {},
+        )
+        assertTrue(runCatching { prepare() }.isFailure)
+        assertNull(store.retiredOfficialScrubRevision)
+        assertEquals(setOf("removed"), store.pendingRemovedChannelIds)
         assertFalse(store.bundledChecked)
-        assertFalse(CatalogBootstrapper(store).prepare("v1", { false }, {}, {}).reusedLocal)
+        assertTrue(prepare().scrubbed)
+        assertTrue(store.pendingRemovedChannelIds.isEmpty())
+        assertFalse(prepare().scrubbed)
+        assertEquals(2, attempts)
     }
 
-    @Test fun missingDatabaseIsRecoveredEvenWithSavedMarkers() = runTest {
-        val store = Store().apply { officialRevision = "v1"; bundledChecked = true }
+    @Test fun failedScrubDoesNotMarkSuccessOrRunLaterSteps() = runTest {
+        val store = Store()
+        val result = runCatching {
+            CatalogBootstrapper(store).prepare("v1", { true }, { error("storage") }, {}, {})
+        }
+        assertTrue(result.isFailure)
+        assertNull(store.retiredOfficialScrubRevision)
+        assertFalse(store.bundledChecked)
+    }
+
+    @Test fun missingDatabaseStillRechecksBundledPlaylistWithoutRepeatingScrub() = runTest {
+        val store = Store().apply {
+            retiredOfficialScrubRevision = RetiredOfficialWebCleanup.REVISION
+            bundledChecked = true
+        }
         var writes = 0
-        CatalogBootstrapper(store).prepare("v1", { false }, { writes++ }, { writes++ })
-        assertEquals(2, writes)
-    }
-
-    @Test fun officialRevisionChangesWhenInstallPolicyChanges() {
-        val pages = OfficialWebChannelCatalog.pages
-        val current = officialCatalogRevisionDefinition(pages, OfficialWebChannelCatalog::isInstalled)
-        val noInstalledPages = officialCatalogRevisionDefinition(pages) { false }
-
-        assertNotEquals(current, noInstalledPages)
+        CatalogBootstrapper(store).prepare("v1", { false }, { error("already scrubbed") }, {}, { writes++ })
+        assertEquals(1, writes)
     }
 }

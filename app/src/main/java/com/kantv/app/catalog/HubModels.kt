@@ -192,10 +192,9 @@ object HubCaps {
     const val HLS_AES128 = "hls-aes128"
     const val FLV = "flv"
     const val DASH_CLEARKEY = "dash-clearkey"
-    const val WEB_EMBED = "web-embed"
 
     /** 客户端声明的能力集合（顺序固定，便于断言与日志比对）。 */
-    val declared: List<String> = listOf(HLS_TS, HLS_AES128, FLV, DASH_CLEARKEY, WEB_EMBED)
+    val declared: List<String> = listOf(HLS_TS, HLS_AES128, FLV, DASH_CLEARKEY)
 
     val declaredCsv: String get() = declared.joinToString(",")
 

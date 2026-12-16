@@ -10,13 +10,6 @@ class PlaybackCoordinator(
     private val onFirstFrame: (channelId: String) -> Unit,
     private val onTracksChanged: () -> Unit = {},
     private val onDiagnosticFactsChanged: () -> Unit = {},
-    private val onOfficialWeb: (RouteSession, PlaybackRoute.OfficialWeb) -> Unit = { _, _ -> },
-    private val onBlocked: (RouteSession, PlaybackRoute.Blocked) -> Unit = { _, _ -> },
-    /**
-     * 契约 §3：`routes` 全部失败后，依次尝试 ① 服务端 fallback ② 本地官网内嵌目录。
-     * 返回 null 表示没有可用的兜底路线（继续既有的恢复/冷却逻辑）。
-     */
-    private val hubFallbackRoute: (channelId: String) -> PlaybackRoute.OfficialWeb? = { null },
     /** Native Media3 candidate facts for the existing diagnostics journal. */
     private val onDiagnostic: (PlaybackDiagnosticFact) -> Unit = {},
     /**
@@ -53,7 +46,6 @@ class PlaybackCoordinator(
     )
 
     private var nextSessionId = 1L
-    private var nextRouteGeneration = 1L
     private var selectionGeneration = 0L
     private var engine: PlaybackEngine? = null
     private var activeRouteSession: RouteSession? = null
@@ -77,19 +69,14 @@ class PlaybackCoordinator(
      */
     fun updateCandidates(requests: List<PlaybackRequest>): Boolean {
         val session = activeRouteSession ?: return false
-        val currentNative = session.route as? PlaybackRoute.Native ?: return false
         if (released || requests.isEmpty() || requests.any { it.channelId != activeChannelId }) return false
-        // 目录还包括官网兜底，刷新也要经过与首次选择相同的路由隔离。
-        val fresh = PlaybackRouteClassifier.classify(requests) as? PlaybackRoute.Native ?: return false
         val playing = activeRequests.getOrNull(activeSourceIndex) ?: return false
         val merged = buildList {
             add(playing)
-            fresh.requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
+            requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
         }
-        if (fresh.fallbackOfficialWeb == currentNative.fallbackOfficialWeb &&
-            merged.map { it.uri } == activeRequests.map { it.uri }
-        ) return false
-        activeRouteSession = session.copy(route = fresh.copy(requests = merged))
+        if (merged.map { it.uri } == activeRequests.map { it.uri }) return false
+        activeRouteSession = session.copy(route = session.route.copy(requests = merged))
         activeRequests = merged
         activeSourceIndex = 0
         return true
@@ -147,12 +134,12 @@ class PlaybackCoordinator(
 
     /** Selects one route in catalogue order. */
     fun select(requests: List<PlaybackRequest>) {
-        selectRoute(PlaybackRouteClassifier.classify(requests))
+        selectRoute(PlaybackRoute(requests.first().channelId, requests))
     }
 
     /** Manual source pick: the user's choice is respected and health history never reorders it. */
     fun selectManualSource(request: PlaybackRequest) {
-        selectRoute(PlaybackRouteClassifier.classify(listOf(request)))
+        select(request)
     }
 
     /** Invalidates slow catalogue selection work and tears down the old route immediately. */
@@ -172,15 +159,17 @@ class PlaybackCoordinator(
         return activateRoute(route)
     }
 
-    fun selectRequests(token: RouteSelectionToken, requests: List<PlaybackRequest>): RouteSession? =
-        selectRoute(token, PlaybackRouteClassifier.classify(requests, token.channelId))
+    fun selectRequests(token: RouteSelectionToken, requests: List<PlaybackRequest>): RouteSession? {
+        if (!isSelectionPending(token) || requests.isEmpty()) return null
+        return selectRoute(token, PlaybackRoute(requests.first().channelId, requests))
+    }
 
     /**
      * Manual source pick inside an existing selection: the user's candidate is the only one tried
      * first, and candidate health is not allowed to reorder it.
      */
     fun selectManualSource(token: RouteSelectionToken, request: PlaybackRequest): RouteSession? {
-        return selectRoute(token, PlaybackRouteClassifier.classify(listOf(request), token.channelId))
+        return selectRequests(token, listOf(request))
     }
 
     fun selectRoute(route: PlaybackRoute): RouteSession {
@@ -193,38 +182,20 @@ class PlaybackCoordinator(
     /** Read-only gate for native diagnostic producers; retained snapshots alone are not route identity. */
     fun acceptsNativeDiagnostics(sessionId: Long): Boolean {
         val active = activeRouteSession ?: return false
-        return active.route is PlaybackRoute.Native && active.sessionId == sessionId &&
+        return active.sessionId == sessionId &&
             activeSessionId == sessionId
     }
 
-    fun acceptsOfficialWebResult(sessionId: Long, routeGeneration: Long): Boolean {
-        val active = activeRouteSession ?: return false
-        return active.route is PlaybackRoute.OfficialWeb &&
-            active.sessionId == sessionId && active.routeGeneration == routeGeneration
-    }
-
     private fun activateRoute(route: PlaybackRoute): RouteSession {
-        val routeSession = RouteSession(nextSessionId++, nextRouteGeneration++, route)
+        val routeSession = RouteSession(nextSessionId++, route)
         activeRouteSession = routeSession
         activeSessionId = routeSession.sessionId
         activeChannelId = route.channelId
-        when (route) {
-            is PlaybackRoute.Native -> activateNative(route)
-            is PlaybackRoute.OfficialWeb -> {
-                // 官网路由不经过播放器:硬停止引擎,避免旧流在网页后面继续出声。
-                engine?.stop()
-                onOfficialWeb(routeSession, route)
-            }
-            is PlaybackRoute.Blocked -> {
-                engine?.stop()
-                onStateChanged(PlaybackUiState.Idle)
-                onBlocked(routeSession, route)
-            }
-        }
+        activateNative(route)
         return routeSession
     }
 
-    private fun activateNative(route: PlaybackRoute.Native) {
+    private fun activateNative(route: PlaybackRoute) {
         scheduler.cancelAll()
         cooldownDueMs = null
         cooldownAttempt = 0
@@ -272,7 +243,7 @@ class PlaybackCoordinator(
     }
 
     fun pause() {
-        if (activeRouteSession?.route !is PlaybackRoute.Native) return
+        if (activeRouteSession == null) return
         paused = true
         recoveryGeneration++
         bufferingGeneration++
@@ -287,7 +258,7 @@ class PlaybackCoordinator(
     }
 
     fun resume() {
-        if (activeRouteSession?.route !is PlaybackRoute.Native) return
+        if (activeRouteSession == null) return
         paused = false
         // A resume starts a new source epoch: intervals opened before it can never be extended.
         sourceGeneration++
@@ -376,8 +347,7 @@ class PlaybackCoordinator(
         frameProgressGeneration++
         stablePlaybackGeneration++
         val oldEngine = engine
-        // 换台(notifyIdle=false)走软停止:会话身份复位、预检中止,但解码器/渲染链保持热备,
-        // 新源起播时直接复用;若下一路由是官网页或 Blocked,由 activateRoute 对应分支补硬停止。
+        // 换台(notifyIdle=false)走软停止:会话身份复位、预检中止,但解码器/渲染链保持热备。
         // 真实停止(后台/退出/释放)才走 stop()。
         if (notifyIdle) oldEngine?.stop() else oldEngine?.stopForSelectionChange()
         if (notifyIdle) onStateChanged(PlaybackUiState.Idle)
@@ -403,7 +373,8 @@ class PlaybackCoordinator(
         val observedSessionId = activeSessionId
         val observedSourceGeneration = sourceGeneration
         observeHealth(event)
-        if (activeSessionId != observedSessionId || sourceGeneration != observedSourceGeneration) return
+        // The last native source may have entered cooldown while processing this very event.
+        if (activeSessionId != observedSessionId || sourceGeneration != observedSourceGeneration || cooldownDueMs != null) return
         when (event) {
             is PlaybackEvent.Loading -> {
                 onStateChanged(
@@ -520,24 +491,9 @@ class PlaybackCoordinator(
     }
 
     private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
-        if (activeSourceIndex >= activeRequests.lastIndex) return activateHubFallback(failureKind)
+        if (activeSourceIndex >= activeRequests.lastIndex) return false
         activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
         switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
-        return true
-    }
-
-    /**
-     * 契约 §3 的兜底接管。成功时把路线换成官网内嵌（WebView 容器），并抑制通用失败界面。
-     * 只在 Native 路线、且所有线路都已尝试过之后调用。
-     */
-    private fun activateHubFallback(failureKind: PlaybackErrorKind): Boolean {
-        val nativeRoute = activeRouteSession?.route as? PlaybackRoute.Native ?: return false
-        val route = hubFallbackRoute(nativeRoute.channelId) ?: nativeRoute.fallbackOfficialWeb ?: return false
-        activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
-        scheduler.cancelAll()
-        recoveryGeneration++
-        terminalFailure = false
-        activateRoute(route)
         return true
     }
 

@@ -29,12 +29,6 @@
         <receiver
             android:name=".update.LanUpdateInstallResultReceiver"
             android:exported="false" />
-        <!-- OfficialWebLiveActivity 已于 2026-09-15 移除；此处不再声明（lint MissingClass）。 -->
-        <activity
-            android:name=".GeckoMirrorLiveActivity"
-            android:exported="false"
-            android:screenOrientation="landscape"
-            tools:ignore="DiscouragedApi" />
         <activity
             android:name=".diagnostics.DiagnosticSettingsActivity"
             android:exported="false"

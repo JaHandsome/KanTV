@@ -46,7 +46,7 @@ class StallDetector(
         reported.clear()
     }
 
-    fun sample(sample: OfficialWebDiagnosticSample): DiagnosticReportReason? {
+    fun sample(sample: DiagnosticSample): DiagnosticReportReason? {
         if (!active || sample.sessionId != sessionId || sample.elapsedMs < lastElapsedMs) return null
         val values = sample.values
         val previousValues = lastValues
@@ -61,11 +61,7 @@ class StallDetector(
             lastProgressActiveMs = activeElapsedMs
         }
         val wasEligible = eligible()
-        val probeValid = values.measurement.probeObservationStatus in setOf("NOT_APPLICABLE", "VALID")
-        // Initial media.paused/ready0 is normal startup and must retain the 30-second guard.
-        val mediaPausedAfterPlayback = firstFrameSeen && values.paused &&
-            values.measurement.probeObservationStatus != "NOT_APPLICABLE"
-        sampleSuppressed = (!probeValid && firstFrameSeen) || mediaPausedAfterPlayback ||
+        sampleSuppressed =
             !sample.observationEnabled || sample.userPaused ||
             sample.menuVisible || sample.appInBackground
         val isEligible = eligible()
@@ -74,12 +70,6 @@ class StallDetector(
         lastValues = values
         if (!isEligible) return null
         if (!wasEligible) resetWaitingBaseline()
-        // No fresh sample proves neither a first frame nor health. Preserve the startup wait
-        // report with its INSUFFICIENT status; after playback, collection gaps suppress stalls.
-        if (!probeValid) return DiagnosticReportReason.NO_FIRST_FRAME_30S.takeIf {
-            !firstFrameSeen && activeElapsedMs - noFirstFrameBaselineActiveMs >= noFirstFrameMs && reported.add(it)
-        }
-
         val hasDimensions = values.width > 0 && values.height > 0
         val frameCount = when {
             values.presentedFrames >= 0 -> values.presentedFrames
@@ -104,9 +94,7 @@ class StallDetector(
             lastFrameCount = frameCount
         }
         var timeProgressed = false
-        val clockUsable = values.measurement.probeObservationStatus == "NOT_APPLICABLE" ||
-            (values.readyState >= 2 && !values.paused)
-        if (frameCount == null && hasDimensions && values.timeMs >= 0 && clockUsable) {
+        if (frameCount == null && hasDimensions && values.timeMs >= 0) {
             timeProgressed = values.timeMs > 0 &&
                 (lastTimeMs < 0 || values.timeMs - lastTimeMs >= 50)
             lastTimeMs = values.timeMs

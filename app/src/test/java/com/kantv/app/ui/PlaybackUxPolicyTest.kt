@@ -4,11 +4,9 @@ import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.playback.DrmRequest
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackRequest
-import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.RouteSourceKind
-import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -78,7 +76,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -88,18 +85,16 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Loading("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
-        // Explicit source switch, failed/idle state, closed web player, or different channel must start/restart.
+        // Explicit source switch, failed/idle state, or different channel must start/restart.
         assertFalse(
             PlaybackUxPolicy.shouldDismissInsteadOfRestart(
                 requestedChannelId = "c1",
                 hasManualSource = true,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -109,17 +104,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Failed("c1", PlaybackErrorKind.OFFLINE),
-                webPlayerClosed = false,
-                hasActiveSession = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = true,
                 hasActiveSession = true,
             ),
         )
@@ -129,7 +113,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -206,7 +189,7 @@ class PlaybackUxPolicyTest {
     }
 
     @Test fun resumePostStopRecoversInterruptedFallbackOrFailureStatusCleanly() {
-        // Interrupted during onBlocked fallback delay (currentPlaybackState == Idle)
+        // Interrupted during empty-source fallback delay (currentPlaybackState == Idle)
         assertEquals(
             PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
             PlaybackUxPolicy.decideResumePostStopAction(
@@ -315,11 +298,6 @@ class PlaybackUxPolicyTest {
             hadRecovery = false,
         )
         assertEquals(PlaybackUxPolicy.NativeStatusDisplay.Hidden, cleanReady)
-
-        assertEquals(
-            "这个频道暂时无法播放",
-            PlaybackUxPolicy.sanitizeBlockedMessage(PlaybackRouteClassifier.EMPTY_ROUTE_MESSAGE),
-        )
     }
 
     // ---- Rapid-zap debouncer + 2.5s fullscreen channel OSD ----
@@ -359,7 +337,7 @@ class PlaybackUxPolicyTest {
                 state = terminalFailed,
             ),
         )
-        // Overlay opened during 1.2s onBlocked delay (state == Idle) -> returning to fullscreen resumes fallback
+        // Overlay opened during 1.2s empty-source delay (state == Idle) -> returning to fullscreen resumes fallback
         assertEquals(
             PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
             PlaybackUxPolicy.decideFullscreenReturnAction(
@@ -407,44 +385,27 @@ class PlaybackUxPolicyTest {
     // ---- Finding 2: Refuse self-fallback by channel ID or equivalent identity ----
 
     @Test fun fallbackResolutionRefusesSelfIdAndEquivalentChannelIdentity() {
-        val officialCctv1 = ChannelEntity("official:cctv1", 0, "CCTV1", "CCTV-1 综合", "央视", null, "", "cctv-1")
+        val localCctv1 = ChannelEntity("local:cctv1", 0, "CCTV1", "CCTV-1 综合", "央视", null, "", "cctv-1")
         val hubCctv1 = ChannelEntity("hub:cctv1", 1, "CCTV1", "CCTV-1", "央视", null, "", "cctv-1")
         val cctv2 = ChannelEntity("hub:cctv2", 2, "CCTV2", "CCTV-2 财经", "央视", null, "", "cctv-2")
-        val catalog = listOf(officialCctv1, hubCctv1, cctv2)
+        val catalog = listOf(localCctv1, hubCctv1, cctv2)
 
         // Distinct channel is allowed
         assertEquals(
-            "hub:cctv2",
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "hub:cctv2", catalog),
-        )
-        assertEquals(
             cctv2,
-            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv2", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv2", "local:cctv1", localCctv1, catalog),
         )
         // Exact same ID is refused
         assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "official:cctv1", catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveFallbackChannel("official:cctv1", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("local:cctv1", "local:cctv1", localCctv1, catalog),
         )
         // Different row ID representing the same canonical channel identity is refused
         assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "hub:cctv1", catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv1", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv1", "local:cctv1", localCctv1, catalog),
         )
         assertEquals(
             PlaybackUxPolicy.TerminalFallback.OpenBrowse,
-            PlaybackUxPolicy.decideTerminalFallback("official:cctv1", officialCctv1, "hub:cctv1", catalog),
-        )
-        // Consumed (null) or missing previous channel returns null / OpenBrowse
-        assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, null, catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "deleted", catalog),
+            PlaybackUxPolicy.decideTerminalFallback("local:cctv1", localCctv1, "hub:cctv1", catalog),
         )
     }
 
@@ -523,7 +484,6 @@ class PlaybackUxPolicyTest {
         val hubA = PlaybackRequest("c1", "https://secret.example/a?token=old", hubRoute = "hls-ts", hubUrlKey = "key-a")
         val hubB = PlaybackRequest("c1", "https://secret.example/b?token=1", hubRoute = "flv", hubUrlKey = "key-b")
         val custom = PlaybackRequest("c1", "https://custom.example/stream.m3u8", routeSourceKind = RouteSourceKind.M3U)
-        val official = PlaybackRequest("c1", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
 
         val pickedB = ManualSourceSelection.from(hubB)
         // Must never carry raw URLs or tokens in the identity object
@@ -538,13 +498,6 @@ class PlaybackUxPolicyTest {
         val pickedA = ManualSourceSelection.from(hubA)
         val rotatedA = hubA.copy(uri = "https://secret.example/a?token=fresh")
         assertEquals(rotatedA, pickedA.resolveIn(listOf(hubB, rotatedA)))
-
-        // Official web route resolves even across equivalent canonical/raw forms
-        val pickedOfficial = ManualSourceSelection.from(official)
-        val canonicalOfficialUrl = requireNotNull(SupportedWebLivePage.from(official.uri)).url
-        assertTrue(official.uri != canonicalOfficialUrl)
-        val canonicalOfficial = PlaybackRequest("c1", canonicalOfficialUrl)
-        assertEquals(canonicalOfficial, pickedOfficial.resolveIn(listOf(hubA, canonicalOfficial)))
 
         // Custom M3U source resolves by URI hash + kind
         val pickedCustom = ManualSourceSelection.from(custom)

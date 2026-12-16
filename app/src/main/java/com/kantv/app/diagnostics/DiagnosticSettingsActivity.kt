@@ -37,7 +37,7 @@ class DiagnosticSettingsActivity : Activity() {
             }
         })
         Thread {
-            val count = OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size
+            val count = DiagnosticsRecorder.pendingReports(applicationContext).size
             val health = DiagnosticLedgerHealth.read(applicationContext, count)
             runOnUiThread { if (!isFinishing) status.text =
                 "${DiagnosticLedgerHealth.summary(health)}\n${prefs.getString("status", "尚未配置上传")}" }

@@ -37,17 +37,4 @@ class PlaybackMenuOverlayTest {
         menu.select(MenuItem.CANCEL)
         assertEquals(listOf("dismiss"), actions)
     }
-
-    @Test fun loginBlockedWebPageMenuExposesChannelSwitchEscapeBeforeManageAndExit() {
-        val loginMenu = PlaybackMenuState(
-            manage = { actions += "manage" },
-            exit = { actions += "exit" },
-            dismiss = { actions += "dismiss" },
-            switchChannel = { actions += "channels" },
-        )
-        assertEquals(listOf("切换频道", "管理", "退出看电视"), loginMenu.items.map { it.label })
-        loginMenu.select(MenuItem.CHANNELS)
-        assertEquals(listOf("channels"), actions)
-        assertFalse(loginMenu.confirming)
-    }
 }

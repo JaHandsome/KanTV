@@ -81,8 +81,7 @@ android {
 
     defaultConfig {
         applicationId = "com.kantv.app"
-        // GeckoView 146（镜像模式的解密宿主）要求最低 API 26；两台目标真机
-        // （TCL Q10M Pro / 极光盒子 5X）均为 Android 11+，2026-09-13 确认无更低设备。
+        // 保持现有 Android TV 设备的最低系统版本。
         minSdk = 26
         targetSdk = 36
         ndk { abiFilters += targetAbi }
@@ -176,10 +175,6 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-    // GeckoView 主依赖（2026-09-13）：央视系镜像模式的解密宿主。TCL 系统 WebView 83
-    // 承载官方直播页长期卡加载且不可升级（系统组件），Gecko 内核随 APK 分发。
-    // 代价：arm64 APK 体积实测 +126~161MB；minSdk 相应抬到 26（见 defaultConfig 注释）。
-    implementation("org.mozilla.geckoview:geckoview:146.0.20251217121356")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.recyclerview:recyclerview:1.3.0")

@@ -17,7 +17,7 @@ class DiagnosticSchemaV4Test {
     }
 
     @Test
-    fun actualSerializerEmitsExactCurrentV12SampleContract() {
+    fun actualSerializerEmitsExactCurrentV22SampleContract() {
         val fields = DiagnosticLogEntry(
             DiagnosticEntryKind.SAMPLE,
             1,
@@ -188,7 +188,30 @@ class DiagnosticSchemaV4Test {
         )
 
         assertEquals(22, DIAGNOSTIC_SCHEMA_VERSION)
-        val currentExpected = expected + GeckoObserverDiagnosticEvidence().toFields().keys + "visualSampleBlockedReason"
+        val currentExpected = expected + setOf(
+            "geckoAudioQueryJsTickCount",
+            "geckoAudioQueryMaxJsTickGapMs",
+            "geckoAudioRecoveryCount",
+            "geckoAudioRetryRemainingMs",
+            "geckoAudioFirstFaultSeq",
+            "geckoAudioFirstFaultEpoch",
+            "geckoAudioFirstFaultNode",
+            "geckoAudioFirstFaultStartMs",
+            "geckoAudioFirstFaultSyncCallMs",
+            "geckoAudioFirstFaultReactionElapsedMs",
+            "geckoAudioFirstFaultTimeoutLateMs",
+            "geckoAudioFirstFaultJsTickCount",
+            "geckoAudioFirstFaultMaxJsTickGapMs",
+            "geckoCaptureSequence",
+            "geckoCaptureApiCallMs",
+            "geckoCaptureIssueToListenerMs",
+            "geckoCaptureClassifyMs",
+            "geckoCapturePostLagMs",
+            "geckoBridgePostLagMs",
+            "geckoAudioFirstFaultState",
+            "geckoAudioFirstFaultDisposition",
+            "geckoAudioFirstFaultClockStatus",
+        ) + "visualSampleBlockedReason"
         assertEquals(currentExpected, fields.keys)
         assertEquals(currentExpected + setOf(
             "schemaVersion", "reportId", "reason", "capturedAtMs", "appVersionName", "appVersionCode",
@@ -204,82 +227,9 @@ class DiagnosticSchemaV4Test {
             assertFalse(forbidden, serialized.contains(forbidden))
         }
 
-        val webFields = DiagnosticLogEntry(
-            DiagnosticEntryKind.SAMPLE,
-            2,
-            DiagnosticPlaybackValues(
-                nodeCount = 2,
-                nodeGeneration = 3,
-                webRuntimeGeneration = 4,
-                webState = "NODE_REPLACED",
-                webRecoveryStage = "MONITORING",
-                mirrorWorkerSwitches = 5,
-                mirrorInstanceSwitches = 6,
-                mirrorAcceptedFragments = 7,
-                mirrorRejectedFragments = 8,
-                mirrorWatchdogRebuilds = 9,
-                mirrorWatchdogReason = "ACCEPTED_FRAGMENT_STALL",
-                routeGeneration = 10,
-                mirrorStage = "INPUT_WITHOUT_OUTPUT_PROGRESS",
-                mirrorNavigationState = "FINISHED",
-                mirrorExtensionState = "READY",
-                mirrorBridgeReady = true,
-                mirrorHookRequested = true,
-                mirrorServerStarts = 2,
-                mirrorVideoInitCount = 11,
-                mirrorAudioInitCount = 12,
-                mirrorAcceptedVideoFragments = 13,
-                mirrorAcceptedAudioFragments = 14,
-                mirrorRejectedVideoFragments = 15,
-                mirrorRejectedAudioFragments = 16,
-                mirrorFirstVideoInitElapsedMs = 17,
-                mirrorFirstAudioInitElapsedMs = 18,
-                mirrorFirstAcceptedFragmentElapsedMs = 19,
-                mirrorPlayerCreated = true,
-                mirrorFirstFrameRendered = true,
-                mirrorOutputUpdates = 20,
-                geckoPlaybackStrategy = "NATIVE_PAGE",
-                geckoPresentationMode = "AUTO_THEN_FIT",
-                geckoFullscreenRequestCount = 1,
-                geckoFullscreenRequestAccepted = false,
-                geckoFullscreenActive = false,
-                geckoFullscreenEnterCount = 0,
-                geckoFullscreenExitCount = 0,
-                geckoCssFitApplied = true,
-                geckoPresentationRebindCount = 2,
-                geckoPresentationTargetWidth = 1920,
-                geckoPresentationTargetHeight = 1080,
-                geckoPresentationViewportWidth = 1920,
-                geckoPresentationViewportHeight = 1080,
-                geckoPresentationCoveragePermille = 1000,
-                labelFound = true,
-                labelClicked = true,
-            ),
-        ).toSerializableFields()
-        assertEquals(2, webFields["nodeCount"])
-        assertEquals(3L, webFields["nodeGeneration"])
-        assertEquals(4L, webFields["webRuntimeGeneration"])
-        assertEquals("NODE_REPLACED", webFields["webState"])
-        assertEquals("MONITORING", webFields["webRecoveryStage"])
-        assertEquals(5L, webFields["mirrorWorkerSwitches"])
-        assertEquals(6L, webFields["mirrorInstanceSwitches"])
-        assertEquals(7L, webFields["mirrorAcceptedFragments"])
-        assertEquals(8L, webFields["mirrorRejectedFragments"])
-        assertEquals(9L, webFields["mirrorWatchdogRebuilds"])
-        assertEquals("ACCEPTED_FRAGMENT_STALL", webFields["mirrorWatchdogReason"])
-        assertEquals(10L, webFields["routeGeneration"])
-        assertEquals("INPUT_WITHOUT_OUTPUT_PROGRESS", webFields["mirrorStage"])
-        assertEquals(11L, webFields["mirrorVideoInitCount"])
-        assertEquals(14L, webFields["mirrorAcceptedAudioFragments"])
-        assertEquals(20L, webFields["mirrorOutputUpdates"])
-        assertEquals("NATIVE_PAGE", webFields["geckoPlaybackStrategy"])
-        assertEquals("AUTO_THEN_FIT", webFields["geckoPresentationMode"])
-        assertEquals(1L, webFields["geckoFullscreenRequestCount"])
-        assertEquals(true, webFields["geckoCssFitApplied"])
-        assertEquals(2L, webFields["geckoPresentationRebindCount"])
-        assertEquals(1000, webFields["geckoPresentationCoveragePermille"])
-        assertEquals(true, webFields["labelFound"])
-        assertEquals(true, webFields["labelClicked"])
+        assertEquals("NOT_APPLICABLE", fields["geckoAudioClockStatus"])
+        assertEquals(-1L, fields["geckoAudioClockUs"])
+        assertEquals(false, fields["mirrorPlayerCreated"])
         assertThrows(IllegalArgumentException::class.java) {
             DiagnosticPlaybackValues(sourceHash = "https://private.example/live")
         }
@@ -289,62 +239,6 @@ class DiagnosticSchemaV4Test {
         assertThrows(IllegalArgumentException::class.java) {
             DiagnosticPlaybackValues(prefetchOutcome = "MAYBE")
         }
-        assertThrows(IllegalArgumentException::class.java) {
-            DiagnosticPlaybackValues(webState = "MAYBE_DRM")
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DiagnosticPlaybackValues(mirrorStage = "https://private.example/live")
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DiagnosticPlaybackValues(geckoPlaybackStrategy = "free text")
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DiagnosticPlaybackValues(geckoPresentationMode = "free text")
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DiagnosticPlaybackValues(geckoPresentationCoveragePermille = 1001)
-        }
-    }
-
-    @Test
-    fun serverTimingKeepsOriginalBaselineAcrossGeckoReload() {
-        val diagnosticStart = 1_000L
-        val serverStart = 1_010L
-        val geckoReloadAt = 61_000L
-
-        assertEquals(62_010L, mirrorServerRelativeElapsedMs(
-            serverStartedAtMs = serverStart,
-            diagnosticStartedAtMs = diagnosticStart,
-            serverElapsedMs = 62_000L,
-        ))
-        assertEquals(61_000L, geckoReloadAt)
-    }
-
-    @Test
-    fun inputWithoutTextureUpdatesBecomesStructuredOutputStall() {
-        assertFalse(isMirrorOutputStalled(
-            firstFrameAtMs = 1_000L,
-            lastInputProgressAtMs = 16_001L,
-            lastOutputProgressAtMs = 1_000L,
-            nowMs = 15_999L,
-            timeoutMs = 15_000L,
-        ))
-        assertEquals(true, isMirrorOutputStalled(
-            firstFrameAtMs = 1_000L,
-            lastInputProgressAtMs = 16_001L,
-            lastOutputProgressAtMs = 1_000L,
-            nowMs = 16_000L,
-            timeoutMs = 15_000L,
-        ))
-    }
-
-    @Test
-    fun nativePageSamplingOmitsMirrorOutputEvidence() {
-        // MIRROR 保留实际 TextureView 输出作为权威。
-        assertEquals(7L, presentedFramesForMirrorSample(usesMseMirror = true, mirrorOutputUpdates = 7L))
-        assertEquals(0L, presentedFramesForMirrorSample(usesMseMirror = true, mirrorOutputUpdates = 0L))
-        // NATIVE_PAGE 没有镜像输出：必须为 -1，避免用恒 0 覆盖网页 frames。
-        assertEquals(-1L, presentedFramesForMirrorSample(usesMseMirror = false, mirrorOutputUpdates = 0L))
     }
 
     @Test
@@ -352,11 +246,10 @@ class DiagnosticSchemaV4Test {
         val fields = DiagnosticLogEntry(
             DiagnosticEntryKind.PLAYBACK_FAULT,
             3,
-            DiagnosticPlaybackValues(errorCode = 2_004, mirrorStage = "PLAYER_ERROR"),
+            DiagnosticPlaybackValues(errorCode = 2_004),
         ).toSerializableFields()
 
         assertEquals(2_004, fields["errorCode"])
-        assertEquals("PLAYER_ERROR", fields["mirrorStage"])
         assertFalse(fields.keys.any { it.contains("message", ignoreCase = true) ||
             it.contains("cause", ignoreCase = true) })
     }

@@ -6,15 +6,7 @@ import com.kantv.app.catalog.HubClearKey
 import com.kantv.app.catalog.HubRoute
 import com.kantv.app.catalog.HubRouteMedia
 import com.kantv.app.catalog.HubRouteType
-
-/** 契约 §3.1 表格里「期望客户端引擎」的两类落点。 */
-enum class HubEngineTarget {
-    /** Media3（由既有 AdaptivePlaybackEngine 承载）。 */
-    MEDIA3,
-
-    /** 客户端网页内嵌容器（2026-09-15 起由 GeckoView 宿主唯一实现）。 */
-    WEB_EMBED,
-}
+import com.kantv.app.catalog.RetiredOfficialWebCleanup
 
 /**
  * 一条线路的播放计划。纯数据，不含引擎实例：
@@ -26,7 +18,6 @@ enum class HubEngineTarget {
 data class HubRoutePlan(
     val channelId: String,
     val route: HubRouteType,
-    val target: HubEngineTarget,
     val uri: String,
     /** 服务端下发的 url_key；null 表示不可归因。 */
     val urlKey: String?,
@@ -45,15 +36,6 @@ data class HubRoutePlan(
     val attributable: Boolean get() = !urlKey.isNullOrBlank()
 }
 
-/** routes 全部失败后的兜底顺序（契约 §3）。 */
-sealed interface HubFallbackStep {
-    /** ① 服务端下发的 fallback。 */
-    data class ServerFallback(val route: HubRouteType, val rawRoute: String, val uri: String) : HubFallbackStep
-
-    /** ② 客户端本地的官网内嵌目录。 */
-    data class LocalOfficialWeb(val uri: String) : HubFallbackStep
-}
-
 /**
  * route → 引擎的纯函数映射。
  *
@@ -64,7 +46,7 @@ sealed interface HubFallbackStep {
 object HubRouteSelector {
     fun plans(channel: HubChannel, caps: List<String> = HubCaps.declared): List<HubRoutePlan> =
         channel.routes
-            .filter { supports(it.route, caps) && isPlayable(it) }
+            .filter { supports(it.route, caps) && isPlayable(it) && !RetiredOfficialWebCleanup.matches(it.url) }
             // 契约 §3：routes 按 score 降序。服务端已排序，这里再做一次稳定排序作为防御。
             .withIndex()
             .sortedWith(compareByDescending<IndexedValue<com.kantv.app.catalog.HubRoute>> { it.value.score }.thenBy { it.index })
@@ -80,30 +62,11 @@ object HubRouteSelector {
     }
 
     fun supports(route: HubRouteType, caps: List<String>): Boolean =
-        route != HubRouteType.UNKNOWN && route.wireName in caps
-
-    /**
-     * 兜底顺序：服务端 fallback 在前，本地官网目录在后。
-     * [localOfficialPages] 由调用方按频道身份从本地官网目录解析后传入。
-     */
-    fun fallbackSteps(
-        channel: HubChannel,
-        localOfficialPages: List<String> = emptyList(),
-        caps: List<String> = HubCaps.declared,
-    ): List<HubFallbackStep> = buildList {
-        channel.fallback?.let { fallback ->
-            val type = HubRouteType.from(fallback.route)
-            if (type != HubRouteType.UNKNOWN && type.wireName in caps) {
-                add(HubFallbackStep.ServerFallback(type, fallback.route, fallback.url))
-            }
-        }
-        localOfficialPages.filter { it.isNotBlank() }.forEach { add(HubFallbackStep.LocalOfficialWeb(it)) }
-    }
+        route.wireName in HubCaps.declared && route.wireName in caps
 
     private fun plan(channelId: String, route: HubRoute): HubRoutePlan = HubRoutePlan(
         channelId = channelId,
         route = route.route,
-        target = if (route.route == HubRouteType.WEB_EMBED) HubEngineTarget.WEB_EMBED else HubEngineTarget.MEDIA3,
         uri = route.url,
         // 只透传服务端值；不做任何本地兜底计算（F1）。
         urlKey = route.urlKey?.takeIf { it.isNotBlank() },

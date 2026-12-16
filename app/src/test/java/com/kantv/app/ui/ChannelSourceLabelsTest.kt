@@ -5,7 +5,6 @@ import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.catalog.HubSubscriptionStore
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.RouteSourceKind
-import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,7 +15,7 @@ class ChannelSourceLabelsTest {
     @Test
     fun hubBadgeUsesOnlyTheFirstPlayableRoute() {
         val store = HubSubscriptionStore()
-        val registry = HubRouteRegistry(store, localOfficialPages = emptyList())
+        val registry = HubRouteRegistry(store)
         val payload = """
             {"hub_schema":2,"seq":1,"channels":[
               {"channel_id":"news","routes":[
@@ -38,38 +37,18 @@ class ChannelSourceLabelsTest {
         assertNull(badge("unlabelled"))
     }
 
-    @Test fun retainedHubPageGetsTheActiveMarkForItsCanonicalGeckoUrl() {
-        val page = PlaybackRequest("c", "https://www.yangshipin.cn/tv/home#kantv-cctv1", hubRoute = "web-embed")
-        val canonical = requireNotNull(SupportedWebLivePage.from(page.uri)).url
-        assertTrue(page.uri != canonical)
-        val requests = listOf(PlaybackRequest("c", "local"), page)
-        assertEquals(listOf("自定义线路 1", "✓ 央视频"), ChannelSourceLabels.labelsForRequests(requests, canonical))
-    }
-
-    @Test
-    fun officialPageUriGetsProviderNameWithoutAnyTransportDetail() {
-        val uri = "https://www.yicai.com/tv"
-
-        val labels = ChannelSourceLabels.labelsForRequests(listOf(PlaybackRequest("channel", uri)))
-
-        assertEquals(1, labels.size)
-        assertTrue(labels[0].contains("第一财经"))
-        assertFalse(labels[0].contains(uri))
-    }
-
     @Test
     fun importedAddressesAreNumberedInOrderRegardlessOfPosition() {
         val uris = listOf(
             "https://example.com/a/playlist.m3u8",
-            "https://www.yicai.com/tv",
-            "http://192.168.0.1:8000/secret-token/stream",
+            "http://192.168.1.10:8000/secret-token/stream",
         )
 
         val labels = ChannelSourceLabels.labelsForRequests(uris.map { PlaybackRequest("channel", it) })
 
-        assertEquals(3, labels.size)
+        assertEquals(2, labels.size)
         assertEquals("自定义线路 1", labels[0])
-        assertEquals("自定义线路 2", labels[2])
+        assertEquals("自定义线路 2", labels[1])
         // 安全口径：任何标签都不得回显原始地址（含内网地址与 token 参数）。
         labels.forEachIndexed { index, label ->
             assertFalse("label $index leaks uri", label.contains(uris[index]))
@@ -78,23 +57,18 @@ class ChannelSourceLabelsTest {
 
     @Test fun mixedSourcesHaveIndependentCountersAndOnlyTheActiveUriGetsATick() {
         val requests = listOf(
-            PlaybackRequest("c", "https://www.yangshipin.cn/tv/home#kantv-cctv1"),
             PlaybackRequest("c", "a", hubRoute = "hls-ts", mediaLabel = "4K · 50fps"),
             PlaybackRequest("c", "local", mediaLabel = "4K"),
             PlaybackRequest("c", "b", routeSourceKind = RouteSourceKind.HUB, mediaLabel = "1080p"),
             PlaybackRequest("c", "c", hubRoute = "flv"),
-            PlaybackRequest("c", "https://www.gdtv.cn/tvChannelDetail/43"),
-            PlaybackRequest("c", "https://news.tvb.com/tc/live/C"),
-            PlaybackRequest("c", "https://tv.cctv.com/live/cctv1/"),
-            PlaybackRequest("c", "https://www.yicai.com/tv", hubRoute = "web-embed"),
             PlaybackRequest("c", "another"),
         )
         val expected = listOf(
-            "央视频", "线路 1 · 4K · 50fps", "自定义线路 1", "✓ 线路 2 · 1080p", "线路 3",
-            "广东荔枝网", "TVB 官网", "央视官网", "第一财经官网（可能需要登录）", "自定义线路 2",
+            "线路 1 · 4K · 50fps", "自定义线路 1", "✓ 线路 2 · 1080p", "线路 3",
+            "自定义线路 2",
         )
         assertEquals(expected, ChannelSourceLabels.labelsForRequests(requests, "b"))
-        assertEquals("✓ 央视频", ChannelSourceLabels.labelsForRequests(requests, requests.first().uri).first())
+        assertEquals("✓ 线路 1 · 4K · 50fps", ChannelSourceLabels.labelsForRequests(requests, requests.first().uri).first())
         assertEquals("✓ 自定义线路 2", ChannelSourceLabels.labelsForRequests(requests, "another").last())
         assertEquals(emptyList<String>(), ChannelSourceLabels.labelsForRequests(emptyList()))
         expected.forEach { label ->

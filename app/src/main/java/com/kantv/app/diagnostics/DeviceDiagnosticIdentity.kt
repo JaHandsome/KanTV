@@ -9,7 +9,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
-import android.webkit.WebView
 import androidx.core.content.edit
 import java.util.UUID
 
@@ -65,7 +64,6 @@ data class DeviceDiagnosticIdentity(
     val networkMetered: Boolean?,
     val thermalStatus: Int,
     val decoderCapabilities: List<DeviceDecoderCapability>,
-    val webViewVersion: String,
 ) {
     companion object {
         private const val INSTALL_ID = "device_install_id"
@@ -134,9 +132,6 @@ data class DeviceDiagnosticIdentity(
                 networkMetered = networkManager?.isActiveNetworkMetered,
                 thermalStatus = if (Build.VERSION.SDK_INT >= 29) power?.currentThermalStatus ?: -1 else -1,
                 decoderCapabilities = if (!includeDecoderCapabilities) emptyList() else identityReadLanes.full(),
-                webViewVersion = bounded(runCatching {
-                    WebView.getCurrentWebViewPackage()?.versionName
-                }.getOrNull()),
             )
         }
 
@@ -157,7 +152,7 @@ data class DeviceDiagnosticIdentity(
                 totalRamMb = -1, availableRamMb = -1, lowRamDevice = null, lowMemory = null,
                 displayWidth = -1, displayHeight = -1, displayRefreshRate = -1f, displayModeId = -1,
                 displayModes = emptyList(), hdrTypes = emptyList(), networkTransports = emptyList(),
-                networkMetered = null, thermalStatus = -1, decoderCapabilities = emptyList(), webViewVersion = "unknown",
+                networkMetered = null, thermalStatus = -1, decoderCapabilities = emptyList(),
             )
         }
 

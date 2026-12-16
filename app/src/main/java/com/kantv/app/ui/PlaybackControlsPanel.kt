@@ -100,9 +100,6 @@ internal class PlaybackControlsPanel(
         fun isFavorite(channelId: String): Boolean
         fun toggleFavorite(channel: ChannelEntity): Boolean
         fun reportBadSource()
-    }
-
-    interface NativeTracks {
         fun snapshot(): PlaybackDiagnosticSnapshot?
         fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean
     }
@@ -215,7 +212,7 @@ internal class PlaybackControlsPanel(
 
     fun refreshTrackChoices(routesJustLoaded: Boolean = false) {
         val current = channel ?: return
-        val snapshot = (host as? NativeTracks)?.snapshot()?.takeIf { it.channelId == current.id }
+        val snapshot = host.snapshot()?.takeIf { it.channelId == current.id }
         val updated = switchChoices(requests, host.activeUri(), snapshot)
         val preferRoutes = routesJustLoaded && !userMoved && SwitchTab.ROUTES in updated
         val initialLand = routesJustLoaded && !userMoved && !landed && updated.isNotEmpty()
@@ -284,8 +281,7 @@ internal class PlaybackControlsPanel(
                 when (choice) {
                     is SwitchChoice.Route -> loadRoutes(choice.target)
                     is SwitchChoice.Track -> {
-                        val native = host as NativeTracks
-                        if (!native.selectTrack(choice.sessionId, choice.kind, choice.id)) {
+                        if (!host.selectTrack(choice.sessionId, choice.kind, choice.id)) {
                             Toast.makeText(activity, "轨道已更新", Toast.LENGTH_SHORT).show()
                         }
                         refreshTrackChoices()

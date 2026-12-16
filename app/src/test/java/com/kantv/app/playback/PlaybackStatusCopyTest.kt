@@ -83,14 +83,6 @@ class PlaybackStatusCopyTest {
     }
 
     @Test
-    fun runtimeUnavailableGivesNoButtonsAndNamesTheExit() {
-        val line = PlaybackStatusCopy.runtimeUnavailable(channelName = "东方财经")
-        assertTrue(line.headline.contains("东方财经"))
-        assertTrue(line.detail.contains("按返回键"))
-        assertFalse("不得出现「重试按钮」式措辞", line.detail.contains("重试"))
-    }
-
-    @Test
     fun copyNeverLeaksImplementationDetails() {
         val forbidden = listOf("Gecko", "镜像", "内核", "官网", "MSE", "WebView", "DOM")
         val all = buildList {
@@ -99,7 +91,6 @@ class PlaybackStatusCopyTest {
             add(PlaybackStatusCopy.failed("央视5", 3))
             add(PlaybackStatusCopy.fallingBack("广东卫视"))
             add(PlaybackStatusCopy.recovered())
-            add(PlaybackStatusCopy.runtimeUnavailable("央视5"))
         }
         all.forEach { line ->
             forbidden.forEach { word ->

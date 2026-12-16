@@ -17,11 +17,9 @@ import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
-import com.kantv.app.catalog.OfficialWebsiteCatalog
 import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
 import com.kantv.app.diagnostics.DiagnosticSettingsActivity
-import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.update.LanUpdateStatusStore
 
 class SettingsOverlayPanel(
@@ -30,10 +28,9 @@ class SettingsOverlayPanel(
     private val ui: ScreenUi,
     private val host: Host,
 ) {
-    enum class Page { SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED, OFFICIAL_SITES, OFFICIAL_CHANNELS }
+    enum class Page { SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED }
 
     interface Host {
-        val importing: Boolean
         val defaultPlaylistMode: String?
         val channelCount: Int
         val isHubConfigured: Boolean
@@ -43,7 +40,6 @@ class SettingsOverlayPanel(
         fun showStatus(text: String)
         fun importFromUrl(url: String)
         fun chooseFile()
-        fun addOfficialChannels(pages: List<SupportedWebLivePage>)
         fun installUpdate(onProgress: (String) -> Unit)
         fun checkForUpdate(onChecked: () -> Unit = {})
         fun refreshChannelList(onStatus: (String) -> Unit)
@@ -174,12 +170,9 @@ class SettingsOverlayPanel(
         val panel = ui.pagePanel()
         panel.addView(ui.pageTitle("高级管理"))
         message?.let { panel.addView(ui.body(it)) }
-        val official = ui.tvButton("选择官网频道") { showOfficialSites() }
-        official.id = View.generateViewId()
-        panel.addView(official)
         val input = EditText(activity).apply {
             id = View.generateViewId()
-            hint = "输入频道列表或已支持的直播网页地址"
+            hint = "输入频道列表地址"
             setTextColor(ui.textColor)
             setHintTextColor(ui.muted)
             textSize = 20f
@@ -192,11 +185,9 @@ class SettingsOverlayPanel(
         panel.addView(input, LinearLayout.LayoutParams(matchSize, ui.dp(72)).apply { setMargins(0, ui.dp(12), 0, ui.dp(16)) })
         val addAddress = ui.tvButton("添加网络地址") {
             val value = input.text.toString().trim()
-            if (value.isNotEmpty()) host.importFromUrl(value) else host.showStatus("请输入频道列表或直播网页地址")
+            if (value.isNotEmpty()) host.importFromUrl(value) else host.showStatus("请输入频道列表地址")
         }
         addAddress.id = View.generateViewId()
-        official.nextFocusDownId = input.id
-        input.nextFocusUpId = official.id
         input.nextFocusDownId = addAddress.id
         addAddress.nextFocusUpId = input.id
         panel.addView(addAddress)
@@ -216,67 +207,7 @@ class SettingsOverlayPanel(
         }
         panel.addView(ui.tvButton("返回管理") { showSettings() })
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
-        panel.post { official.requestFocus() }
-    }
-
-    fun showOfficialSites() {
-        if (host.importing) return
-        host.open(Page.OFFICIAL_SITES)
-        val panel = ui.pagePanel()
-        panel.addView(ui.pageTitle("选择官网来源"))
-        OfficialWebsiteCatalog.sites.forEach { site ->
-            panel.addView(ui.tvButton("${site.name} · ${site.pages.size} 个已适配频道") { showOfficialChannels(site) })
-        }
-        panel.addView(ui.tvButton("返回高级管理") { showAdvanced() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
-        panel.post { panel.getChildAt(1)?.requestFocus() }
-    }
-
-    fun showOfficialChannels(site: OfficialWebsiteCatalog.Site) {
-        if (host.importing) return
-        host.open(Page.OFFICIAL_CHANNELS)
-        val pages = site.pages
-        val selected = linkedSetOf<String>()
-        val panel = ui.pagePanel()
-        panel.addView(ui.pageTitle("${site.name} · 已适配频道"))
-        val summary = ui.body("已选 0 / ${pages.size}")
-        panel.addView(summary)
-        val rows = mutableListOf<Pair<SupportedWebLivePage, Button>>()
-        val add = ui.tvButton("添加（0）") {
-            if (selected.isEmpty()) host.showStatus("请先选择频道，或使用全选")
-            else host.addOfficialChannels(pages.filter { it.tvgId in selected })
-        }
-        fun updateSelection() {
-            summary.text = "已选 ${selected.size} / ${pages.size}"
-            add.text = "添加（${selected.size}）"
-            rows.forEach { (page, row) -> row.text = "${if (page.tvgId in selected) "☑" else "☐"} ${page.name}" }
-        }
-        val selectAll = ui.tvButton("全选/取消全选") {
-            if (!host.importing) {
-                if (selected.size == pages.size) selected.clear() else selected.addAll(pages.map { it.tvgId })
-                updateSelection()
-            }
-        }
-        val actions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val cancel = ui.tvButton("取消") { if (!host.importing) showOfficialSites() }
-        listOf(selectAll, add, cancel).forEach { button ->
-            actions.addView(button, LinearLayout.LayoutParams(0, ui.dp(66), 1f).apply {
-                setMargins(ui.dp(4), ui.dp(5), ui.dp(4), ui.dp(5))
-            })
-        }
-        panel.addView(actions)
-        pages.forEach { page ->
-            val row = ui.tvButton("☐ ${page.name}") {
-                if (!host.importing) {
-                    if (!selected.add(page.tvgId)) selected.remove(page.tvgId)
-                    updateSelection()
-                }
-            }
-            rows += page to row
-            panel.addView(row)
-        }
-        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
-        panel.post { selectAll.requestFocus() }
+        panel.post { input.requestFocus() }
     }
 
     private companion object {

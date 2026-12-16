@@ -9,7 +9,7 @@ import org.junit.Test
 /**
  * 构建与安装配置的契约：Gradle 签名、Manifest 权限/接收器、ABI 头常量。
  * 只钉构建配置与公共常量，不读 src/main 源码文本——原安装器/客户端/宿主接线的
- * 源码文本断言已随第 1 批重构移除（纯搬移 MainActivity / GeckoMirrorLiveActivity
+ * 源码文本断言已随第 1 批重构移除（纯搬移 MainActivity
  * 会误报红）；ABI 选择与安装包校验的行为由 LanUpdateModelsTest 覆盖。
  */
 class LanUpdateBuildContractTest {

@@ -73,12 +73,12 @@ class PlaybackControlsPanelTest {
         assertEquals(2, choices.values.single().size)
     }
 
-    @Test fun bothHostsUseTheSameStableManualSelectionEvenAfterRoutesChange() {
-        val web = switchChoices(routes, "two", null)
+    @Test fun manualSelectionSurvivesRouteReorderingWithOrWithoutTracks() {
+        val withoutTracks = switchChoices(routes, "two", null)
         val native = switchChoices(routes, "two", empty)
-        assertEquals(web, native)
-        assertEquals(listOf(SwitchTab.ROUTES), web.keys.toList())
-        val choice = web.getValue(SwitchTab.ROUTES).last() as SwitchChoice.Route
+        assertEquals(withoutTracks, native)
+        assertEquals(listOf(SwitchTab.ROUTES), withoutTracks.keys.toList())
+        val choice = withoutTracks.getValue(SwitchTab.ROUTES).last() as SwitchChoice.Route
         assertEquals("✓ 自定义线路 2", choice.label)
         assertEquals(routes.last(), choice.target.resolveIn(routes.reversed()))
         assertNull(choice.target.resolveIn(routes.take(1)))
@@ -119,19 +119,13 @@ class PlaybackControlsPanelTest {
             channelId = "c1",
             uri = "https://example.invalid/custom2.m3u8",
         )
-        val official = com.kantv.app.playback.PlaybackRequest(
-            channelId = "c1",
-            uri = "https://www.gdtv.cn/tvChannelDetail/43",
-        )
 
         val label2 = ChannelSourceLabels.activeLabelForRequest(hubCandidate2, sourceIndex = 2, sourceCount = 3)
         val label3 = ChannelSourceLabels.activeLabelForRequest(hubCandidate3, sourceIndex = 3, sourceCount = 3)
         val custom2 = ChannelSourceLabels.activeLabelForRequest(customCandidate2, sourceIndex = 2, sourceCount = 3)
-        val officialLabel = ChannelSourceLabels.activeLabelForRequest(official, sourceIndex = 2, sourceCount = 3)
 
         assertEquals("线路 2 / 3 · 1080p · 50fps", label2)
         assertEquals("线路 3 / 3", label3)
         assertEquals("自定义线路 2 / 3", custom2)
-        assertEquals("广东荔枝网", officialLabel)
     }
 }

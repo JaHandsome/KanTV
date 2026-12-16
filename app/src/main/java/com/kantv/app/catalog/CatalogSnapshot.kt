@@ -1,6 +1,5 @@
 package com.kantv.app.catalog
 
-import com.kantv.app.playback.OfficialWebChannelCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -50,8 +49,7 @@ internal class CatalogSnapshot(
             )
         }
         val changed = mutableListOf<ChannelEntity>()
-        val saved = final.mapValues { (id, merged) ->
-            val row = merged.copy(sources = CatalogSourceOrdering.stable(merged.sources))
+        val saved = final.mapValues { (id, row) ->
             val previous = original[id]
             if (previous == row) return@mapValues stored.getValue(id)
             val encrypted = if (previous?.sources == row.sources) {
@@ -147,17 +145,10 @@ internal class MergeCursor(current: List<ChannelVariantInput>) {
         return merged.id
     }
 
-    fun rows(): List<ChannelVariantInput> = buckets.values.flatten()
-
-    fun populated(placeholderIds: Set<String> = emptySet()): List<ChannelVariantInput> =
-        rows().filter { it.sources.isNotEmpty() || it.id in placeholderIds }
+    fun populated(): List<ChannelVariantInput> = buckets.values.flatten().filter { it.sources.isNotEmpty() }
 }
 
 internal object CatalogSourceCodec {
-    private val officialUrls = OfficialWebChannelCatalog.pages.mapTo(hashSetOf()) { it.url }.apply {
-        addAll(OfficialWebChannelCatalog.retiredOfficialUrls)
-    }
-
     fun decode(decrypted: String): List<CatalogSource> {
         val objects = if (decrypted.trimStart().startsWith("[")) {
             val array = JSONArray(decrypted)
@@ -173,11 +164,11 @@ internal object CatalogSourceCodec {
             CatalogSource(
                 url,
                 headers,
-                json.optBoolean("official", url in officialUrls),
+                json.optBoolean("official", false),
                 owners,
                 legacyUnowned = json.optBoolean("legacyUnowned", !json.has("owners")),
             )
-        }.let { CatalogSourceOrdering.stable(CatalogSourceMerge.merge(emptyList(), it)) }
+        }.let { CatalogSourceMerge.merge(emptyList(), it) }
     }
 
     fun encode(sources: List<CatalogSource>): String {

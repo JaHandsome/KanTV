@@ -18,8 +18,6 @@ class RecoveryEvidenceTest {
         generation: Long = -1,
         sourceGeneration: Long = -1,
         media3Generation: Long = -1,
-        webRuntimeGeneration: Long = -1,
-        nodeGeneration: Long = -1,
     ) = DiagnosticPlaybackValues(
         frames = frames,
         presentedFrames = presentedFrames,
@@ -30,13 +28,11 @@ class RecoveryEvidenceTest {
         generation = generation,
         sourceGeneration = sourceGeneration,
         media3Generation = media3Generation,
-        webRuntimeGeneration = webRuntimeGeneration,
-        nodeGeneration = nodeGeneration,
         paused = false,
     )
 
     @Test
-    fun aWebPageWithZeroFramesIsNotRecoveredByAClockThatKeepsRunning() {
+    fun aSourceWithZeroFramesIsNotRecoveredByAClockThatKeepsRunning() {
         // readyState=1、frames=0，只有时钟在走：不是恢复。
         assertFalse(madeProgress(values(frames = 0, timeMs = 0), values(frames = 0, timeMs = 300_000)))
     }
@@ -46,7 +42,7 @@ class RecoveryEvidenceTest {
         assertTrue(madeProgress(
             values(frames = 10, presentedFrames = 100, timeMs = 1_000),
             values(frames = 10, presentedFrames = 101, timeMs = 1_000)))
-        // 呈现计数停走时，网页计数增长也不认。
+        // 呈现计数停走时，解码计数增长也不认。
         assertFalse(madeProgress(
             values(frames = 10, presentedFrames = 100),
             values(frames = 90, presentedFrames = 100)))
@@ -63,12 +59,6 @@ class RecoveryEvidenceTest {
     @Test
     fun counterResetOrANewGenerationIsNotProgress() {
         assertFalse(madeProgress(values(frames = 500), values(frames = 3)))
-        assertFalse(madeProgress(
-            values(frames = 500, webRuntimeGeneration = 1),
-            values(frames = 600, webRuntimeGeneration = 2)))
-        assertFalse(madeProgress(
-            values(frames = 500, nodeGeneration = 1),
-            values(frames = 600, nodeGeneration = 2)))
         assertFalse(madeProgress(
             values(frames = 500, sourceGeneration = 1),
             values(frames = 600, sourceGeneration = 2)))

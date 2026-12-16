@@ -5,7 +5,7 @@ package com.kantv.app.playback
  *
  * 用户标准（2026-09-15 定稿）：不得要求用户做任何操作，但要让用户随时知道
  * "正在打开什么 / 卡住了正在自动重试第几次 / 已经恢复了"。
- * 文案平实 + 一句安抚；**只描述用户能理解的事**，不出现内核、镜像、官网等实现细节。
+ * 文案平实 + 一句安抚；**只描述用户能理解的事**，不出现内核等实现细节。
  *
  * 抽成纯函数以便脱离 Android 单测。
  */
@@ -60,15 +60,6 @@ internal object PlaybackStatusCopy {
         headline = "这个频道暂时不可用",
         detail = "正在回到 ${previousChannelName.ifBlank { "上一个频道" }}",
     )
-
-    /** 网页内核不可用：无兜底内核可退，只说明情况并给出唯一出口。 */
-    fun runtimeUnavailable(channelName: String): Line {
-        val name = channelName.ifBlank { "这个频道" }
-        return Line(
-            headline = "$name 暂时无法播放",
-            detail = "网页播放组件未能启动 · 按返回键换个频道",
-        )
-    }
 
     /** 恢复成功（1.5 秒后自动消失）。 */
     fun recovered(): Line = Line(headline = "已自动恢复", detail = "继续播放")
