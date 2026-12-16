@@ -16,8 +16,57 @@ import java.util.zip.GZIPInputStream
 import javax.xml.XMLConstants
 import javax.xml.parsers.SAXParserFactory
 
+internal class XmlTvFeed(
+    private val channels: List<XmlTvChannel>,
+    private val programmesByFeedId: Map<String, List<XmlTvProgramme>>,
+) {
+    fun match(requested: List<EpgChannelRef>): Map<String, EpgChannelSchedule> {
+        if (requested.isEmpty() || channels.isEmpty()) return emptyMap()
+        val chooseChannel = EpgChannelMatcher.prepare(requested)
+        val matchedIds = mutableSetOf<String>()
+        val result = linkedMapOf<String, EpgChannelSchedule>()
+        for (feedChannel in channels) {
+            val chosen = chooseChannel(feedChannel)?.takeIf { matchedIds.add(it.channelId) } ?: continue
+            val rawProgrammes = programmesByFeedId[feedChannel.id].orEmpty()
+            if (rawProgrammes.isEmpty()) continue
+            val items = rawProgrammes
+                .distinctBy { it.startMs to it.endMs }
+                .sortedBy { it.startMs }
+                .map { item ->
+                    EpgProgramme(
+                        id = XmlTvParser.stableProgrammeId(chosen.channelId, item.startMs, item.endMs, item.title),
+                        startAtMs = item.startMs,
+                        endAtMs = item.endMs,
+                        title = item.title,
+                        subtitle = item.subtitle,
+                        description = item.description,
+                        categories = item.categories,
+                        // XMLTV <url> is informational metadata, not a replay stream.
+                        catchUpPlayback = null,
+                    )
+                }
+            if (items.isNotEmpty()) {
+                result[chosen.channelId] = EpgChannelSchedule(chosen, feedChannel.id, items)
+            }
+        }
+        return result
+    }
+}
+
+internal data class XmlTvProgramme(
+    val startMs: Long,
+    val endMs: Long,
+    val title: String,
+    val subtitle: String?,
+    val description: String?,
+    val categories: List<String>,
+)
+
 internal object XmlTvParser {
-    fun parse(input: InputStream, requested: List<EpgChannelRef>): Map<String, EpgChannelSchedule> {
+    fun parse(input: InputStream, requested: List<EpgChannelRef>): Map<String, EpgChannelSchedule> =
+        parseFeed(input).match(requested)
+
+    fun parseFeed(input: InputStream): XmlTvFeed {
         val buffered = if (input is BufferedInputStream) input else BufferedInputStream(input)
         buffered.mark(2)
         val gzip = buffered.read() == 0x1f && buffered.read() == 0x8b
@@ -35,7 +84,7 @@ internal object XmlTvParser {
             setFeatureSafely("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
             setFeatureSafely("http://apache.org/xml/features/disallow-doctype-decl", true)
         }
-        val handler = Handler(requested)
+        val handler = FeedHandler()
         factory.newSAXParser().parse(InputSource(decoded), handler)
         return handler.result()
     }
@@ -46,13 +95,9 @@ internal object XmlTvParser {
         runCatching { setFeature(name, value) }
     }
 
-    private class Handler(private val requested: List<EpgChannelRef>) : DefaultHandler() {
-        private val programmes = linkedMapOf<String, MutableList<EpgProgramme>>()
-        private val matches = linkedMapOf<String, EpgChannelRef>()
-        private val heldProgrammes = linkedMapOf<String, MutableList<HeldProgramme>>()
-        private val seenChannelIds = HashSet<String>()
-        private val chooseChannel = EpgChannelMatcher.prepare(requested)
-        private val matchedIds = mutableSetOf<String>()
+    private class FeedHandler : DefaultHandler() {
+        private val channels = mutableListOf<XmlTvChannel>()
+        private val programmesByFeedId = linkedMapOf<String, MutableList<XmlTvProgramme>>()
         private var channelId: String? = null
         private var channelNames = linkedSetOf<String>()
         private var programmeChannelId: String? = null
@@ -73,12 +118,9 @@ internal object XmlTvParser {
                     channelNames = linkedSetOf()
                 }
                 "programme" -> {
-                    programmeChannelId = attributes.getValue("channel")?.trim()
-                    val feedId = programmeChannelId
-                    // A channel element that already failed to match will not match later.
-                    // Programmes that arrive before their channel still have to be kept.
-                    val knownMiss = feedId != null && feedId in seenChannelIds && feedId !in matches
-                    captureProgrammeText = feedId != null && !knownMiss
+                    val feedId = attributes.getValue("channel")?.trim()?.takeIf { it.isNotEmpty() }
+                    programmeChannelId = feedId
+                    captureProgrammeText = feedId != null
                     textElement = null
                     programmeStartMs = if (captureProgrammeText) parseXmlTvTime(attributes.getValue("start")) else null
                     programmeEndMs = if (captureProgrammeText) parseXmlTvTime(attributes.getValue("stop")) else null
@@ -112,15 +154,7 @@ internal object XmlTvParser {
             when (qName.lowercase(Locale.ROOT)) {
                 "display-name" -> if (channelId != null && value.isNotEmpty()) channelNames += value
                 "channel" -> channelId?.let { id ->
-                    seenChannelIds += id
-                    val feed = XmlTvChannel(id, channelNames.toSet())
-                    val chosen = chooseChannel(feed)?.takeIf { matchedIds.add(it.channelId) }
-                    if (chosen != null) {
-                        matches[id] = chosen
-                        flushHeld(id, chosen)
-                    } else {
-                        heldProgrammes.remove(id)
-                    }
+                    channels += XmlTvChannel(id, channelNames.toSet())
                     channelId = null
                 }
                 "title" -> if (value.isNotEmpty() && title == null) title = value
@@ -134,81 +168,22 @@ internal object XmlTvParser {
 
         private fun appendProgramme() {
             val feedId = programmeChannelId ?: return
-            if (feedId in seenChannelIds && feedId !in matches) return
             val start = programmeStartMs ?: return
             val end = programmeEndMs ?: return
             val programmeTitle = title?.takeIf { it.isNotBlank() } ?: return
             if (end <= start) return
-            val categoriesSnapshot = categories.distinct()
-            val channel = matches[feedId]
-            if (channel == null) {
-                heldProgrammes.getOrPut(feedId) { mutableListOf() } += HeldProgramme(
-                    startMs = start,
-                    endMs = end,
-                    title = programmeTitle,
-                    subtitle = subtitle,
-                    description = description,
-                    categories = categoriesSnapshot,
-                )
-                return
-            }
-            addProgramme(channel, start, end, programmeTitle, subtitle, description, categoriesSnapshot)
-        }
-
-        private fun flushHeld(feedId: String, channel: EpgChannelRef) {
-            heldProgrammes.remove(feedId)?.forEach { item ->
-                addProgramme(
-                    channel,
-                    item.startMs,
-                    item.endMs,
-                    item.title,
-                    item.subtitle,
-                    item.description,
-                    item.categories,
-                )
-            }
-        }
-
-        private fun addProgramme(
-            channel: EpgChannelRef,
-            start: Long,
-            end: Long,
-            programmeTitle: String,
-            programmeSubtitle: String?,
-            programmeDescription: String?,
-            programmeCategories: List<String>,
-        ) {
-            programmes.getOrPut(channel.channelId) { mutableListOf() } += EpgProgramme(
-                id = stableProgrammeId(channel.channelId, start, end, programmeTitle),
-                startAtMs = start,
-                endAtMs = end,
+            programmesByFeedId.getOrPut(feedId) { mutableListOf() } += XmlTvProgramme(
+                startMs = start,
+                endMs = end,
                 title = programmeTitle,
-                subtitle = programmeSubtitle,
-                description = programmeDescription,
-                categories = programmeCategories,
-                // XMLTV <url> is informational metadata, not a replay stream.
-                catchUpPlayback = null,
+                subtitle = subtitle,
+                description = description,
+                categories = categories.distinct(),
             )
         }
 
-        fun result(): Map<String, EpgChannelSchedule> {
-            return matches.entries.mapNotNull { (feedId, channel) ->
-                val items = programmes[channel.channelId].orEmpty()
-                    .distinctBy { it.startAtMs to it.endAtMs }
-                    .sortedBy { it.startAtMs }
-                if (items.isEmpty()) null else channel.channelId to EpgChannelSchedule(channel, feedId, items)
-            }.toMap(linkedMapOf())
-        }
+        fun result(): XmlTvFeed = XmlTvFeed(channels, programmesByFeedId)
     }
-
-    private data class HeldProgramme(
-        val startMs: Long,
-        val endMs: Long,
-        val title: String,
-        val subtitle: String?,
-        val description: String?,
-        val categories: List<String>,
-    )
 
     private const val MAX_TEXT_CHARS = 32 * 1024
 
@@ -316,6 +291,6 @@ internal object XmlTvParser {
         return dateFormat.get()!!.parse("$datePart $zonePart", ParsePosition(0))?.time
     }
 
-    private fun stableProgrammeId(channelId: String, startMs: Long, endMs: Long, title: String): String =
+    internal fun stableProgrammeId(channelId: String, startMs: Long, endMs: Long, title: String): String =
         "epg_" + Hashing.sha256Hex("$channelId\u001F$startMs\u001F$endMs\u001F$title".toByteArray(Charsets.UTF_8)).take(24)
 }

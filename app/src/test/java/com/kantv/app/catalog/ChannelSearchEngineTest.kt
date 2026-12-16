@@ -168,4 +168,26 @@ class ChannelSearchEngineTest {
         assertEquals(listOf("广东卫视", "深圳都市", "4K 超高清"), names("", ChannelSearchPreset.GUANGDONG))
         assertTrue(names("XWLB", ChannelSearchPreset.GUANGDONG).isEmpty())
     }
+
+    @Test fun browseAndSearchAgreeOnCctvInclusion() {
+        val sample = listOf(
+            item("CCTV-1 综合"),
+            item("CCTV-5 体育"),
+            item("CCTV5+"),
+            item("CCTV-13 新闻"),
+            item("CCTV-14 少儿"),
+            item("CCTV-16 奥林匹克"),
+            item("央视频精选"),
+            item("CGTN 国际"),
+            item("广东体育"),
+            item("无线新闻"),
+        )
+        val browseCctv = sample.filter { it.category == "央视" }.map { it.channel.name }
+        val searchCctv = ChannelSearchEngine.search(sample, "", ChannelSearchPreset.CCTV).map { it.item.channel.name }
+        assertEquals(
+            listOf("CCTV-1 综合", "CCTV-5 体育", "CCTV5+", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-16 奥林匹克", "央视频精选"),
+            browseCctv,
+        )
+        assertEquals(browseCctv, searchCctv)
+    }
 }

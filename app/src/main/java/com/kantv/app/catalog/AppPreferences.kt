@@ -5,10 +5,15 @@ import android.content.SharedPreferences
 import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.ByteArrayInputStream
 import java.io.File
 
 private const val LAST_CHANNEL = "last_successful_channel"
+private const val LAST_CHANNEL_IDENTITY = "last_successful_channel_identity"
+private const val LAST_CHANNEL_KNOWN_KEY = "last_successful_channel_known_key"
+private const val RECENT_CHANNELS = "recent_channel_ids"
+private const val FAVORITE_CHANNELS = "favorite_channel_ids"
 private const val MIGRATED = "datastore_migrated"
 
 class AppPreferences internal constructor(
@@ -26,9 +31,133 @@ class AppPreferences internal constructor(
 
     suspend fun saveLastChannelId(channelId: String) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            migratedPreferences().edit(commit = true) { putString(LAST_CHANNEL, channelId) }
+            val prefs = migratedPreferences()
+            val changed = prefs.getString(LAST_CHANNEL, null) != channelId
+            prefs.edit(commit = true) {
+                putString(LAST_CHANNEL, channelId)
+                if (changed) {
+                    remove(LAST_CHANNEL_IDENTITY)
+                    remove(LAST_CHANNEL_KNOWN_KEY)
+                }
+            }
         }
     }
+
+    /** 保存上次观看频道及其规范身份，供频道主键迁移（如官网页 -> 枢纽 ID）后仍能自动恢复。 */
+    suspend fun saveLastChannel(channel: ChannelEntity) = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val identity = effectiveIdentity(channel)
+            val knownKey = ChannelIdentity.knownKey(channel.tvgId, channel.name)
+            migratedPreferences().edit(commit = true) {
+                putString(LAST_CHANNEL, channel.id)
+                if (identity == null) remove(LAST_CHANNEL_IDENTITY) else putString(LAST_CHANNEL_IDENTITY, identity)
+                if (knownKey == null) remove(LAST_CHANNEL_KNOWN_KEY) else putString(LAST_CHANNEL_KNOWN_KEY, knownKey)
+            }
+        }
+    }
+
+    /** 按上次记录恢复频道：先精确匹配 ID，再通过 [ChannelIdentity.shouldMerge] 回退匹配规范身份。 */
+    suspend fun resolveLastChannel(channels: List<ChannelEntity>): ChannelEntity? = withContext(Dispatchers.IO) {
+        val (lastId, lastIdentity, lastKnownKey) = synchronized(lock) {
+            val prefs = migratedPreferences()
+            Triple(
+                prefs.getString(LAST_CHANNEL, null),
+                prefs.getString(LAST_CHANNEL_IDENTITY, null),
+                prefs.getString(LAST_CHANNEL_KNOWN_KEY, null),
+            )
+        }
+        resolveChannel(channels, lastId, lastIdentity, lastKnownKey)
+    }
+
+    /** 最近观看频道 ID（按最近播放倒序，最多 [MAX_RECENT_CHANNELS] 条）。 */
+    suspend fun recentChannelIds(): List<String> = withContext(Dispatchers.IO) {
+        synchronized(lock) { readIdList(migratedPreferences(), RECENT_CHANNELS).take(MAX_RECENT_CHANNELS) }
+    }
+
+    /** 将 [channelId] 记为最近观看（去重并置顶，LRU 最多保留 [MAX_RECENT_CHANNELS] 条）。 */
+    suspend fun recordRecentChannel(channelId: String): List<String> = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val prefs = migratedPreferences()
+            val existing = readIdList(prefs, RECENT_CHANNELS)
+            if (channelId.isBlank()) return@synchronized existing.take(MAX_RECENT_CHANNELS)
+            val updated = buildList(MAX_RECENT_CHANNELS) {
+                add(channelId)
+                for (id in existing) {
+                    if (id != channelId && size < MAX_RECENT_CHANNELS) add(id)
+                }
+            }
+            prefs.edit(commit = true) { putString(RECENT_CHANNELS, encodeIdList(updated)) }
+            updated
+        }
+    }
+
+    suspend fun clearRecentChannels() = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            migratedPreferences().edit(commit = true) { remove(RECENT_CHANNELS) }
+        }
+    }
+
+    /** 收藏频道 ID（保持收藏顺序，无重复）。 */
+    suspend fun favoriteChannelIds(): List<String> = withContext(Dispatchers.IO) {
+        synchronized(lock) { readIdList(migratedPreferences(), FAVORITE_CHANNELS) }
+    }
+
+    suspend fun isFavoriteChannel(channelId: String): Boolean = withContext(Dispatchers.IO) {
+        if (channelId.isBlank()) return@withContext false
+        synchronized(lock) { channelId in readIdList(migratedPreferences(), FAVORITE_CHANNELS) }
+    }
+
+    /** 切换频道收藏状态；返回切换后的状态（true = 已收藏，false = 已取消）。 */
+    suspend fun toggleFavoriteChannel(channelId: String): Boolean = withContext(Dispatchers.IO) {
+        if (channelId.isBlank()) return@withContext false
+        synchronized(lock) {
+            val prefs = migratedPreferences()
+            val existing = readIdList(prefs, FAVORITE_CHANNELS)
+            val nowFavorite: Boolean
+            val updated = if (channelId in existing) {
+                nowFavorite = false
+                existing.filterNot { it == channelId }
+            } else {
+                nowFavorite = true
+                existing + channelId
+            }
+            prefs.edit(commit = true) { putString(FAVORITE_CHANNELS, encodeIdList(updated)) }
+            nowFavorite
+        }
+    }
+
+    /** 幂等设置频道收藏状态并返回最新有序列表。 */
+    suspend fun setFavoriteChannel(channelId: String, favorite: Boolean): List<String> = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val prefs = migratedPreferences()
+            val existing = readIdList(prefs, FAVORITE_CHANNELS)
+            if (channelId.isBlank()) return@synchronized existing
+            val updated = when {
+                favorite && channelId in existing -> existing
+                favorite -> existing + channelId
+                else -> existing.filterNot { it == channelId }
+            }
+            if (updated != existing) {
+                prefs.edit(commit = true) { putString(FAVORITE_CHANNELS, encodeIdList(updated)) }
+            }
+            updated
+        }
+    }
+
+    private fun readIdList(prefs: SharedPreferences, key: String): List<String> {
+        val raw = prefs.getString(key, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            val seen = linkedSetOf<String>()
+            for (index in 0 until array.length()) {
+                val value = array.optString(index, "")
+                if (value.isNotBlank()) seen += value
+            }
+            seen.toList()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeIdList(ids: List<String>): String = JSONArray(ids).toString()
 
     private fun migratedPreferences(): SharedPreferences {
         val prefs = preferences()
@@ -43,9 +172,51 @@ class AppPreferences internal constructor(
         return prefs
     }
 
-    private companion object {
+    companion object {
+        const val MAX_RECENT_CHANNELS = 10
+
         // The native and web activities can initialize preferences concurrently.
-        val lock = Any()
+        private val lock = Any()
+
+        internal fun effectiveIdentity(channel: ChannelEntity): String? =
+            channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name)
+
+        /** 身份容错频道匹配：优先精确 ID，其次按 [ChannelIdentity.shouldMerge] 匹配规范身份或知名频道键。 */
+        fun resolveChannel(
+            channels: List<ChannelEntity>,
+            targetId: String?,
+            targetIdentity: String?,
+            targetKnownKey: String? = null,
+        ): ChannelEntity? {
+            if (channels.isEmpty()) return null
+            if (!targetId.isNullOrBlank()) {
+                channels.firstOrNull { it.id == targetId }?.let { return it }
+            }
+            val fallbackId = targetId.orEmpty()
+            if (!targetIdentity.isNullOrBlank()) {
+                channels.firstOrNull { candidate ->
+                    ChannelIdentity.shouldMerge(
+                        fallbackId,
+                        targetIdentity,
+                        candidate.id,
+                        effectiveIdentity(candidate),
+                    )
+                }?.let { return it }
+            }
+            val bridgeKey = targetKnownKey?.takeIf { it.isNotBlank() }
+                ?: targetIdentity?.takeIf { it.isNotBlank() && !HubChannelIdentity.isAuthoritative(it) }
+            if (bridgeKey != null) {
+                channels.firstOrNull { candidate ->
+                    ChannelIdentity.shouldMerge(
+                        fallbackId,
+                        bridgeKey,
+                        candidate.id,
+                        ChannelIdentity.knownKey(candidate.tvgId, candidate.name),
+                    )
+                }?.let { return it }
+            }
+            return null
+        }
     }
 }
 

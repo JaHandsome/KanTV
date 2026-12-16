@@ -9,14 +9,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.edit
-import androidx.work.Constraints
-import androidx.work.BackoffPolicy
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.Worker
-import androidx.work.WorkerParameters
 import com.kantv.app.BuildConfig
 import com.kantv.app.util.Hashing
 import java.io.File
@@ -28,7 +20,6 @@ import java.net.Proxy
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 data class LanUpdateConfiguration(val latestEndpoint: String, val token: String)
 
@@ -89,7 +80,9 @@ object LanUpdateConfig {
             prefs.edit {
                 putString("endpoint", defaults.latestEndpoint)
                 putString("token", defaults.token)
-                putString("status", "已配置 Home NAS 更新服务，尚未检查")
+                putString("status", "自动更新已就绪，尚未检查")
+                remove("available_version_name")
+                remove("available_version_code")
                 putBoolean(DEFAULTS_APPLIED, true)
                 putInt(DEFAULTS_VERSION_CODE, versionCode)
             }
@@ -99,7 +92,10 @@ object LanUpdateConfig {
 }
 
 object LanUpdateStatusStore {
-    private const val UNCONFIGURED = "未配置 Home NAS 更新服务"
+    private const val UNCONFIGURED = "当前版本未开启自动更新"
+    private const val KEY_AVAILABLE_VERSION_NAME = "available_version_name"
+    private const val KEY_AVAILABLE_VERSION_CODE = "available_version_code"
+    private const val KEY_LAST_CHECK_AT_MS = "last_check_at_ms"
 
     fun text(context: Context): String = text(LanUpdateConfig.bundledDefaults()) {
         LanUpdateConfig.preferences(context).getString("status", null)
@@ -107,6 +103,35 @@ object LanUpdateStatusStore {
 
     internal fun text(defaults: LanUpdateConfiguration?, stored: () -> String?): String =
         if (defaults == null) UNCONFIGURED else stored() ?: UNCONFIGURED
+
+    fun availableVersionName(context: Context): String? = availableVersionName(
+        defaults = LanUpdateConfig.bundledDefaults(),
+        currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+        preferences = { LanUpdateConfig.preferences(context) },
+    )
+
+    internal fun availableVersionName(
+        defaults: LanUpdateConfiguration?,
+        currentVersionCode: Long,
+        preferences: () -> SharedPreferences,
+    ): String? {
+        if (defaults == null) return null
+        val prefs = preferences()
+        val versionCode = prefs.getLong(KEY_AVAILABLE_VERSION_CODE, 0L)
+        if (versionCode <= currentVersionCode) return null
+        return prefs.getString(KEY_AVAILABLE_VERSION_NAME, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun hasAvailableUpdate(context: Context): Boolean = availableVersionName(context) != null
+
+    fun lastCheckAtMs(context: Context): Long = lastCheckAtMs(LanUpdateConfig.bundledDefaults()) {
+        LanUpdateConfig.preferences(context)
+    }
+
+    internal fun lastCheckAtMs(
+        defaults: LanUpdateConfiguration?,
+        preferences: () -> SharedPreferences,
+    ): Long = if (defaults == null) 0L else preferences().getLong(KEY_LAST_CHECK_AT_MS, 0L)
 
     fun record(context: Context, status: String, checkedAtMs: Long = 0L) =
         record(LanUpdateConfig.bundledDefaults(), status, checkedAtMs) { LanUpdateConfig.preferences(context) }
@@ -120,9 +145,35 @@ object LanUpdateStatusStore {
         if (defaults == null) return
         preferences().edit {
             putString("status", status)
-            if (checkedAtMs > 0) putLong("last_check_at_ms", checkedAtMs)
+            if (checkedAtMs > 0) putLong(KEY_LAST_CHECK_AT_MS, checkedAtMs)
         }
     }
+
+    fun recordAvailableUpdate(context: Context, manifest: LanReleaseManifest?) =
+        recordAvailableUpdate(LanUpdateConfig.bundledDefaults(), manifest) { LanUpdateConfig.preferences(context) }
+
+    internal fun recordAvailableUpdate(
+        defaults: LanUpdateConfiguration?,
+        manifest: LanReleaseManifest?,
+        preferences: () -> SharedPreferences,
+    ) {
+        if (defaults == null) return
+        preferences().edit {
+            if (manifest == null) {
+                remove(KEY_AVAILABLE_VERSION_NAME)
+                remove(KEY_AVAILABLE_VERSION_CODE)
+            } else {
+                putString(KEY_AVAILABLE_VERSION_NAME, manifest.versionName)
+                putLong(KEY_AVAILABLE_VERSION_CODE, manifest.versionCode)
+            }
+        }
+    }
+}
+
+sealed interface LanUpdateCheckResult {
+    data class Available(val manifest: LanReleaseManifest, val statusText: String) : LanUpdateCheckResult
+    data class UpToDate(val statusText: String) : LanUpdateCheckResult
+    data class Unavailable(val statusText: String) : LanUpdateCheckResult
 }
 
 class LanUpdateException(val code: String) : IOException(code)
@@ -316,31 +367,35 @@ object LanUpdateManager {
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "kantv-lan-update").apply { isDaemon = true }
     }
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val automaticAttempt = AutomaticUpdateAttempt()
     private var automaticForegroundActivity = WeakReference<Activity>(null)
 
-    fun scheduleStartupCheck(context: Context) {
-        if (LanUpdateConfig.read(context) == null) return
-        val request = OneTimeWorkRequestBuilder<LanUpdateCheckWorker>()
-            .setInitialDelay(20, TimeUnit.SECONDS)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork("lan-update-startup-check", ExistingWorkPolicy.KEEP, request)
+    /**
+     * 轻量检查更新清单（仅 ~1 KB JSON）：播放中也可安全调用，绝不下载安装包或弹窗打断观看。
+     * 检查结果会同步写入 [LanUpdateStatusStore]，供菜单/设置页展示“有新版本”。
+     */
+    fun checkForUpdate(context: Context, callback: (LanUpdateCheckResult) -> Unit = {}) {
+        val app = context.applicationContext
+        executor.execute {
+            val result = checkManifestBlocking(app)
+            mainHandler.post { callback(result) }
+        }
     }
 
     /**
-     * Runs at most once per foreground app process. A return from the one-time unknown-source
-     * permission screen is the only exception, so the verified package can continue without
-     * making the user find the update button again.
+     * Runs once per foreground app process (and re-checks every 6h while long-lived).
+     * Lightweight manifest checks run even during playback so Settings/Menu reflect new releases;
+     * APK download and installation remain strictly deferred while playback is active.
      */
     fun scheduleForegroundAutoUpdate(activity: Activity) {
-        if (LanUpdateConfig.read(activity.applicationContext) == null) return
+        val app = activity.applicationContext
+        if (LanUpdateConfig.read(app) == null) return
         automaticForegroundActivity = WeakReference(activity)
-        val returningFromPermission = LanUpdateConfig.preferences(activity)
+        val returningFromPermission = LanUpdateConfig.preferences(app)
             .getBoolean(AUTO_PERMISSION_PENDING, false)
-        if (!automaticAttempt.reserve(returningFromPermission)) return
+        val lastCheckAt = LanUpdateStatusStore.lastCheckAtMs(app)
+        if (!automaticAttempt.reserveIfDue(returningFromPermission, System.currentTimeMillis(), lastCheckAt)) return
         mainHandler.postDelayed({
             val foreground = automaticForegroundActivity.get()?.takeIf(::isForeground)
             if (foreground == null) {
@@ -353,7 +408,7 @@ object LanUpdateManager {
 
     fun downloadAndInstall(activity: Activity, callback: (String) -> Unit = {}, onProgress: ((String) -> Unit)? = null) {
         val app = activity.applicationContext
-        LanUpdateStatusStore.record(app, "正在安全下载更新…")
+        LanUpdateStatusStore.record(app, "正在下载更新…")
         val progressReporter: ((Long, Long) -> Unit)? = if (onProgress == null) null else { received, total ->
             val percent = ((received * 100) / total).toInt()
             val text = "正在下载更新… $percent%（${received / (1024 * 1024)} MB / ${total / (1024 * 1024)} MB）"
@@ -373,8 +428,8 @@ object LanUpdateManager {
                             activity.startActivity(result.intent)
                             "请允许“看电视”安装应用，然后返回再次选择安装更新"
                         }
-                        InstallSubmission.Submitted -> "安装包已校验并提交系统安装；部分设备仍会要求确认"
-                        InstallSubmission.Failed -> "系统安装会话创建失败，更新包未安装"
+                        InstallSubmission.Submitted -> "安装包已就绪，请在系统提示中确认安装"
+                        InstallSubmission.Failed -> "无法启动安装，请稍后重试"
                     }
                 }
                 LanUpdateStatusStore.record(app, status)
@@ -393,47 +448,54 @@ object LanUpdateManager {
             return
         }
         if (returningFromPermission) setPermissionPending(app, false)
-        LanUpdateStatusStore.record(app, "正在自动检查 Home NAS 更新…")
         executor.execute {
-            // 无感标准：用户正在看直播时不后台下载 APK——几十 MB 的下载会抢直播带宽。
-            // 安装避让早已存在（下载完不提交安装），这里把避让前移到下载之前。
-            // 两个闸都释放：播放停止后下一次 onStart 会重新发起这次检查。
-            if (com.kantv.app.playback.PlaybackActivityFlag.isActive()) {
-                LanUpdateStatusStore.record(app, "正在播放，更新下载已推迟；停止播放后回到前台自动继续")
-                mainHandler.post {
-                    automaticAttempt.finish()
-                    automaticAttempt.retryWhenForeground()
-                }
-                return@execute
-            }
-            val prepared = prepareArtifact(app) { received, total ->
-                val percent = ((received * 100) / total).toInt()
-                LanUpdateStatusStore.record(app, "正在后台下载更新… $percent%（${received / (1024 * 1024)} MB / ${total / (1024 * 1024)} MB）")
-            }
+            val outcome = executeAutomaticFlow(
+                checkManifest = { checkManifestBlocking(app) },
+                isPlaybackActive = com.kantv.app.playback.PlaybackActivityFlag::isActive,
+                downloadAndVerify = { manifest ->
+                    downloadAndVerifyManifest(app, manifest) { received, total ->
+                        val percent = ((received * 100) / total).toInt()
+                        LanUpdateStatusStore.record(
+                            app,
+                            "正在后台下载更新… $percent%（${received / (1024 * 1024)} MB / ${total / (1024 * 1024)} MB）",
+                        )
+                    }
+                },
+            )
             mainHandler.post {
                 automaticAttempt.finish()
-                if (!isForeground(activity)) {
-                    automaticAttempt.retryWhenForeground()
-                    if (prepared is PreparedArtifact.Ready) {
-                        LanUpdateStatusStore.record(app, "发现新版本 ${prepared.manifest.versionName}；应用回到前台后自动安装")
+                when (outcome) {
+                    is AutomaticFlowOutcome.UpToDate -> {
+                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
                     }
-                    return@post
-                }
-                val status = when (prepared) {
-                    is PreparedArtifact.Failure -> prepared.message
-                    is PreparedArtifact.Ready -> {
-                        // 无感标准：用户正在看直播时不提交安装（系统安装界面会盖在画面上），
-                        // 也不把用户拽去系统授权页。包已下载好，等停止播放后再装。
-                        if (com.kantv.app.playback.PlaybackActivityFlag.isActive()) {
+                    is AutomaticFlowOutcome.Failed -> {
+                        automaticAttempt.retryWhenForeground()
+                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
+                    }
+                    is AutomaticFlowOutcome.DeferredForPlayback -> {
+                        automaticAttempt.retryWhenForeground()
+                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
+                    }
+                    is AutomaticFlowOutcome.ReadyToInstall -> {
+                        if (!isForeground(activity)) {
                             automaticAttempt.retryWhenForeground()
                             LanUpdateStatusStore.record(
                                 app,
-                                "新版本 ${prepared.manifest.versionName} 已下载；停止播放后自动安装",
+                                "发现新版本 ${outcome.manifest.versionName}；应用回到前台后自动安装",
                                 System.currentTimeMillis(),
                             )
                             return@post
                         }
-                        when (val result = LanPackageInstaller.submit(activity, prepared.file, prepared.manifest)) {
+                        if (com.kantv.app.playback.PlaybackActivityFlag.isActive()) {
+                            automaticAttempt.retryWhenForeground()
+                            LanUpdateStatusStore.record(
+                                app,
+                                "新版本 ${outcome.manifest.versionName} 已下载；停止播放后自动安装",
+                                System.currentTimeMillis(),
+                            )
+                            return@post
+                        }
+                        val status = when (val result = LanPackageInstaller.submit(activity, outcome.file, outcome.manifest)) {
                             is InstallSubmission.NeedsUnknownSourcesPermission -> {
                                 if (returningFromPermission) {
                                     setPermissionPending(app, false)
@@ -450,16 +512,60 @@ object LanUpdateManager {
                             }
                             InstallSubmission.Submitted -> {
                                 setPermissionPending(app, false)
-                                "新版已校验并提交系统安装；部分设备仍会要求确认"
+                                "新版本已就绪，请在系统提示中确认安装"
                             }
                             InstallSubmission.Failed -> {
                                 setPermissionPending(app, false)
-                                "系统安装会话创建失败，当前版本保持不变"
+                                "无法启动安装，当前版本保持不变"
                             }
                         }
+                        LanUpdateStatusStore.record(app, status, System.currentTimeMillis())
                     }
                 }
-                LanUpdateStatusStore.record(app, status, System.currentTimeMillis())
+            }
+        }
+    }
+
+    internal sealed interface AutomaticFlowOutcome {
+        data class UpToDate(val statusText: String) : AutomaticFlowOutcome
+        data class Failed(val statusText: String) : AutomaticFlowOutcome
+        data class DeferredForPlayback(val manifest: LanReleaseManifest, val statusText: String) : AutomaticFlowOutcome
+        data class ReadyToInstall(val manifest: LanReleaseManifest, val file: File) : AutomaticFlowOutcome
+    }
+
+    /**
+     * Pure automatic update flow: always performs the lightweight manifest check (even during
+     * playback), and strictly defers APK download and installation while playback is active.
+     */
+    internal fun executeAutomaticFlow(
+        checkManifest: () -> LanUpdateCheckResult,
+        isPlaybackActive: () -> Boolean,
+        downloadAndVerify: (LanReleaseManifest) -> PreparedArtifact,
+    ): AutomaticFlowOutcome {
+        val manifestResult = checkManifest()
+        val manifest = when (manifestResult) {
+            is LanUpdateCheckResult.UpToDate -> return AutomaticFlowOutcome.UpToDate(manifestResult.statusText)
+            is LanUpdateCheckResult.Unavailable -> return AutomaticFlowOutcome.Failed(manifestResult.statusText)
+            is LanUpdateCheckResult.Available -> manifestResult.manifest
+        }
+        // 无感标准：轻量清单检查已完成并写入“有新版本”提示；几十 MB 的 APK 下载严格避让播放中带宽。
+        if (isPlaybackActive()) {
+            return AutomaticFlowOutcome.DeferredForPlayback(
+                manifest = manifest,
+                statusText = "发现新版本 ${manifest.versionName}，停止播放后自动更新",
+            )
+        }
+        return when (val prepared = downloadAndVerify(manifest)) {
+            is PreparedArtifact.Failure -> AutomaticFlowOutcome.Failed(prepared.message)
+            is PreparedArtifact.Ready -> {
+                if (isPlaybackActive()) {
+                    AutomaticFlowOutcome.DeferredForPlayback(
+                        manifest = prepared.manifest,
+                        statusText = "新版本 ${prepared.manifest.versionName} 已下载；停止播放后自动安装",
+                    )
+                } else {
+                    AutomaticFlowOutcome.ReadyToInstall(prepared.manifest, prepared.file)
+                }
             }
         }
     }
@@ -477,78 +583,88 @@ object LanUpdateManager {
     private fun updateAbi(context: Context): String? =
         LanUpdateAbiPolicy.select(InstalledPackageInspector.installedAbis(context), Build.SUPPORTED_ABIS.toList())
 
-    internal fun checkBlocking(context: Context): String {
+    internal fun checkManifestBlocking(context: Context): LanUpdateCheckResult {
         val configuration = LanUpdateConfig.read(context)
-        val status = if (configuration == null) {
-            "未配置有效的 Home NAS 内网更新地址"
-        } else {
-            try {
-                val manifest = LanUpdateClient(configuration).fetchManifest(updateAbi(context))
-                val installed = InstalledPackageInspector.currentIdentity(context)
-                if (installed == null) {
-                    "无法读取当前安装包身份，已停止更新"
-                } else {
-                    when (LanUpdateArtifactPolicy.checkOffer(manifest, context.packageName, installed.versionCode, installed.signerCertSha256)) {
-                        ArtifactRejection.NONE -> "发现新版本 ${manifest.versionName}（${manifest.versionCode}），将在应用前台自动安装"
-                        ArtifactRejection.NOT_NEWER -> "当前已是最新版本（${installed.versionCode}）"
-                        else -> "更新清单与当前应用身份不匹配，已拒绝"
+        val nowMs = System.currentTimeMillis()
+        if (configuration == null) {
+            val message = "当前版本未开启自动更新"
+            LanUpdateStatusStore.record(context, message, nowMs)
+            return LanUpdateCheckResult.Unavailable(message)
+        }
+        val result = try {
+            val manifest = LanUpdateClient(configuration).fetchManifest(updateAbi(context))
+            val installed = InstalledPackageInspector.currentIdentity(context)
+            if (installed == null) {
+                LanUpdateCheckResult.Unavailable("无法检查当前版本，已停止更新")
+            } else {
+                when (LanUpdateArtifactPolicy.checkOffer(manifest, context.packageName, installed.versionCode, installed.signerCertSha256)) {
+                    ArtifactRejection.NONE -> {
+                        LanUpdateStatusStore.recordAvailableUpdate(context, manifest)
+                        LanUpdateCheckResult.Available(manifest, "发现新版本 ${manifest.versionName}，按确认安装")
+                    }
+                    ArtifactRejection.NOT_NEWER -> {
+                        LanUpdateStatusStore.recordAvailableUpdate(context, null)
+                        LanUpdateCheckResult.UpToDate("已是最新版本 ${BuildConfig.VERSION_NAME}")
+                    }
+                    else -> {
+                        LanUpdateStatusStore.recordAvailableUpdate(context, null)
+                        LanUpdateCheckResult.Unavailable("更新包与当前应用不匹配，已取消")
                     }
                 }
-            } catch (_: IOException) {
-                "暂时无法连接 Home NAS 更新服务"
-            } catch (_: Exception) {
-                "更新清单无效，已拒绝"
             }
+        } catch (_: IOException) {
+            LanUpdateCheckResult.Unavailable("暂时无法连接更新服务，请稍后重试")
+        } catch (_: Exception) {
+            LanUpdateCheckResult.Unavailable("更新信息异常，已取消")
         }
-        LanUpdateStatusStore.record(context, status, System.currentTimeMillis())
-        return status
+        val statusText = when (result) {
+            is LanUpdateCheckResult.Available -> result.statusText
+            is LanUpdateCheckResult.UpToDate -> result.statusText
+            is LanUpdateCheckResult.Unavailable -> result.statusText
+        }
+        LanUpdateStatusStore.record(context, statusText, nowMs)
+        return result
     }
 
     private fun prepareArtifact(context: Context, onProgress: ((Long, Long) -> Unit)? = null): PreparedArtifact {
+        return when (val checked = checkManifestBlocking(context)) {
+            is LanUpdateCheckResult.UpToDate -> PreparedArtifact.Failure(checked.statusText)
+            is LanUpdateCheckResult.Unavailable -> PreparedArtifact.Failure(checked.statusText)
+            is LanUpdateCheckResult.Available -> downloadAndVerifyManifest(context, checked.manifest, onProgress)
+        }
+    }
+
+    private fun downloadAndVerifyManifest(
+        context: Context,
+        manifest: LanReleaseManifest,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): PreparedArtifact {
         val configuration = LanUpdateConfig.read(context)
-            ?: return PreparedArtifact.Failure("未配置有效的 Home NAS 内网更新地址")
+            ?: return PreparedArtifact.Failure("当前版本未开启自动更新")
         return try {
             val client = LanUpdateClient(configuration)
             val targetAbi = updateAbi(context)
-            val manifest = client.fetchManifest(targetAbi)
-            val installed = InstalledPackageInspector.currentIdentity(context)
-                ?: return PreparedArtifact.Failure("无法读取当前安装包身份，已停止更新")
-            val offer = LanUpdateArtifactPolicy.checkOffer(manifest, context.packageName, installed.versionCode, installed.signerCertSha256)
-            if (offer != ArtifactRejection.NONE) {
-                return PreparedArtifact.Failure(if (offer == ArtifactRejection.NOT_NEWER) "当前已是最新版本，不会安装同版或旧版" else "更新清单与当前应用身份不匹配，已拒绝")
-            }
             val file = client.download(context, manifest, onProgress, targetAbi)
             val archive = InstalledPackageInspector.archiveIdentity(context, file)
-                ?: return PreparedArtifact.Failure("无法读取下载包身份，已拒绝安装")
+                ?: return PreparedArtifact.Failure("更新包校验失败，已取消安装")
             val verified = LanUpdateArtifactPolicy.verifyDownloaded(
                 manifest, file.length(), LanUpdateArtifactPolicy.sha256(file), archive,
                 targetAbi, ApkAbiInspector.containedAbis(file),
             )
             if (verified == ArtifactRejection.NONE) PreparedArtifact.Ready(manifest, file)
             else PreparedArtifact.Failure(
-                if (verified == ArtifactRejection.ABI_MISMATCH) "更新包 ABI 与当前设备不符，已拒绝安装"
-                else "更新包校验失败，已拒绝安装"
+                if (verified == ArtifactRejection.ABI_MISMATCH) "更新包与当前设备不兼容，已取消安装"
+                else "更新包校验失败，已取消安装"
             )
         } catch (_: IOException) {
             PreparedArtifact.Failure("更新下载失败，请稍后重试")
         } catch (_: Exception) {
-            PreparedArtifact.Failure("更新包无效，已拒绝安装")
+            PreparedArtifact.Failure("更新包无效，已取消安装")
         }
     }
 
-    private sealed interface PreparedArtifact {
+    internal sealed interface PreparedArtifact {
         data class Ready(val manifest: LanReleaseManifest, val file: File) : PreparedArtifact
         data class Failure(val message: String) : PreparedArtifact
-    }
-}
-
-class LanUpdateCheckWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    override fun doWork(): Result {
-        val status = LanUpdateManager.checkBlocking(applicationContext)
-        return if (status == "暂时无法连接 Home NAS 更新服务" && runAttemptCount < 3) {
-            Result.retry()
-        } else {
-            Result.success()
-        }
     }
 }

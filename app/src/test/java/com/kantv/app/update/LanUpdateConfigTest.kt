@@ -15,8 +15,10 @@ class LanUpdateConfigTest {
         for ((url, key) in listOf("" to token, endpoint to "", "invalid" to token, endpoint to "short")) {
             val defaults = LanUpdateConfig.bundledDefaults(url, key)
             assertNull(LanUpdateConfig.read(defaults, 2) { error("read stale pairing") })
-            assertEquals("未配置 Home NAS 更新服务", LanUpdateStatusStore.text(defaults) { error("read stale status") })
+            assertEquals("当前版本未开启自动更新", LanUpdateStatusStore.text(defaults) { error("read stale status") })
+            assertNull(LanUpdateStatusStore.availableVersionName(defaults, 2) { error("read stale offer") })
             LanUpdateStatusStore.record(defaults, "attempted", 123L) { error("write stale status") }
+            LanUpdateStatusStore.recordAvailableUpdate(defaults, null) { error("write stale offer") }
             assertFalse(LanUpdateConfig.shouldReapplyBundledDefaults(true, 1, 2, endpoint, token, url, key))
         }
     }
@@ -44,6 +46,25 @@ class LanUpdateConfigTest {
         LanUpdateConfig.read(defaults, 2) { prefs }
         assertEquals("已检查", LanUpdateStatusStore.text(defaults) { prefs.getString("status", null) })
         LanUpdateConfig.read(defaults, 3) { prefs }
-        assertEquals("已配置 Home NAS 更新服务，尚未检查", prefs.getString("status", null))
+        assertEquals("自动更新已就绪，尚未检查", prefs.getString("status", null))
+    }
+
+    @Test fun availableUpdateExpiresOnceInstalledVersionCatchesUp() {
+        val prefs = FakeSharedPreferences()
+        val defaults = LanUpdateConfig.bundledDefaults(endpoint, token)
+        val manifest = LanReleaseManifest(
+            applicationId = "com.kantv.app",
+            versionCode = 60L,
+            versionName = "0.2.44",
+            apkPath = "kantv-0.2.44.apk",
+            size = 1024L,
+            sha256 = "a".repeat(64),
+            signingCertSha256 = "b".repeat(64),
+            publishedAt = "2026-12-16T10:00:00Z",
+        )
+        LanUpdateStatusStore.recordAvailableUpdate(defaults, manifest) { prefs }
+        assertEquals("0.2.44", LanUpdateStatusStore.availableVersionName(defaults, 56L) { prefs })
+        assertNull(LanUpdateStatusStore.availableVersionName(defaults, 60L) { prefs })
+        assertNull(LanUpdateStatusStore.availableVersionName(defaults, 61L) { prefs })
     }
 }

@@ -51,17 +51,26 @@ class PlaylistRefreshWorker(
 
 /** 枢纽相关对象的唯一装配点，保证 Worker / 前台 / 探测程序使用同一套实现。 */
 internal object HubWiring {
-    private val secretBox = SecretBox()
-
-    fun repository(context: Context): CatalogRepository = CatalogRepository(
-        CatalogDatabase.get(context.applicationContext),
-        secretBox,
-        aliasTableProvider = { ChannelAliasStore.of(context.applicationContext).current() },
-        hubRoutes = HubRouteRegistry(HubWiring.store(context)),
-    )
+    @Volatile
+    private var sharedSecretBox: SecretBox? = null
 
     @Volatile
     private var sharedStore: HubSubscriptionStore? = null
+
+    @Volatile
+    private var sharedRouteRegistry: HubRouteRegistry? = null
+
+    fun secretBox(context: Context): SecretBox =
+        sharedSecretBox ?: synchronized(this) {
+            sharedSecretBox ?: SecretBox(context.applicationContext).also { sharedSecretBox = it }
+        }
+
+    fun repository(context: Context): CatalogRepository = CatalogRepository(
+        CatalogDatabase.get(context.applicationContext),
+        secretBox(context),
+        aliasTableProvider = { ChannelAliasStore.of(context.applicationContext).current() },
+        hubRoutes = routeRegistry(context),
+    )
 
     fun store(context: Context): HubSubscriptionStore =
         // 进程级单例：Worker 写入的新 payload 必须对前台/探测程序立即可见，
@@ -70,30 +79,32 @@ internal object HubWiring {
             sharedStore ?: HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(context.applicationContext))
                 .also { sharedStore = it }
         }
-}
 
-/** 投递通道的执行封装：只为复用与可读性存在，本身不含业务策略。 */
-internal object HubRefreshWorkerSupport {
-    suspend fun refresh(
-        context: Context,
-        repository: CatalogRepository,
-        force: Boolean,
-        playbackActive: () -> Boolean,
-        nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome {
-        val configuration = HubConfig.read(context)
-        if (!HubEndpointPolicy.validEndpoint(configuration.endpoint)) {
-            return HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
+    fun routeRegistry(context: Context): HubRouteRegistry =
+        // 进程级单例：复用已解析订阅与索引，避免每次构造 repository 或切台重复解析整份 JSON。
+        sharedRouteRegistry ?: synchronized(this) {
+            sharedRouteRegistry ?: HubRouteRegistry(store(context)).also { sharedRouteRegistry = it }
         }
-        val coordinator = HubSubscriptionCoordinator(
-            store = HubWiring.store(context),
+
+    fun isHubConfigured(context: Context): Boolean =
+        HubEndpointPolicy.validEndpoint(HubConfig.read(context.applicationContext).endpoint)
+
+    fun coordinator(
+        context: Context,
+        repository: CatalogRepository = repository(context),
+    ): HubSubscriptionCoordinator? {
+        val appContext = context.applicationContext
+        val configuration = HubConfig.read(appContext)
+        if (!HubEndpointPolicy.validEndpoint(configuration.endpoint)) return null
+        return HubSubscriptionCoordinator(
+            store = store(appContext),
             client = HubSubscriptionClient(
                 endpoint = configuration.endpoint,
-                identity = com.kantv.app.diagnostics.HubFeedbackIdentity.of(context),
+                identity = com.kantv.app.diagnostics.HubFeedbackIdentity.of(appContext),
             ),
             sink = repository,
-            aliasCache = ChannelAliasStore.of(context),
-            onProtocolNote = { notice -> HubProtocolNotices.record(context, notice) },
+            aliasCache = ChannelAliasStore.of(appContext),
+            onProtocolNote = { notice -> HubProtocolNotices.record(appContext, notice) },
             // P0-2 方案 C：名单指纹变化只留痕（客户端无跨启动持久的 url_key 归因缓存，
             // 指纹在 signed_params 内 -> ETag 变化 -> 下次刷新必拉新 payload 自愈）。
             onSignedParamsFingerprintChange = { previous, current ->
@@ -104,8 +115,82 @@ internal object HubRefreshWorkerSupport {
                 )
             },
         )
-        return coordinator.refresh(force = force, playbackActive = playbackActive, nowMs = nowMs)
     }
+
+    suspend fun syncIfDue(
+        context: Context,
+        minIntervalMs: Long = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
+        repository: CatalogRepository = repository(context),
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome =
+        coordinator(context, repository)?.syncIfDue(
+            minIntervalMs = minIntervalMs,
+            playbackActive = playbackActive,
+            nowMs = nowMs,
+        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
+
+    suspend fun forceSync(
+        context: Context,
+        repository: CatalogRepository = repository(context),
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome =
+        coordinator(context, repository)?.forceSync(
+            playbackActive = playbackActive,
+            nowMs = nowMs,
+        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
+
+    suspend fun syncOnPlaybackFailed(
+        context: Context,
+        minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS,
+        repository: CatalogRepository = repository(context),
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome =
+        coordinator(context, repository)?.syncOnPlaybackFailed(
+            minIntervalMs = minIntervalMs,
+            playbackActive = playbackActive,
+            nowMs = nowMs,
+        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
+
+    suspend fun syncForPlaybackRecovery(
+        context: Context,
+        minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_RECOVERY_SYNC_MIN_INTERVAL_MS,
+        repository: CatalogRepository = repository(context),
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean =
+        coordinator(context, repository)?.syncForPlaybackRecovery(
+            minIntervalMs = minIntervalMs,
+            nowMs = nowMs,
+        ) ?: false
+
+    suspend fun applyDeferredIfAny(
+        context: Context,
+        repository: CatalogRepository = repository(context),
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long? = null,
+    ): HubRefreshOutcome? =
+        coordinator(context, repository)?.applyDeferredIfAny(
+            nowMs = nowMs,
+            playbackActive = playbackActive,
+        )
+}
+
+/** 投递通道的执行封装：只为复用与可读性存在，本身不含业务策略。 */
+internal object HubRefreshWorkerSupport {
+    suspend fun refresh(
+        context: Context,
+        repository: CatalogRepository,
+        force: Boolean,
+        playbackActive: () -> Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome =
+        HubWiring.coordinator(context, repository)?.refresh(
+            force = force,
+            playbackActive = playbackActive,
+            nowMs = nowMs,
+        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
 }
 
 /**

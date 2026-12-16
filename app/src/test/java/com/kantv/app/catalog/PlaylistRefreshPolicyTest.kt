@@ -1,5 +1,6 @@
 package com.kantv.app.catalog
 
+import androidx.work.ExistingWorkPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,6 +9,11 @@ import java.net.SocketTimeoutException
 
 class PlaylistRefreshPolicyTest {
     private val nowMs = 2 * PlaylistRefreshPolicy.REFRESH_INTERVAL_MS
+
+    @Test fun `manual force refresh uses REPLACE policy while non-force uses KEEP`() {
+        assertEquals(ExistingWorkPolicy.REPLACE, PlaylistRefreshScheduler.manualWorkPolicy(force = true))
+        assertEquals(ExistingWorkPolicy.KEEP, PlaylistRefreshScheduler.manualWorkPolicy(force = false))
+    }
 
     @Test fun `refresh is due only when both attempt and success are stale`() {
         assertTrue(PlaylistRefreshPolicy.shouldRefresh(subscription(attempt = 0, success = 0), nowMs))

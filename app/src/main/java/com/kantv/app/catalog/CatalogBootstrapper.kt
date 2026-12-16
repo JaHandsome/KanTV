@@ -12,10 +12,17 @@ import kotlinx.coroutines.withContext
 interface CatalogBootstrapStore {
     var officialRevision: String?
     var bundledChecked: Boolean
+    var dedupedRevision: String?
+        get() = null
+        set(_) {}
 }
 
-data class CatalogBootstrapResult(val updatedOfficial: Boolean, val checkedBundled: Boolean) {
-    val reusedLocal: Boolean get() = !updatedOfficial && !checkedBundled
+data class CatalogBootstrapResult(
+    val updatedOfficial: Boolean,
+    val checkedBundled: Boolean,
+    val ranDedupe: Boolean = false,
+) {
+    val reusedLocal: Boolean get() = !updatedOfficial && !checkedBundled && !ranDedupe
 }
 
 /** No network work. Persist completion only after the associated database operation succeeds. */
@@ -29,6 +36,7 @@ class CatalogBootstrapper(
         ensureOfficial: suspend () -> Unit,
         ensureBundled: suspend () -> Unit,
         onPreparing: suspend (firstInstall: Boolean) -> Unit = {},
+        ensureDeduped: (suspend () -> Unit)? = null,
     ): CatalogBootstrapResult = mutex.withLock {
         upgradeGuard?.run()
         val existing = hasChannels()
@@ -38,12 +46,34 @@ class CatalogBootstrapper(
         if (officialNeeded) {
             ensureOfficial()
             store.officialRevision = revision
+            // ensureOfficialWebChannels() already runs the full identity-safe variant dedupe.
+            store.dedupedRevision = revision
         }
         if (bundledNeeded) {
             ensureBundled()
             store.bundledChecked = true
         }
-        CatalogBootstrapResult(officialNeeded, bundledNeeded)
+        val dedupeNeeded = !officialNeeded && existing && ensureDeduped != null && store.dedupedRevision != revision
+        if (dedupeNeeded) {
+            ensureDeduped!!()
+            store.dedupedRevision = revision
+        }
+        CatalogBootstrapResult(officialNeeded, bundledNeeded, dedupeNeeded)
+    }
+
+    /**
+     * Standalone steady-state guard for startup dedupe: runs [dedupe] at most once per [revision]
+     * when the catalog already has channels, skipping redundant full-table decrypts on subsequent starts.
+     */
+    suspend fun ensureDedupedIfNeeded(
+        revision: String,
+        hasChannels: suspend () -> Boolean,
+        dedupe: suspend () -> Unit,
+    ): Boolean = mutex.withLock {
+        if (store.dedupedRevision == revision || !hasChannels()) return@withLock false
+        dedupe()
+        store.dedupedRevision = revision
+        true
     }
 
     private companion object { val mutex = Mutex() }
@@ -57,6 +87,9 @@ class SharedPreferencesBootstrapStore(context: Context) : CatalogBootstrapStore 
     override var bundledChecked: Boolean
         get() = prefs.getBoolean("bundled_checked", false)
         set(value) { check(prefs.edit().putBoolean("bundled_checked", value).commit()) }
+    override var dedupedRevision: String?
+        get() = prefs.getString("deduped_revision", null)
+        set(value) { check(prefs.edit().putString("deduped_revision", value).commit()) }
 }
 
 object OfficialCatalogRevision {

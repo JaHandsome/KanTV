@@ -9,6 +9,7 @@ class CatalogBootstrapperTest {
     private class Store : CatalogBootstrapStore {
         override var officialRevision: String? = null
         override var bundledChecked = false
+        override var dedupedRevision: String? = null
     }
 
     @Test fun secondLaunchDoesNotSeedReadAssetOrRefreshOfficialAgain() = runTest {
@@ -16,12 +17,72 @@ class CatalogBootstrapperTest {
         var present = false
         var official = 0
         var bundled = 0
-        suspend fun run() = CatalogBootstrapper(store).prepare("same", { present },
-            { official++; present = true }, { bundled++ })
+        var dedupes = 0
+        suspend fun run() = CatalogBootstrapper(store).prepare(
+            revision = "same",
+            hasChannels = { present },
+            ensureOfficial = { official++; present = true },
+            ensureBundled = { bundled++ },
+            ensureDeduped = { dedupes++ },
+        )
         assertFalse(run().reusedLocal)
         assertTrue(run().reusedLocal)
         assertEquals(1, official)
         assertEquals(1, bundled)
+        assertEquals(0, dedupes)
+        assertEquals("same", store.dedupedRevision)
+    }
+
+    @Test fun steadyStateDedupeRunsOnceOnUpgradeAndSkipsSubsequentStarts() = runTest {
+        val store = Store().apply {
+            officialRevision = "rev-1"
+            bundledChecked = true
+            dedupedRevision = null
+        }
+        var dedupes = 0
+        val first = CatalogBootstrapper(store).prepare(
+            revision = "rev-1",
+            hasChannels = { true },
+            ensureOfficial = { error("official should not rerun") },
+            ensureBundled = { error("bundled should not rerun") },
+            ensureDeduped = { dedupes++ },
+        )
+        assertTrue(first.ranDedupe)
+        assertFalse(first.reusedLocal)
+        assertEquals(1, dedupes)
+        assertEquals("rev-1", store.dedupedRevision)
+
+        val second = CatalogBootstrapper(store).prepare(
+            revision = "rev-1",
+            hasChannels = { true },
+            ensureOfficial = { error("official should not rerun") },
+            ensureBundled = { error("bundled should not rerun") },
+            ensureDeduped = { dedupes++ },
+        )
+        assertFalse(second.ranDedupe)
+        assertTrue(second.reusedLocal)
+        assertEquals(1, dedupes)
+    }
+
+    @Test fun standaloneDedupeGuardSkipsUnchangedRevisionAndRetriesAfterFailure() = runTest {
+        val store = Store()
+        var calls = 0
+        var failed = false
+        try {
+            CatalogBootstrapper(store).ensureDedupedIfNeeded("rev-2", { true }) {
+                calls++
+                error("db busy")
+            }
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertNull(store.dedupedRevision)
+
+        assertTrue(CatalogBootstrapper(store).ensureDedupedIfNeeded("rev-2", { true }) { calls++ })
+        assertFalse(CatalogBootstrapper(store).ensureDedupedIfNeeded("rev-2", { true }) { calls++ })
+        assertEquals(2, calls)
+        assertEquals("rev-2", store.dedupedRevision)
     }
 
     @Test fun changedDirectoryOnlyUpdatesOfficialAndPreservesBundledDecision() = runTest {

@@ -40,11 +40,20 @@ class DefaultEpgRepository(
     private val client: EpgHttpClient = UrlConnectionEpgHttpClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val freshForMs: Long = 6 * 60 * 60 * 1000L,
+    private val retryCooldownMs: Long = RETRY_COOLDOWN_MS,
 ) : EpgRepository {
     private val cacheRoot = File(cacheDir, "epg")
     private val loadMutex = Mutex()
     private var legacyCacheChecked = false
     private var memoryEntry: MemoryGuide? = null
+    // 按源地址独立缓存已解析的 XMLTV 节目库，与频道列表签名解耦：增删频道无需重下或重解析 XML。
+    private val parsedSources = linkedMapOf<String, ParsedSourceCache>()
+    // 按源地址独立记录失败退避，避免不可达的备源（如 GitHub）污染主源新鲜度或触发 5 分钟重试风暴。
+    private val sourceFailures = linkedMapOf<String, SourceFailureState>()
+
+    @Volatile
+    internal var parseCount: Int = 0
+        private set
 
     companion object {
         @Volatile private var shared: DefaultEpgRepository? = null
@@ -99,7 +108,7 @@ class DefaultEpgRepository(
             nowMs - successAt in 0..freshForMs
         }
         EpgSourceState.STALE_CACHE, EpgSourceState.UNAVAILABLE ->
-            nowMs - guide.status.attemptedAtMs in 0..RETRY_COOLDOWN_MS
+            nowMs - guide.status.attemptedAtMs in 0..retryCooldownMs
     }
 
     private fun loadSources(
@@ -130,25 +139,22 @@ class DefaultEpgRepository(
                 sourceResults.mapNotNull { it.failure }.lastOrNull() ?: EpgFailureCode.INVALID_DATA,
             )
         }
-        val incomplete = schedules.size < channels.size
-        val usedStale = sourceResults.any { result ->
-            result.state == EpgSourceState.STALE_CACHE && result.schedules.isNotEmpty()
-        }
-        val relevantFailure = (usedStale || incomplete)
-            .takeIf { it }
-            ?.let { sourceResults.mapNotNull { result -> result.failure }.lastOrNull() }
+        // 只按实际产出节目单的源计算新鲜度与状态：备源不可达不能把主源的新鲜节目单降级为 STALE_CACHE。
+        val contributing = sourceResults.filter { it.schedules.isNotEmpty() }
+        val staleFailure = contributing.firstOrNull { it.state == EpgSourceState.STALE_CACHE }?.failure
+        val usedStale = contributing.any { it.state == EpgSourceState.STALE_CACHE }
         val state = when {
-            usedStale || relevantFailure != null -> EpgSourceState.STALE_CACHE
-            sourceResults.any { it.state == EpgSourceState.NETWORK } -> EpgSourceState.NETWORK
+            usedStale -> EpgSourceState.STALE_CACHE
+            contributing.any { it.state == EpgSourceState.NETWORK } -> EpgSourceState.NETWORK
             else -> EpgSourceState.CACHE
         }
         return EpgGuide(
             schedules = schedules,
             status = EpgLoadStatus(
                 state = state,
-                lastSuccessAtMs = sourceResults.mapNotNull { it.lastSuccessAtMs }.minOrNull(),
+                lastSuccessAtMs = contributing.mapNotNull { it.lastSuccessAtMs }.minOrNull(),
                 attemptedAtMs = nowMs,
-                failure = relevantFailure,
+                failure = staleFailure,
             ),
             matchStats = EpgMatchStats(
                 requestedChannels = channels.size,
@@ -164,62 +170,105 @@ class DefaultEpgRepository(
         forceRefresh: Boolean,
         nowMs: Long,
     ): SourceGuide {
+        val inMemory = parsedSources[sourceUrl]
+        if (!forceRefresh && inMemory != null && nowMs - inMemory.lastSuccessAtMs in 0..freshForMs) {
+            return SourceGuide(inMemory.feed.match(channels), EpgSourceState.CACHE, inMemory.lastSuccessAtMs, null)
+        }
         val cache = cacheFor(sourceUrl)
-        val cached = cache.read()?.takeIf { it.sourceUrl == sourceUrl }
+        val cached = if (inMemory != null && !forceRefresh) null else cache.read()?.takeIf { it.sourceUrl == sourceUrl }
         if (!forceRefresh && cached != null && nowMs - cached.lastSuccessAtMs in 0..freshForMs) {
-            parseSchedules(cached.payload, channels)?.let { schedules ->
-                return SourceGuide(schedules, EpgSourceState.CACHE, cached.lastSuccessAtMs, null)
+            parseFeed(cached.payload)?.let { feed ->
+                parsedSources[sourceUrl] = ParsedSourceCache(feed, cached.lastSuccessAtMs, cached.etag, cached.lastModified)
+                return SourceGuide(feed.match(channels), EpgSourceState.CACHE, cached.lastSuccessAtMs, null)
             }
         }
+        val failure = sourceFailures[sourceUrl]
+        if (!forceRefresh && failure != null && nowMs >= failure.failedAtMs && nowMs < failure.nextRetryAtMs) {
+            return staleSource(sourceUrl, inMemory, cached, channels, failure.code)
+        }
+        val validatorEtag = inMemory?.etag ?: cached?.etag
+        val validatorLastModified = inMemory?.lastModified ?: cached?.lastModified
         val response = runCatching {
-            client.fetch(sourceUrl, cached?.etag, cached?.lastModified)
+            client.fetch(sourceUrl, validatorEtag, validatorLastModified)
         }.getOrElse { EpgHttpResult.Failed(EpgFailureCode.NETWORK) }
         return when (response) {
             is EpgHttpResult.Modified -> {
-                val schedules = parseSchedules(response.payload, channels)
-                if (schedules == null) {
-                    staleSource(cached, channels, EpgFailureCode.INVALID_DATA)
+                val feed = parseFeed(response.payload)
+                if (feed == null) {
+                    recordSourceFailure(sourceUrl, nowMs, EpgFailureCode.INVALID_DATA)
+                    staleSource(sourceUrl, inMemory, cached, channels, EpgFailureCode.INVALID_DATA)
                 } else {
+                    sourceFailures.remove(sourceUrl)
+                    parsedSources[sourceUrl] = ParsedSourceCache(feed, nowMs, response.etag, response.lastModified)
                     runCatching { cache.write(response.payload, nowMs, response.etag, response.lastModified, sourceUrl) }
-                    SourceGuide(schedules, EpgSourceState.NETWORK, nowMs, null)
+                    SourceGuide(feed.match(channels), EpgSourceState.NETWORK, nowMs, null)
                 }
             }
-            EpgHttpResult.NotModified -> if (cached == null) {
-                SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, EpgFailureCode.CACHE_IO)
-            } else {
-                val schedules = parseSchedules(cached.payload, channels)
-                if (schedules == null) {
-                    SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, EpgFailureCode.INVALID_DATA)
+            EpgHttpResult.NotModified -> {
+                val feed = inMemory?.feed ?: cached?.let { parseFeed(it.payload) }
+                if (feed == null) {
+                    val code = if (inMemory == null && cached == null) EpgFailureCode.CACHE_IO else EpgFailureCode.INVALID_DATA
+                    recordSourceFailure(sourceUrl, nowMs, code)
+                    SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, code)
                 } else {
+                    sourceFailures.remove(sourceUrl)
+                    val resolvedEtag = inMemory?.etag ?: cached?.etag
+                    val resolvedLastModified = inMemory?.lastModified ?: cached?.lastModified
+                    parsedSources[sourceUrl] = ParsedSourceCache(feed, nowMs, resolvedEtag, resolvedLastModified)
                     // A 304 validates only this source and starts its own freshness window.
-                    runCatching {
-                        cache.write(cached.payload, nowMs, cached.etag, cached.lastModified, sourceUrl)
+                    (cached ?: cache.read()?.takeIf { it.sourceUrl == sourceUrl })?.let { entry ->
+                        runCatching {
+                            cache.write(entry.payload, nowMs, entry.etag, entry.lastModified, sourceUrl)
+                        }
                     }
-                    SourceGuide(schedules, EpgSourceState.CACHE, nowMs, null)
+                    SourceGuide(feed.match(channels), EpgSourceState.CACHE, nowMs, null)
                 }
             }
-            is EpgHttpResult.Failed -> staleSource(cached, channels, response.code)
+            is EpgHttpResult.Failed -> {
+                recordSourceFailure(sourceUrl, nowMs, response.code)
+                staleSource(sourceUrl, inMemory, cached, channels, response.code)
+            }
         }
     }
 
+    private fun recordSourceFailure(sourceUrl: String, nowMs: Long, code: EpgFailureCode) {
+        val nextCount = (sourceFailures[sourceUrl]?.consecutiveFailures ?: 0) + 1
+        val multiplier = when {
+            nextCount <= 1 -> 1L
+            nextCount == 2 -> 3L
+            else -> 6L
+        }
+        sourceFailures[sourceUrl] = SourceFailureState(
+            failedAtMs = nowMs,
+            consecutiveFailures = nextCount,
+            nextRetryAtMs = nowMs + retryCooldownMs * multiplier,
+            code = code,
+        )
+    }
+
     private fun staleSource(
+        sourceUrl: String,
+        inMemory: ParsedSourceCache?,
         cached: EpgCacheEntry?,
         channels: List<EpgChannelRef>,
         failure: EpgFailureCode,
     ): SourceGuide {
-        val schedules = cached?.let { parseSchedules(it.payload, channels) }
-        return if (cached != null && schedules != null) {
-            SourceGuide(schedules, EpgSourceState.STALE_CACHE, cached.lastSuccessAtMs, failure)
+        if (inMemory != null) {
+            return SourceGuide(inMemory.feed.match(channels), EpgSourceState.STALE_CACHE, inMemory.lastSuccessAtMs, failure)
+        }
+        val entry = cached ?: cacheFor(sourceUrl).read()?.takeIf { it.sourceUrl == sourceUrl }
+        val feed = entry?.let { parseFeed(it.payload) }
+        return if (entry != null && feed != null) {
+            parsedSources[sourceUrl] = ParsedSourceCache(feed, entry.lastSuccessAtMs, entry.etag, entry.lastModified)
+            SourceGuide(feed.match(channels), EpgSourceState.STALE_CACHE, entry.lastSuccessAtMs, failure)
         } else {
             SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, failure)
         }
     }
 
-    private fun parseSchedules(
-        payload: ByteArray,
-        channels: List<EpgChannelRef>,
-    ): Map<String, EpgChannelSchedule>? = runCatching {
-        XmlTvParser.parse(ByteArrayInputStream(payload), channels)
+    private fun parseFeed(payload: ByteArray): XmlTvFeed? = runCatching {
+        parseCount++
+        XmlTvParser.parseFeed(ByteArrayInputStream(payload))
     }.getOrNull()
 
     private fun cacheFor(sourceUrl: String): EpgDiskCache =
@@ -306,6 +355,20 @@ private data class EpgCacheEntry(
 )
 
 private data class MemoryGuide(val channelSignature: String, val guide: EpgGuide)
+
+private data class ParsedSourceCache(
+    val feed: XmlTvFeed,
+    val lastSuccessAtMs: Long,
+    val etag: String?,
+    val lastModified: String?,
+)
+
+private data class SourceFailureState(
+    val failedAtMs: Long,
+    val consecutiveFailures: Int,
+    val nextRetryAtMs: Long,
+    val code: EpgFailureCode,
+)
 
 private data class SourceGuide(
     val schedules: Map<String, EpgChannelSchedule>,

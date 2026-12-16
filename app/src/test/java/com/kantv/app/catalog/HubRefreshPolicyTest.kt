@@ -32,7 +32,7 @@ class HubRefreshPolicyTest {
         assertEquals(HubCatalogSource.NONE, HubRefreshPolicy.catalogSource(state, hasChannels = false))
     }
 
-    @Test fun `pending payload is due once playback has stopped`() {
+    @Test fun `pending payload from legacy upgrade is always due for promotion`() {
         val pending = HubSubscriptionState(
             etag = "\"v2\"",
             seq = 42L,
@@ -43,16 +43,53 @@ class HubRefreshPolicyTest {
         )
         assertTrue(pending.hasPendingApply)
         assertTrue(HubRefreshPolicy.shouldApplyPending(pending, playbackActive = false))
-        assertFalse(HubRefreshPolicy.shouldApplyPending(pending, playbackActive = true))
+        assertTrue(HubRefreshPolicy.shouldApplyPending(pending, playbackActive = true))
         val applied = pending.copy(appliedPayload = pending.pendingPayload, pendingPayload = null, lastAppliedEtag = "\"v2\"")
         assertFalse(HubRefreshPolicy.shouldApplyPending(applied, playbackActive = false))
     }
 
-    @Test fun `refresh is hourly once attempted`() {
-        val attempted = HubSubscriptionState(lastAttemptAtMs = 10_000L, lastSuccessAtMs = 10_000L, appliedPayload = "{}")
+    @Test fun `refresh respects custom minIntervalMs and fixed 2h max payload age`() {
+        val attempted = HubSubscriptionState(
+            etag = "\"v1\"",
+            lastAttemptAtMs = 10_000L,
+            lastSuccessAtMs = 10_000L,
+            appliedPayload = "{}",
+        )
+        assertEquals(2L * 60L * 60L * 1_000L, HubRefreshPolicy.MAX_PAYLOAD_AGE_MS)
         assertFalse(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L + HubRefreshPolicy.REFRESH_INTERVAL_MS - 1))
         assertTrue(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L + HubRefreshPolicy.REFRESH_INTERVAL_MS))
         assertTrue(HubRefreshPolicy.shouldRefresh(attempted, nowMs = 10_000L, force = true))
+
+        // Foreground short cadence (e.g. 5m) triggers refresh without omitting If-None-Match before 2h.
+        val fiveMinLater = 10_000L + HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS
+        assertFalse(HubRefreshPolicy.shouldRefresh(attempted, nowMs = fiveMinLater - 1, minIntervalMs = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS))
+        assertTrue(HubRefreshPolicy.shouldRefresh(attempted, nowMs = fiveMinLater, minIntervalMs = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS))
+        assertFalse(HubRefreshPolicy.shouldOmitIfNoneMatch(attempted, nowMs = fiveMinLater))
+        assertFalse(HubRefreshPolicy.shouldOmitIfNoneMatch(attempted, nowMs = 10_000L + 60L * 60L * 1_000L))
+        assertTrue(HubRefreshPolicy.shouldOmitIfNoneMatch(attempted, nowMs = 10_000L + HubRefreshPolicy.MAX_PAYLOAD_AGE_MS))
+    }
+
+    @Test fun `failure backoff escalates 30s to 2m to 5m instead of 60m lockout`() {
+        assertEquals(30_000L, HubRefreshPolicy.failureBackoffMs(1))
+        assertEquals(120_000L, HubRefreshPolicy.failureBackoffMs(2))
+        assertEquals(300_000L, HubRefreshPolicy.failureBackoffMs(3))
+        assertEquals(300_000L, HubRefreshPolicy.failureBackoffMs(10))
+
+        val store = HubSubscriptionStore()
+        store.recordAttempt(10_000L)
+        store.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 10_000L)
+        assertFalse(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 39_999L))
+        assertTrue(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 40_000L))
+
+        store.recordAttempt(40_000L)
+        store.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 40_000L)
+        assertFalse(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 159_999L))
+        assertTrue(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 160_000L))
+
+        store.recordAttempt(160_000L)
+        store.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 160_000L)
+        assertFalse(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 459_999L))
+        assertTrue(HubRefreshPolicy.shouldRefresh(store.state(), nowMs = 460_000L))
     }
 
     @Test fun `304 keeps the previous catalog and never rebuilds`() {
@@ -98,11 +135,11 @@ class HubRefreshPolicyTest {
         assertFalse(decision.shouldReportSchemaMismatch)
     }
 
-    @Test fun `playback is never interrupted by a new subscription`() {
+    @Test fun `subscription applies silently during active playback under B1`() {
         val decision = HubRefreshPolicy.decide(fetched(schema = 2), playbackActive = true, supportedSchema = 2)
-        assertEquals(HubApplyAction.DEFER_UNTIL_PLAYBACK_STOPPED, decision.action)
-        assertEquals(HubApplyReason.PLAYBACK_ACTIVE, decision.reason)
-        assertFalse(decision.shouldRebuildCatalog)
+        assertEquals(HubApplyAction.APPLY, decision.action)
+        assertEquals(HubApplyReason.FETCH_SUCCEEDED, decision.reason)
+        assertTrue(decision.shouldRebuildCatalog)
     }
 
     @Test fun `bundled fallback is used only before the first successful subscription`() {
@@ -260,7 +297,7 @@ class HubRefreshPolicyTest {
         )
     }
 
-    @Test fun `subscription fetched during playback is cached but not applied until playback stops`() = runBlocking {
+    @Test fun `subscription fetched during playback applies silently without pending lag`() = runBlocking {
         val transport = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v3\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
         )
@@ -269,58 +306,29 @@ class HubRefreshPolicyTest {
         val aliasCache = ChannelAliasCache(InMemoryChannelAliasPersistence())
         val coordinator = coordinator(transport, sink, store, aliasCache)
 
-        val deferred = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 5_000L)
-        assertEquals(HubRefreshOutcome.Deferred(42L), deferred)
-        assertTrue(sink.applied.isEmpty())
-        // 别名表也不得在播放中改写
-        assertTrue(aliasCache.current().isEmpty)
-        assertNull(store.state().appliedPayload)
-        assertNotNull(store.state().pendingPayload)
-        assertEquals(PAYLOAD, store.state().pendingPayload)
-        assertTrue(store.state().hasSuccessfulSubscription)
-        assertNull(coordinator.applyDeferredIfAny(nowMs = 5_500L, playbackActive = { true }))
-        assertTrue(sink.applied.isEmpty())
-        assertTrue(aliasCache.current().isEmpty)
-
-        val applied = coordinator.applyDeferredIfAny(nowMs = 6_000L)
+        val applied = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 5_000L)
         assertTrue(applied is HubRefreshOutcome.Applied)
-        assertNull(store.state().pendingPayload)
-        assertEquals(PAYLOAD, store.state().appliedPayload)
         assertEquals(1, sink.applied.size)
+        assertEquals(PAYLOAD, store.state().appliedPayload)
+        assertNull(store.state().pendingPayload)
+        assertFalse(store.state().hasPendingApply)
         assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliasCache.current()))
     }
 
-    @Test fun `deferred payload is applied when seq stays and the etag changes`() = runBlocking {
+    @Test fun `legacy pending payload with changed etag and same seq promotes cleanly`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C").replace("\"无线新闻\"", "\"新别名\"")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-        )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val aliases = ChannelAliasCache(InMemoryChannelAliasPersistence())
-        val coordinator = coordinator(transport, sink, store, aliases)
+        val coordinator = coordinator(FakeTransport(), sink, store, aliases)
         val registry = HubRouteRegistry(store)
         val id = HubChannelIdentity.internalId("無線新聞台")
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        val deferred = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
-        assertEquals(HubRefreshOutcome.Deferred(42L), deferred)
-        assertEquals(1, sink.applied.size)
-        assertEquals(42L, store.state().seq)
-        assertEquals(42L, store.state().lastAppliedSeq)
-        assertEquals("\"v2\"", store.state().etag)
-        val before = store.state()
-        assertNull(coordinator.applyDeferredIfAny(nowMs = 2_500L, playbackActive = { true }))
-        assertEquals(before, store.state())
-        assertEquals(PAYLOAD, before.appliedPayload)
-        assertEquals(updated, before.pendingPayload)
-        assertEquals(1, sink.applied.size)
-        assertEquals("無線新聞台", ChannelIdentity.resolveChannelId("无线新闻", aliases.current()))
-        assertNull(ChannelIdentity.resolveChannelId("新别名", aliases.current()))
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordSuccess(updated, "\"v2\"", seq = 42L, nowMs = 2_000L, applied = false)
         assertTrue(registry.plansForInternal(id).single().uri.endsWith("token=B"))
 
-        val applied = coordinator.applyDeferredIfAny(nowMs = 3_000L, playbackActive = { false })
+        val applied = coordinator.applyDeferredIfAny(nowMs = 3_000L, playbackActive = { true })
         assertTrue(applied is HubRefreshOutcome.Applied)
         assertEquals(updated, store.state().appliedPayload)
         assertNull(store.state().pendingPayload)
@@ -342,17 +350,11 @@ class HubRefreshPolicyTest {
         }
         val file = folder.root.resolve("subscription.json")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, file))
-        val old = HubSubscriptionState(
-            seq = 42L, lastAppliedSeq = 41L, pendingPayload = PAYLOAD, lastSuccessAtMs = 1_000L,
-            status = HubSubscriptionStatus.SUCCESS,
-        )
         assertNull(HubRouteRegistry(store).subscription())
         val sink = RecordingSink()
         val transport = FakeTransport()
         val coordinator = coordinator(transport, sink, store)
 
-        assertNull(coordinator.applyDeferredIfAny(1_500L) { true })
-        assertEquals(old, store.state())
         assertTrue(coordinator.applyDeferredIfAny(2_000L) { false } is HubRefreshOutcome.Applied)
         assertEquals(42L, sink.applied.single().seq)
         assertEquals(42L, store.state().lastAppliedSeq)
@@ -363,46 +365,21 @@ class HubRefreshPolicyTest {
         assertEquals(0, transport.calls)
     }
 
-    @Test fun firstDeferredFetchUsesItsOwnValidatorAndStaysInvisibleOn304() = runBlocking {
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 304),
-        )
-        val store = HubSubscriptionStore()
-        val sink = RecordingSink()
-        val coordinator = coordinator(transport, sink, store)
-        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 1_000L)
-        val result = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
-
-        assertEquals(HubRefreshOutcome.Unchanged, result)
-        assertEquals(listOf(null, "\"v1\""), transport.observedIfNoneMatch)
-        assertTrue(sink.applied.isEmpty())
-        assertEquals(PAYLOAD, store.state().pendingPayload)
-        assertNull(HubRouteRegistry(store).subscription())
-    }
-
-    @Test fun `idle refresh applies a deferred payload before the next fetch is due`() = runBlocking {
+    @Test fun `not-due refresh promotes any legacy pending payload without touching network`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-        )
+        val transport = FakeTransport()
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        assertEquals(
-            HubRefreshOutcome.Deferred(42L),
-            coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L),
-        )
-        assertEquals(1, sink.applied.size)
-        assertTrue(store.state().hasPendingApply)
+        store.recordAttempt(1_000L)
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordAttempt(2_000L)
+        store.recordSuccess(updated, "\"v2\"", seq = 42L, nowMs = 2_000L, applied = false)
 
-        // 进程重启后播放标志已空，但距上次拉取还不到一小时。停播补应用不能干等下一次网络。
-        val caughtUp = coordinator.refresh(force = false, playbackActive = { false }, nowMs = 3_000L)
+        val caughtUp = coordinator.refresh(force = false, playbackActive = { true }, nowMs = 3_000L)
         assertTrue(caughtUp is HubRefreshOutcome.Applied)
-        assertEquals(2, transport.calls)
+        assertEquals(0, transport.calls)
         assertEquals(
             "https://example.invalid/news.m3u8?sig=A&token=C",
             sink.applied.last().channels.single().routes.single().url,
@@ -410,47 +387,19 @@ class HubRefreshPolicyTest {
         assertFalse(store.state().hasPendingApply)
     }
 
-    @Test fun `deferred payload stays cached while playback is still active`() = runBlocking {
+    @Test fun `304 promotes legacy pending payload without re-fetching`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-        )
+        val transport = FakeTransport(HubHttpResponse(code = 304))
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
-        val stillPlaying = coordinator.refresh(force = false, playbackActive = { true }, nowMs = 3_000L)
-        assertEquals(HubRefreshOutcome.Skipped("NOT_DUE"), stillPlaying)
-        assertEquals(1, sink.applied.size)
-        assertEquals(2, transport.calls)
-        assertTrue(store.state().hasPendingApply)
-    }
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordSuccess(updated, "\"v2\"", seq = 42L, nowMs = 2_000L, applied = false)
 
-    @Test fun `304 after playback stops applies the deferred payload`() = runBlocking {
-        val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-            HubHttpResponse(code = 304),
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val coordinator = coordinator(transport, sink, store)
-
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        assertEquals(
-            HubRefreshOutcome.Deferred(42L),
-            coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L),
-        )
-
-        // If-None-Match 对上的是尚未落目录的 ETag。304 只说明服务端没有更新的正文，
-        // 目录里仍是上一份已应用订阅，必须把缓存补上，且不能再导入一次。
         val caughtUp = coordinator.refresh(force = true, playbackActive = { false }, nowMs = 3_000L)
         assertTrue(caughtUp is HubRefreshOutcome.Applied)
-        assertEquals(2, sink.applied.size)
+        assertEquals(1, sink.applied.size)
         assertEquals(
             "https://example.invalid/news.m3u8?sig=A&token=C",
             sink.applied.last().channels.single().routes.single().url,
@@ -459,45 +408,104 @@ class HubRefreshPolicyTest {
         assertEquals("\"v2\"", transport.observedIfNoneMatch.last())
     }
 
-    @Test fun `304 during playback leaves the deferred payload cached`() = runBlocking {
-        val updated = PAYLOAD.replace("token=B", "token=C")
+    @Test fun `failed refresh preserves last-good snapshot and honors 503 retry-after`() = runBlocking {
         val transport = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
+            HubHttpResponse(code = 503, retryAfterSeconds = 60L),
             HubHttpResponse(code = 304),
         )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
-        val duringPlayback = coordinator.refresh(force = true, playbackActive = { true }, nowMs = 3_000L)
-        assertEquals(HubRefreshOutcome.Unchanged, duringPlayback)
-        assertEquals(1, sink.applied.size)
-        assertTrue(store.state().hasPendingApply)
+        assertTrue(coordinator.forceSync(nowMs = 1_000L) is HubRefreshOutcome.Applied)
+        assertEquals(
+            HubRefreshOutcome.Failed(HubSubscriptionStatus.http(503)),
+            coordinator.syncIfDue(minIntervalMs = 20_000L, nowMs = 30_000L),
+        )
+        assertEquals(PAYLOAD, store.state().appliedPayload)
+        assertEquals(90_000L, store.state().nextRetryAtMs)
+
+        // Within 60s Retry-After window: skipped even if minIntervalMs is 15s.
+        assertEquals(
+            HubRefreshOutcome.Skipped("NOT_DUE"),
+            coordinator.syncIfDue(minIntervalMs = 15_000L, nowMs = 89_999L),
+        )
+        assertEquals(2, transport.calls)
+
+        // Exactly at 60s Retry-After boundary: retries and resets backoff on 304.
+        assertEquals(
+            HubRefreshOutcome.Unchanged,
+            coordinator.syncIfDue(minIntervalMs = HubRefreshPolicy.REFRESH_INTERVAL_MS, nowMs = 90_000L),
+        )
+        assertEquals(3, transport.calls)
+        assertEquals(0, store.state().consecutiveFailures)
+        assertEquals(0L, store.state().nextRetryAtMs)
     }
 
-    @Test fun `failed refresh after playback stops still applies the deferred payload`() = runBlocking {
-        val updated = PAYLOAD.replace("token=B", "token=C")
+    @Test fun `syncForPlaybackRecovery throttles 20s and returns true only on newer applied payload`() = runBlocking {
+        val updated = PAYLOAD.replace("token=B", "token=HEALED")
         val transport = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+            HubHttpResponse(code = 304),
             HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-            HubHttpResponse(code = 503),
+            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
         )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
-        val caughtUp = coordinator.refresh(force = true, playbackActive = { false }, nowMs = 3_000L)
-        assertTrue(caughtUp is HubRefreshOutcome.Applied)
+        // Initial apply.
+        assertTrue(coordinator.syncIfDue(minIntervalMs = 20_000L, nowMs = 1_000L) is HubRefreshOutcome.Applied)
+
+        // Within 20s throttle -> false, 0 extra network calls.
+        assertFalse(coordinator.syncForPlaybackRecovery(minIntervalMs = 20_000L, nowMs = 15_000L))
+        assertEquals(1, transport.calls)
+
+        // At 20s -> 304 Not Modified -> false.
+        assertFalse(coordinator.syncForPlaybackRecovery(minIntervalMs = 20_000L, nowMs = 21_000L))
+        assertEquals(2, transport.calls)
+
+        // At next 20s -> server returns healed payload (even during active playback!) -> true.
+        assertTrue(coordinator.syncForPlaybackRecovery(minIntervalMs = 20_000L, nowMs = 41_000L))
+        assertEquals(3, transport.calls)
+        assertEquals(updated, store.state().appliedPayload)
         assertEquals(
-            "https://example.invalid/news.m3u8?sig=A&token=C",
+            "https://example.invalid/news.m3u8?sig=A&token=HEALED",
             sink.applied.last().channels.single().routes.single().url,
         )
-        assertFalse(store.state().hasPendingApply)
+
+        // Unchanged 200 (identical payload & etag after max payload age) -> returns false.
+        assertFalse(
+            coordinator.syncForPlaybackRecovery(
+                minIntervalMs = 20_000L,
+                nowMs = 41_000L + HubRefreshPolicy.MAX_PAYLOAD_AGE_MS,
+            ),
+        )
+        assertEquals(4, transport.calls)
+    }
+
+    @Test fun `syncOnPlaybackFailed honors 15s debounce and applies updated lineup`() = runBlocking {
+        val updated = PAYLOAD.replace("token=B", "token=FRESH")
+        val transport = FakeTransport(
+            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
+        )
+        val sink = RecordingSink()
+        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val coordinator = coordinator(transport, sink, store)
+
+        assertTrue(coordinator.forceSync(nowMs = 1_000L) is HubRefreshOutcome.Applied)
+        assertEquals(
+            HubRefreshOutcome.Skipped("NOT_DUE"),
+            coordinator.syncOnPlaybackFailed(nowMs = 10_000L),
+        )
+        assertEquals(1, transport.calls)
+
+        val healed = coordinator.syncOnPlaybackFailed(nowMs = 16_000L)
+        assertTrue(healed is HubRefreshOutcome.Applied)
+        assertEquals(2, transport.calls)
+        assertEquals(updated, store.state().appliedPayload)
     }
 
     @Test fun `invalid payload is treated as a failure and keeps the previous result`() = runBlocking {
@@ -543,11 +551,11 @@ class HubRefreshPolicyTest {
         assertEquals("\"v2\"", store.state().lastAppliedEtag)
     }
 
-    @Test fun `playback that stops during the fetch is applied instead of deferred`() = runBlocking {
-        var playing = true
+    @Test fun `playback state changes during fetch still apply cleanly under B1`() = runBlocking {
+        var playing = false
         val transport = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            onRequest = { playing = false },
+            onRequest = { playing = true },
         )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
@@ -561,42 +569,19 @@ class HubRefreshPolicyTest {
         assertFalse(store.state().hasPendingApply)
     }
 
-    @Test fun `playback that starts during the fetch stays deferred`() = runBlocking {
-        var playing = false
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            onRequest = { playing = true },
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val outcome = coordinator(transport, sink, store).refresh(
-            force = true,
-            playbackActive = { playing },
-            nowMs = 2_000L,
-        )
-        assertEquals(HubRefreshOutcome.Deferred(42L), outcome)
-        assertTrue(sink.applied.isEmpty())
-        assertTrue(store.state().hasPendingApply)
-    }
-
-    @Test fun `applying a deferred payload does not discard the refresh already in flight`() = runBlocking {
+    @Test fun `applying a legacy deferred payload does not discard the refresh already in flight`() = runBlocking {
         val pending = PAYLOAD.replace("token=B", "token=C")
         val latest = PAYLOAD.replace("token=B", "token=D")
         val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = pending.toByteArray()),
             HubHttpResponse(code = 200, etag = "\"v3\"", contentType = "application/json", body = latest.toByteArray()),
         )
         val sink = RecordingSink()
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        assertEquals(
-            HubRefreshOutcome.Deferred(42L),
-            coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L),
-        )
-        // 下一轮已经记了尝试、响应还在路上。停播补应用的墙钟更晚，不能把这次响应判成过期。
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordSuccess(pending, "\"v2\"", seq = 42L, nowMs = 2_000L, applied = false)
+        // 下一轮已经记了尝试、响应还在路上。补应用的墙钟更晚，不能把这次响应判成过期。
         store.recordAttempt(3_000L)
         assertTrue(coordinator.applyDeferredIfAny(nowMs = 3_500L) is HubRefreshOutcome.Applied)
         assertEquals(
@@ -617,22 +602,18 @@ class HubRefreshPolicyTest {
 
     @Test fun earlierPromotionTimeCannotLeaveRegistryBehindTheCatalog() = runBlocking {
         val v2 = PAYLOAD.replace("token=B", "token=C").replace("\"seq\": 42", "\"seq\": 43")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = v2.toByteArray()),
-        )
         val store = HubSubscriptionStore()
         val registry = HubRouteRegistry(store)
         val sink = RecordingSink()
-        val coordinator = coordinator(transport, sink, store)
-        coordinator.refresh(force = true, nowMs = 1_000L)
-        coordinator.refresh(force = true, playbackActive = { true }, nowMs = 2_000L)
+        val coordinator = coordinator(FakeTransport(), sink, store)
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordSuccess(v2, "\"v2\"", seq = 43L, nowMs = 2_000L, applied = false)
         assertEquals(42L, registry.subscription()?.seq)
         assertEquals(v2, store.state().pendingPayload)
 
         store.recordAttempt(4_000L)
         assertTrue(coordinator.applyDeferredIfAny(nowMs = 3_000L) is HubRefreshOutcome.Applied)
-        assertEquals(listOf(42L, 43L), sink.applied.map { it.seq })
+        assertEquals(listOf(43L), sink.applied.map { it.seq })
         assertEquals(v2, store.appliedPayload())
         assertEquals(sink.applied.last(), registry.subscription())
         val promoted = store.state()
@@ -647,20 +628,13 @@ class HubRefreshPolicyTest {
 
     @Test fun `deferred apply does not restart the payload freshness clock`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-        )
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val coordinator = coordinator(transport, RecordingSink(), store)
+        val coordinator = coordinator(FakeTransport(), RecordingSink(), store)
         val fetchedAt = 2_000L
         val applyAt = fetchedAt + 90 * 60 * 1_000L
 
-        assertTrue(coordinator.refresh(force = true, nowMs = 1_000L) is HubRefreshOutcome.Applied)
-        assertEquals(
-            HubRefreshOutcome.Deferred(42L),
-            coordinator.refresh(force = true, playbackActive = { true }, nowMs = fetchedAt),
-        )
+        store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
+        store.recordSuccess(updated, "\"v2\"", seq = 42L, nowMs = fetchedAt, applied = false)
         assertTrue(coordinator.applyDeferredIfAny(nowMs = applyAt) is HubRefreshOutcome.Applied)
 
         val state = store.state()

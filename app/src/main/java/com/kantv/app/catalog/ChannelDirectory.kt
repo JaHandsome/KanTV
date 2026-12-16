@@ -2,21 +2,19 @@ package com.kantv.app.catalog
 
 /** Viewer-facing categories, independent of the platform supplying playback. */
 object ChannelDirectory {
-    val categories = listOf("央视", "卫视", "第一财经官网", "体育频道", "少儿频道", "新闻频道", "广东地方", "港澳台", "国际", "教育", "其他地方", "未分类")
+    val categories = listOf("央视", "卫视", "财经", "体育频道", "少儿频道", "新闻频道", "广东地方", "港澳台", "国际", "教育", "其他地方", "未分类")
 
     fun category(name: String, originalGroup: String?): String {
         val normalized = name.uppercase().replace(" ", "")
         return when {
+            normalized.startsWith("CGTN") -> "国际"
+            isCctvChannel(name, normalized) -> "央视"
+            ChannelIdentity.knownKey(null, name) in setOf("finance-yicai", "finance-dfcj") -> "财经"
             isSportsChannel(name) -> "体育频道"
             isChildrenChannel(name) -> "少儿频道"
-            isNewsChannel(name) -> "新闻频道"
-            normalized.startsWith("CGTN") -> "国际"
-            normalized.startsWith("CCTV") || name.startsWith("央视") || name.startsWith("中央") -> "央视"
-            ChannelIdentity.knownKey(null, name) in setOf("finance-yicai", "finance-dfcj") -> "第一财经官网"
+            isNewsChannel(name, normalized, originalGroup) -> "新闻频道"
             name.contains("卫视") || name.contains("衛視") -> "卫视"
-            normalized.startsWith("TVB") || name.contains("無綫") || name.contains("无綫") || name.contains("无线新闻") ||
-                name.contains("翡翠") || name.contains("凤凰") || name.contains("鳳凰") ||
-                originalGroup.orEmpty().contains("港澳台") -> "港澳台"
+            isHongKongMacauTaiwan(name, normalized, originalGroup) -> "港澳台"
             name.contains("教育") || normalized.startsWith("CETV") -> "教育"
             name.startsWith("广东") || originalGroup.orEmpty().contains("广东") ||
                 name in setOf("岭南戏曲", "GRTN 生活") -> "广东地方"
@@ -43,17 +41,24 @@ object ChannelDirectory {
         return match.groupValues[1].toInt() * 2 + if (match.groupValues[2] == "+") 1 else 0
     }
 
+    private fun isCctvChannel(name: String, normalized: String): Boolean =
+        normalized.startsWith("CCTV") || name.startsWith("央视") || name.startsWith("央視") || name.startsWith("中央")
+
+    private fun isHongKongMacauTaiwan(name: String, normalized: String, originalGroup: String?): Boolean =
+        normalized.startsWith("TVB") || name.contains("無綫") || name.contains("无綫") ||
+            name.contains("无线新闻") || name.contains("無線新聞") || name.contains("无线财经") ||
+            name.contains("翡翠") || name.contains("明珠台") || name.contains("凤凰") || name.contains("鳳凰") ||
+            originalGroup.orEmpty().contains("港澳台")
+
     private fun isChildrenChannel(name: String): Boolean =
-        name.contains("少儿") || name.contains("少兒") || name.contains("卡通") ||
-            CCTV_14.matches(name)
+        name.contains("少儿") || name.contains("少兒") || name.contains("卡通")
 
     private fun isSportsChannel(name: String): Boolean =
-        name.contains("体育") || name.contains("體育") ||
-            CCTV_SPORTS.matches(name)
+        name.contains("体育") || name.contains("體育")
 
-    private fun isNewsChannel(name: String): Boolean =
-        name.contains("新闻") || name.contains("新聞") ||
-            CCTV_13.matches(name)
+    private fun isNewsChannel(name: String, normalized: String, originalGroup: String?): Boolean =
+        (name.contains("新闻") || name.contains("新聞")) &&
+            !isHongKongMacauTaiwan(name, normalized, originalGroup)
 
     private data class ChannelSortKey(
         val channel: ChannelEntity,
@@ -62,7 +67,4 @@ object ChannelDirectory {
     )
 
     private val CCTV_NUMBER = Regex("^CCTV[- ]?(\\d+)(\\+)?", RegexOption.IGNORE_CASE)
-    private val CCTV_14 = Regex("^CCTV[- ]?14(?:台|频道)?$", RegexOption.IGNORE_CASE)
-    private val CCTV_SPORTS = Regex("^CCTV[- ]?(5\\+?|16)(?:\\D.*)?$", RegexOption.IGNORE_CASE)
-    private val CCTV_13 = Regex("^CCTV[- ]?13(?:台|频道)?$", RegexOption.IGNORE_CASE)
 }

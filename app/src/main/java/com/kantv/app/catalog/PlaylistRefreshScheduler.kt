@@ -84,10 +84,13 @@ object PlaylistRefreshScheduler {
             .build()
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             MANUAL_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            manualWorkPolicy(force),
             oneTimeRequest(force, constraints),
         )
     }
+
+    internal fun manualWorkPolicy(force: Boolean): ExistingWorkPolicy =
+        if (force) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
 
     private fun oneTimeRequest(force: Boolean, constraints: Constraints) =
         OneTimeWorkRequestBuilder<PlaylistRefreshWorker>()

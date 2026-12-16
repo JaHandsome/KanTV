@@ -267,6 +267,47 @@ class HubSubscriptionStoreTest {
         assertTrue(prefs.contains("last_applied_etag"))
     }
 
+    @Test fun `repeated state reads and metadata updates hit memory cache with zero disk reads`() {
+        val prefs = FakeSharedPreferences()
+        val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
+        val persistence = SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile)
+        val store = HubSubscriptionStore(persistence)
+
+        store.recordSuccess(LEGACY_PAYLOAD, "\"v1\"", seq = 9L, nowMs = 1_000L, applied = true)
+        val readsAfterWrite = persistence.diskReadCount
+
+        repeat(6) {
+            assertEquals(LEGACY_PAYLOAD, store.state().appliedPayload)
+            assertEquals(LEGACY_PAYLOAD, store.appliedPayload())
+        }
+        store.recordAttempt(2_000L)
+        store.recordNotModified(2_500L)
+        assertEquals(LEGACY_PAYLOAD, store.state().appliedPayload)
+        assertEquals(readsAfterWrite, persistence.diskReadCount)
+    }
+
+    @Test fun `failure backoff counters and retry-after persist and reset on 304 or success`() {
+        val prefs = FakeSharedPreferences()
+        val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
+        val writer = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
+        val reader = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
+
+        writer.recordAttempt(1_000L)
+        writer.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 1_000L)
+        assertEquals(1, reader.state().consecutiveFailures)
+        assertEquals(1_000L + HubRefreshPolicy.FAILURE_BACKOFF_INITIAL_MS, reader.state().nextRetryAtMs)
+
+        writer.recordAttempt(40_000L)
+        writer.recordFailure(HubSubscriptionStatus.http(503), 40_000L, retryAfterSeconds = 60L)
+        assertEquals(2, reader.state().consecutiveFailures)
+        assertEquals(100_000L, reader.state().nextRetryAtMs)
+
+        writer.recordAttempt(100_000L)
+        writer.recordNotModified(100_000L)
+        assertEquals(0, reader.state().consecutiveFailures)
+        assertEquals(0L, reader.state().nextRetryAtMs)
+    }
+
     private companion object {
         /** 脱敏 fixture：形状与 v24 payload 一致，不含任何真实流地址。 */
         val LEGACY_PAYLOAD = """

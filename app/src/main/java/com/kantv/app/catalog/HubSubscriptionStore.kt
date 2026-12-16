@@ -6,14 +6,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.IOException
-import java.lang.ref.WeakReference
+import java.lang.ref.SoftReference
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.WeakHashMap
 import javax.net.ssl.SSLException
 
 /**
@@ -44,6 +43,10 @@ data class HubSubscriptionState(
      * 服务端未投递 / 旧版服务端时为 null。用于检测服务端 url_key 语义切换。
      */
     val signedParamsFingerprint: String? = null,
+    /** 连续瞬时失败次数，用于 30s -> 2m -> 5m 退避；成功后清零。 */
+    val consecutiveFailures: Int = 0,
+    /** 下次允许自动重试的时间戳（由失败退避或 HTTP 503 Retry-After 计算）；0 表示按常规间隔。 */
+    val nextRetryAtMs: Long = 0L,
 ) {
     val hasSuccessfulSubscription: Boolean
         get() = lastSuccessAtMs > 0L && (hasPendingApply || !appliedPayload.isNullOrBlank())
@@ -106,6 +109,9 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
 ) : HubSubscriptionPersistence {
     private val pendingFile = File(payloadFile.parentFile, PENDING_FILE_NAME)
     private val alternatePendingFile = File(payloadFile.parentFile, payloadFile.name + ".pending")
+    @Volatile
+    internal var diskReadCount: Int = 0
+        private set
 
     constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
@@ -116,7 +122,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     override fun readAppliedPayload(): String? = synchronized(fileLock) {
         if (!prefs.contains(KEY_STATUS) || legacyPending()) return null
         // 搜索会逐频道取别名和徽章。文件未变时复用已应用正文，避免每个查询都读完整文件。
-        knownPayload(payloadFile) ?: readPayload()
+        readPayloadCached()
     }
 
     override fun read(): HubSubscriptionState? = synchronized(fileLock) {
@@ -124,13 +130,15 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
         // 双槽版本已保存独立的待应用文件，不能把它和已应用文件一起按旧水位隔离。
         if (prefs.getBoolean(KEY_PENDING, false) && !pendingFile.isFile && alternatePendingFile.isFile) {
             replaceFile(alternatePendingFile, pendingFile)
+            storedPayloads.remove(cacheKey(alternatePendingFile))
+            storedPayloads.remove(cacheKey(pendingFile))
         }
         val quarantine = legacyPending()
-        val body = readPayload()
+        val body = readPayloadCached()
         if (quarantine && body != null && payloadFile.isFile) {
             replaceFile(payloadFile, pendingFile)
-            storedPayloads.remove(payloadFile)
-            storedPayloads[pendingFile] = StoredPayload(pendingFile, body)
+            storedPayloads.remove(cacheKey(payloadFile))
+            storedPayloads[cacheKey(pendingFile)] = StoredPayload(pendingFile, body)
         }
         HubSubscriptionState(
             etag = prefs.getString(KEY_ETAG, null),
@@ -138,7 +146,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             appliedPayload = if (quarantine) null else body,
             pendingPayload = when {
                 quarantine -> body
-                prefs.getBoolean(KEY_PENDING, true) -> readPayloadFile(pendingFile)
+                prefs.getBoolean(KEY_PENDING, true) -> knownPayload(pendingFile) ?: readPayloadFile(pendingFile)
                 else -> null
             },
             lastAttemptAtMs = prefs.getLong(KEY_ATTEMPT, 0L),
@@ -148,6 +156,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             status = prefs.getString(KEY_STATUS, HubSubscriptionStatus.NEVER_FETCHED)
                 ?: HubSubscriptionStatus.NEVER_FETCHED,
             signedParamsFingerprint = prefs.getString(KEY_SIGNED_PARAMS_FP, null),
+            consecutiveFailures = prefs.getInt(KEY_CONSECUTIVE_FAILURES, 0),
+            nextRetryAtMs = prefs.getLong(KEY_NEXT_RETRY_AT, 0L),
         )
     }
 
@@ -173,7 +183,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     private fun persistMetadata(state: HubSubscriptionState, bodiesWritten: Boolean) {
-        prefs.edit(commit = true) {
+        prefs.edit(commit = bodiesWritten) {
             // 仅更新时钟与状态时，保留未迁移的旧正文和原来的存储格式。
             if (bodiesWritten) {
                 putBoolean(KEY_PENDING, state.hasPendingApply)
@@ -184,6 +194,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             putLong(KEY_ATTEMPT, state.lastAttemptAtMs)
             putLong(KEY_SUCCESS, state.lastSuccessAtMs)
             putLong(KEY_APPLIED_SEQ, state.lastAppliedSeq)
+            putInt(KEY_CONSECUTIVE_FAILURES, state.consecutiveFailures)
+            putLong(KEY_NEXT_RETRY_AT, state.nextRetryAtMs)
             if (state.etag == null) remove(KEY_ETAG) else putString(KEY_ETAG, state.etag)
             if (state.lastAppliedEtag == null) remove(KEY_APPLIED_ETAG) else putString(KEY_APPLIED_ETAG, state.lastAppliedEtag)
             if (state.signedParamsFingerprint == null) {
@@ -194,27 +206,42 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
         }
     }
 
-    // The body can be 8 MiB. Avoid pinning it between store operations.
+    // The body can be up to 8 MiB. SoftReference keeps it warm across checks while allowing GC under OOM pressure.
     private class StoredPayload(file: File, payload: String) {
-        val text = WeakReference(payload)
+        val text = SoftReference(payload)
         val size = file.length()
         val modified = file.lastModified()
     }
 
+    private fun cacheKey(file: File): String = file.absolutePath
+
     private fun knownPayload(file: File): String? {
-        val known = storedPayloads[file] ?: return null
-        if (!file.isFile || known.size != file.length() || known.modified != file.lastModified()) return null
+        val key = cacheKey(file)
+        val known = storedPayloads[key] ?: return null
+        if (!file.isFile || known.size != file.length() || known.modified != file.lastModified()) {
+            storedPayloads.remove(key)
+            return null
+        }
         return known.text.get()
     }
 
-    private fun readPayloadFile(file: File): String? = runCatching {
-        if (file.isFile) file.readText(Charsets.UTF_8) else null
-    }.getOrNull().also { text ->
-        if (text == null) storedPayloads.remove(file) else storedPayloads[file] = StoredPayload(file, text)
+    private fun readPayloadFile(file: File): String? {
+        if (!file.isFile) {
+            storedPayloads.remove(cacheKey(file))
+            return null
+        }
+        val text = runCatching {
+            diskReadCount++
+            file.readText(Charsets.UTF_8)
+        }.getOrNull()
+        val key = cacheKey(file)
+        if (text == null) storedPayloads.remove(key) else storedPayloads[key] = StoredPayload(file, text)
+        return text
     }
 
-    private fun readPayload(): String? {
-        val fromFile = readPayloadFile(payloadFile)
+    private fun readPayloadCached(): String? {
+        val fromFile = knownPayload(payloadFile) ?: readPayloadFile(payloadFile)
+        if (!prefs.contains(KEY_PAYLOAD)) return fromFile
         val legacy = prefs.getString(KEY_PAYLOAD, null) ?: return fromFile
         if (fromFile == null && runCatching { writePayload(payloadFile, legacy) }.isFailure) return legacy
         prefs.edit { remove(KEY_PAYLOAD) }
@@ -225,7 +252,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     private fun writePayload(file: File, payload: String?) {
         if (payload == null) {
             Files.deleteIfExists(file.toPath())
-            storedPayloads.remove(file)
+            storedPayloads.remove(cacheKey(file))
             return
         }
         if ((knownPayload(file) ?: readPayloadFile(file)) == payload) return
@@ -236,7 +263,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
                 output.fd.sync()
             }
             replaceFile(tmp, file)
-            storedPayloads[file] = StoredPayload(file, payload)
+            storedPayloads[cacheKey(file)] = StoredPayload(file, payload)
         } catch (failure: IOException) {
             if (tmp.isFile) runCatching { tmp.delete() }
             throw failure
@@ -260,8 +287,10 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
 
     private companion object {
         val fileLock = Any()
-        // 所有实例在同一把锁下更新。完整状态读取仍直接读盘，路由只复用已应用文件。
-        val storedPayloads = WeakHashMap<File, StoredPayload>()
+        // 按规范路径缓存正文（最多 8 条 LRU，避免测试中临时路径堆积）；所有实例在同一把锁下共享。
+        val storedPayloads = object : LinkedHashMap<String, StoredPayload>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StoredPayload>?): Boolean = size > 8
+        }
         const val PREFS_NAME = "hub_subscription"
         const val PAYLOAD_FILE_NAME = "hub_subscription_payload.json"
         const val PENDING_FILE_NAME = "hub_subscription_pending_payload.json"
@@ -275,6 +304,8 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
         const val KEY_APPLIED_ETAG = "last_applied_etag"
         const val KEY_STATUS = "status"
         const val KEY_SIGNED_PARAMS_FP = "signed_params_fingerprint"
+        const val KEY_CONSECUTIVE_FAILURES = "consecutive_failures"
+        const val KEY_NEXT_RETRY_AT = "next_retry_at_ms"
     }
 }
 
@@ -301,25 +332,51 @@ class HubSubscriptionStore(
     fun recordAttempt(nowMs: Long): HubSubscriptionState {
         val previous = state()
         if (nowMs < previous.lastAttemptAtMs) return previous
-        val updated = previous.copy(lastAttemptAtMs = nowMs, status = HubSubscriptionStatus.UPDATING)
+        val updated = previous.copy(
+            lastAttemptAtMs = nowMs,
+            status = HubSubscriptionStatus.UPDATING,
+            nextRetryAtMs = 0L,
+        )
         persistence.writeMetadata(updated)
         return updated
     }
 
-    /** 记录一次失败；只保存固定状态码，保留上一次成功结果。 */
-    fun recordFailure(status: String, nowMs: Long): HubSubscriptionState {
+    /** 记录一次失败；只保存固定状态码，保留上一次成功结果，并按退避/Retry-After 计算下次重试时间。 */
+    fun recordFailure(
+        status: String,
+        nowMs: Long,
+        retryAfterSeconds: Long? = null,
+    ): HubSubscriptionState {
         val previous = state()
         if (nowMs < previous.lastAttemptAtMs) return previous
-        val updated = previous.copy(lastAttemptAtMs = nowMs, status = status)
+        val schemaUnsupported = status == HubSubscriptionStatus.SCHEMA_UNSUPPORTED
+        val failures = if (schemaUnsupported) 0 else previous.consecutiveFailures + 1
+        val nextRetryAt = when {
+            schemaUnsupported -> nowMs + HubRefreshPolicy.REFRESH_INTERVAL_MS
+            retryAfterSeconds != null -> nowMs + (retryAfterSeconds.coerceAtLeast(0L) * 1_000L)
+                .coerceAtMost(HubRefreshPolicy.MAX_RETRY_AFTER_MS)
+            else -> nowMs + HubRefreshPolicy.failureBackoffMs(failures)
+        }
+        val updated = previous.copy(
+            lastAttemptAtMs = nowMs,
+            status = status,
+            consecutiveFailures = failures,
+            nextRetryAtMs = nextRetryAt,
+        )
         persistence.writeMetadata(updated)
         return updated
     }
 
-    /** 记录一次 304：不重建目录，也不改变 etag/payload。 */
+    /** 记录一次 304：不重建目录，也不改变 etag/payload，同时清除失败退避状态。 */
     fun recordNotModified(nowMs: Long): HubSubscriptionState {
         val previous = state()
         if (nowMs < previous.lastAttemptAtMs) return previous
-        val updated = previous.copy(lastAttemptAtMs = nowMs, status = HubSubscriptionStatus.NOT_MODIFIED)
+        val updated = previous.copy(
+            lastAttemptAtMs = nowMs,
+            status = HubSubscriptionStatus.NOT_MODIFIED,
+            consecutiveFailures = 0,
+            nextRetryAtMs = 0L,
+        )
         persistence.writeMetadata(updated)
         return updated
     }
@@ -357,6 +414,8 @@ class HubSubscriptionStore(
             status = HubSubscriptionStatus.SUCCESS,
             // 服务端投递了指纹才更新锚点；未投递（旧版服务端）保留旧值
             signedParamsFingerprint = signedParamsFingerprint ?: previous.signedParamsFingerprint,
+            consecutiveFailures = 0,
+            nextRetryAtMs = 0L,
         )
         persistence.write(updated)
         return updated

@@ -96,15 +96,12 @@ class HubSubscriptionStorePendingTest {
         )
         PlaybackActivityFlag.acquire("pending-test")
         try {
-            assertNull(coordinator.applyDeferredIfAny(500))
-            assertEquals(0, count)
+            // B1：旧版升级残留的 pending 在播放中也可后台无感补应用，不打断播放流。
+            assertTrue(coordinator.applyDeferredIfAny(500) is HubRefreshOutcome.Applied)
+            assertEquals(1, count)
         } finally {
             PlaybackActivityFlag.release("pending-test")
         }
-        var checks = 0
-        assertNull(coordinator.applyDeferredIfAny(550) { ++checks == 2 })
-        assertEquals(0, count)
-        assertTrue(coordinator.applyDeferredIfAny(600) is HubRefreshOutcome.Applied)
         assertEquals("latest", registry.subscription()?.channels?.single()?.display)
         assertNull(coordinator.applyDeferredIfAny(700))
         assertEquals(1, count)

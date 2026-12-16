@@ -8,9 +8,6 @@ import kotlinx.coroutines.withContext
 sealed interface HubRefreshOutcome {
     data class Applied(val seq: Long, val channelCount: Int, val sourceCount: Int) : HubRefreshOutcome
 
-    /** 拉取成功但正在播放：已缓存，等播放停止后应用。 */
-    data class Deferred(val seq: Long) : HubRefreshOutcome
-
     /** 304：无变化，目录未重建。 */
     data object Unchanged : HubRefreshOutcome
 
@@ -40,7 +37,7 @@ interface HubCatalogSink {
  * 纪律：
  * - 决策全部交给 [HubRefreshPolicy]，本类不做策略判断。
  * - 失败 / 304 / schema 过高一律保留旧数据（契约 §6）。
- * - 播放中不应用（契约 §6），改为缓存待用。
+ * - B1：播放中允许在后台无感应用订阅目录与路由视图，不打断当前播放流或浏览焦点。
  * - 别名表只在服务端响应成功解析后写入（不得本地维护第二份）。
  * - 协议级事件（v1.1 §4 `notices[]`）通过 [onProtocolNote] 交给调用方「本地留痕 + 排队上报」。
  */
@@ -62,13 +59,14 @@ class HubSubscriptionCoordinator(
         force: Boolean = false,
         playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
+        minIntervalMs: Long = HubRefreshPolicy.REFRESH_INTERVAL_MS,
     ): HubRefreshOutcome = withContext(Dispatchers.IO) {
         val prefetched = store.mutate {
             val state = store.state()
-            if (!HubRefreshPolicy.shouldRefresh(state, nowMs, force)) {
-                // 未到点不访问网络，但停播后的待应用订阅已经在本地，直接补上。
+            if (!HubRefreshPolicy.shouldRefresh(state, nowMs, force, minIntervalMs)) {
+                // 未到点不访问网络，但旧版升级残留的待应用订阅已经在本地，直接补上。
                 val outcome = if (HubRefreshPolicy.shouldApplyPending(state, playbackActive())) {
-                    applyDeferredUnlocked(nowMs, playbackActive) ?: HubRefreshOutcome.Skipped("NOT_DUE")
+                    applyDeferredUnlocked(nowMs) ?: HubRefreshOutcome.Skipped("NOT_DUE")
                 } else {
                     HubRefreshOutcome.Skipped("NOT_DUE")
                 }
@@ -99,37 +97,94 @@ class HubSubscriptionCoordinator(
                 when (decision.action) {
                     HubApplyAction.KEEP_PREVIOUS -> {
                         val kept = keepPrevious(decision, outcome, nowMs)
-                        // 304 / 失败都不带新正文。若播放已停、缓存里仍有未应用订阅，
-                        // 这次响应不能把目录留在更旧的已应用版本上。
+                        // 304 / 失败都不带新正文。若旧版升级残留了未应用缓存，立即补上。
                         if (HubRefreshPolicy.shouldApplyPending(store.state(), playbackActive())) {
-                            applyDeferredUnlocked(nowMs, playbackActive) ?: kept
+                            applyDeferredUnlocked(nowMs) ?: kept
                         } else {
                             kept
                         }
                     }
-                    HubApplyAction.APPLY -> apply(decision, nowMs, countCatalog = true)
-                    HubApplyAction.DEFER_UNTIL_PLAYBACK_STOPPED -> {
-                        val deferred = apply(decision, nowMs, countCatalog = false)
-                        if (playbackActive()) deferred else applyDeferredUnlocked(nowMs, playbackActive) ?: deferred
-                    }
+                    HubApplyAction.APPLY -> apply(decision, nowMs)
                 }
             }
         }
     }
 
     /**
-     * 播放停止后补应用：把已缓存但尚未生效的订阅落到目录。
+     * 前台/事件触发的进程内轻量同步：超过 [minIntervalMs]（或在失败退避窗口到期后）直接向枢纽发起
+     * 条件请求（LAN 304 毫秒级返回）；新订阅在后台无感应用，不打断播放或浏览焦点。
+     */
+    suspend fun syncIfDue(
+        minIntervalMs: Long = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome = refresh(
+        force = false,
+        playbackActive = playbackActive,
+        nowMs = nowMs,
+        minIntervalMs = minIntervalMs,
+    )
+
+    /** 显式强制同步（如设置页“立即刷新”）：绕过时间间隔与失败退避直接拉取。 */
+    suspend fun forceSync(
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome = refresh(
+        force = true,
+        playbackActive = playbackActive,
+        nowMs = nowMs,
+    )
+
+    /**
+     * 播放全线路失败后的自愈同步：遵守短防抖 [minIntervalMs]（默认 15s）与 503 Retry-After；
+     * 若命中新订阅并应用成功（返回 [HubRefreshOutcome.Applied]），调用方即可立即用新线路重试。
+     */
+    suspend fun syncOnPlaybackFailed(
+        minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS,
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HubRefreshOutcome = refresh(
+        force = false,
+        playbackActive = playbackActive,
+        nowMs = nowMs,
+        minIntervalMs = minIntervalMs,
+    )
+
+    /**
+     * 播放恢复/缓冲期间的节流自愈同步（B1）：在 [minIntervalMs]（默认 20s）防抖和失败退避窗口外
+     * 向枢纽发起条件请求，并在后台无感应用新阵容（不打断当前播放流）。
+     * 仅当拉取并应用了更新的订阅正文或 ETag 时返回 true，供播放层刷新后备候选线路。
+     */
+    suspend fun syncForPlaybackRecovery(
+        minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_RECOVERY_SYNC_MIN_INTERVAL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val before = store.state()
+        val outcome = refresh(
+            force = false,
+            playbackActive = PlaybackActivityFlag::isActive,
+            nowMs = nowMs,
+            minIntervalMs = minIntervalMs,
+        )
+        if (outcome !is HubRefreshOutcome.Applied) return false
+        val after = store.state()
+        return after.appliedPayload != before.appliedPayload ||
+            (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
+            after.lastAppliedSeq != before.lastAppliedSeq
+    }
+
+    /**
+     * 补应用旧版升级可能残留的待应用订阅：把已缓存但尚未生效的订阅落到目录。
      * 无待应用内容时返回 null。
      */
     suspend fun applyDeferredIfAny(
         nowMs: Long? = null,
         playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
     ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
-        store.mutate { applyDeferredUnlocked(nowMs ?: System.currentTimeMillis(), playbackActive) }
+        store.mutate { applyDeferredUnlocked(nowMs ?: System.currentTimeMillis()) }
     }
 
-    private suspend fun applyDeferredUnlocked(nowMs: Long, playbackActive: () -> Boolean): HubRefreshOutcome? {
-        if (playbackActive()) return null
+    private suspend fun applyDeferredUnlocked(nowMs: Long): HubRefreshOutcome? {
         // 已接收的正文与新拉取的尝试时钟独立。补应用只消费锁内最新的待应用快照。
         val state = store.state()
         val payload = state.pendingPayload ?: return null
@@ -139,15 +194,12 @@ class HubSubscriptionCoordinator(
             store.recordFailure(HubSubscriptionStatus.SCHEMA_UNSUPPORTED, nowMs)
             return HubRefreshOutcome.SchemaUnsupported(parsed.subscription.hubSchema)
         }
-        // 等待锁或解析大订阅期间，另一宿主可能已开始播放。
-        if (playbackActive()) return null
         return applyDecision(
             parsed.subscription,
             payload,
             state.etag,
             parsed.subscription.seq,
             nowMs,
-            countCatalog = true,
             preserveFreshness = true,
         )
     }
@@ -182,8 +234,9 @@ class HubSubscriptionCoordinator(
             HubRefreshOutcome.SchemaUnsupported(serverSchema)
         }
         else -> {
-            val status = (outcome as? HubFetchOutcome.Failed)?.status ?: HubSubscriptionStatus.INVALID_PAYLOAD
-            store.recordFailure(status, nowMs)
+            val failed = outcome as? HubFetchOutcome.Failed
+            val status = failed?.status ?: HubSubscriptionStatus.INVALID_PAYLOAD
+            store.recordFailure(status, nowMs, failed?.retryAfterSeconds)
             HubRefreshOutcome.Failed(status)
         }
     }
@@ -191,18 +244,10 @@ class HubSubscriptionCoordinator(
     private suspend fun apply(
         decision: HubRefreshDecision,
         nowMs: Long,
-        countCatalog: Boolean,
     ): HubRefreshOutcome {
         val subscription = decision.subscription ?: return HubRefreshOutcome.Failed(HubSubscriptionStatus.INVALID_PAYLOAD)
         val payload = decision.payload ?: return HubRefreshOutcome.Failed(HubSubscriptionStatus.INVALID_PAYLOAD)
-        if (!countCatalog) {
-            // 播放中：缓存订阅与 etag，但不重建目录、不推进「已应用」水位。
-            noteFingerprintChange(subscription)
-            store.recordSuccess(payload, decision.etag, subscription.seq, nowMs, applied = false,
-                signedParamsFingerprint = subscription.signedParams?.fingerprint)
-            return HubRefreshOutcome.Deferred(subscription.seq)
-        }
-        return applyDecision(subscription, payload, decision.etag, subscription.seq, nowMs, countCatalog = true)
+        return applyDecision(subscription, payload, decision.etag, subscription.seq, nowMs)
     }
 
     private suspend fun applyDecision(
@@ -211,13 +256,12 @@ class HubSubscriptionCoordinator(
         etag: String?,
         seq: Long,
         nowMs: Long,
-        countCatalog: Boolean,
         preserveFreshness: Boolean = false,
     ): HubRefreshOutcome {
         noteFingerprintChange(subscription)
         val result = sink.applyHubSubscription(subscription, nowMs)
         aliasCache?.replace(subscription.aliasTable())
-        store.recordSuccess(payload, etag, seq, nowMs, applied = countCatalog,
+        store.recordSuccess(payload, etag, seq, nowMs, applied = true,
             signedParamsFingerprint = subscription.signedParams?.fingerprint,
             preserveFreshness = preserveFreshness)
         return when (result) {

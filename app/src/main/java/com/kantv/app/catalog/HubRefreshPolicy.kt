@@ -2,14 +2,11 @@ package com.kantv.app.catalog
 
 /** 一次拉取之后要执行的动作。 */
 enum class HubApplyAction {
-    /** 应用服务端下发的新订阅。 */
+    /** 应用服务端下发的新订阅（B1：播放中后台无感应用，不打断当前播放流或浏览焦点）。 */
     APPLY,
 
-    /** 保留上一次成功结果（含 304「无变化」与各类失败）。 */
+    /** 保留上一次成功结果（含 304「无变化」、schema 过高与各类失败）。 */
     KEEP_PREVIOUS,
-
-    /** 拉取成功，但当前正在播放：延后到播放停止后再应用（不打断播放）。 */
-    DEFER_UNTIL_PLAYBACK_STOPPED,
 }
 
 /** 动作原因，固定枚举，可用于状态展示与单测断言。 */
@@ -18,7 +15,6 @@ enum class HubApplyReason {
     NOT_MODIFIED,
     SCHEMA_UNSUPPORTED,
     FETCH_FAILED,
-    PLAYBACK_ACTIVE,
 }
 
 data class HubRefreshDecision(
@@ -54,30 +50,75 @@ enum class HubCatalogSource {
  * 与既有 M3U 刷新语义一一对应：
  * - 拉取失败 → 保留上一次成功结果，绝不清空。
  * - 304 → 无变化，不重建目录。
- * - 播放中 → 不应用（不打断播放），等停止后补应用。
+ * - B1：播放中允许后台无感应用（不打断当前播放流或浏览焦点）；旧版残留 pending 也会立即补应用。
  * - 从未成功过 → 使用内置 fallback 清单，并立即尝试拉取。
  */
 object HubRefreshPolicy {
-    /** 契约 §6：客户端拉取频率沿用每小时。 */
+    /** 后台 WorkManager 兜底拉取频率（契约 §6 默认每小时）。 */
     const val REFRESH_INTERVAL_MS = 60L * 60L * 1_000L
 
-    /** payload 最大存活期：超过后不再带 If-None-Match，强制服务端回 200 与新鲜签名。 */
-    const val MAX_PAYLOAD_AGE_MS = 2 * REFRESH_INTERVAL_MS
+    /** 前台轻量心跳拉取间隔（仅发毫秒级条件请求，304 不重建目录）。 */
+    const val DEFAULT_FOREGROUND_INTERVAL_MS = 5L * 60L * 1_000L
 
-    /** 是否需要拉取。`force` 对应显式刷新动作。 */
-    fun shouldRefresh(state: HubSubscriptionState, nowMs: Long, force: Boolean = false): Boolean {
-        if (force) return true
-        if (state.lastAttemptAtMs <= 0L) return true
-        return nowMs - state.lastAttemptAtMs >= REFRESH_INTERVAL_MS
+    /** 前台冷启动/回到前台防抖间隔。 */
+    const val FOREGROUND_RESUME_MIN_INTERVAL_MS = 20_000L
+
+    /** 打开频道列表/搜索页触发同步的防抖间隔。 */
+    const val BROWSE_SYNC_MIN_INTERVAL_MS = 60_000L
+
+    /** 播放恢复/缓冲期间的自愈同步防抖间隔（B1）。 */
+    const val PLAYBACK_RECOVERY_SYNC_MIN_INTERVAL_MS = 20_000L
+
+    /** 播放全线路失败后的自愈同步防抖间隔。 */
+    const val PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS = 15_000L
+
+    /**
+     * payload 最大存活期固定为 2 小时（与前台短周期解耦）：
+     * 超过后不再带 If-None-Match，强制服务端回 200 与新鲜签名；短周期检查仍带 If-None-Match。
+     */
+    const val MAX_PAYLOAD_AGE_MS = 2L * 60L * 60L * 1_000L
+
+    /** 失败退避阶梯：30s -> 2m -> 5m，避免瞬时网络抖动或服务端 503 锁死 60 分钟。 */
+    const val FAILURE_BACKOFF_INITIAL_MS = 30_000L
+    const val FAILURE_BACKOFF_SECOND_MS = 2L * 60L * 1_000L
+    const val FAILURE_BACKOFF_MAX_MS = 5L * 60L * 1_000L
+    const val MAX_RETRY_AFTER_MS = 60L * 60L * 1_000L
+
+    fun failureBackoffMs(consecutiveFailures: Int): Long = when {
+        consecutiveFailures <= 1 -> FAILURE_BACKOFF_INITIAL_MS
+        consecutiveFailures == 2 -> FAILURE_BACKOFF_SECOND_MS
+        else -> FAILURE_BACKOFF_MAX_MS
     }
 
     /**
-     * 播放已结束，缓存里还有一份成功拉到但没落到目录的订阅。
-     * 这时即使未到拉取间隔，也要把缓存补上：否则下一次条件请求会带着
-     * 这份未应用正文的 ETag，304 只保留屏幕上的旧目录。
+     * 是否需要拉取。
+     * - `force` 对应显式刷新动作，绕过所有间隔与退避。
+     * - 存在 `nextRetryAtMs`（失败退避或服务端 503 Retry-After）时严格遵守该时间点。
+     * - 正常状态遵守 [minIntervalMs]（默认 [REFRESH_INTERVAL_MS]）。
      */
-    fun shouldApplyPending(state: HubSubscriptionState, playbackActive: Boolean): Boolean =
-        !playbackActive && state.hasPendingApply
+    fun shouldRefresh(
+        state: HubSubscriptionState,
+        nowMs: Long,
+        force: Boolean = false,
+        minIntervalMs: Long = REFRESH_INTERVAL_MS,
+    ): Boolean {
+        if (force) return true
+        if (state.lastAttemptAtMs <= 0L) return true
+        if (state.nextRetryAtMs > 0L) {
+            return nowMs >= state.nextRetryAtMs
+        }
+        if (state.consecutiveFailures > 0) {
+            return nowMs - state.lastAttemptAtMs >= failureBackoffMs(state.consecutiveFailures)
+        }
+        return nowMs - state.lastAttemptAtMs >= minIntervalMs.coerceAtLeast(0L)
+    }
+
+    /**
+     * 缓存里若还有旧版升级残留的未应用订阅，直接补上（B1 允许播放中后台无感应用）：
+     * 否则下一次条件请求会带着这份未应用正文的 ETag，304 只保留屏幕上的旧目录。
+     */
+    fun shouldApplyPending(state: HubSubscriptionState, playbackActive: Boolean = false): Boolean =
+        state.hasPendingApply
 
     /** 最近一次成功订阅超过 [MAX_PAYLOAD_AGE_MS] 时跳过条件请求头，防止 304 无限续期过期签名。 */
     fun shouldOmitIfNoneMatch(state: HubSubscriptionState, nowMs: Long): Boolean =
@@ -85,7 +126,7 @@ object HubRefreshPolicy {
 
     fun decide(
         outcome: HubFetchOutcome,
-        playbackActive: Boolean,
+        playbackActive: Boolean = false,
         supportedSchema: Int,
     ): HubRefreshDecision = when (outcome) {
         is HubFetchOutcome.NotModified ->
@@ -95,13 +136,6 @@ object HubRefreshPolicy {
         is HubFetchOutcome.Fetched -> when {
             outcome.subscription.hubSchema > supportedSchema ->
                 HubRefreshDecision(HubApplyAction.KEEP_PREVIOUS, HubApplyReason.SCHEMA_UNSUPPORTED)
-            playbackActive -> HubRefreshDecision(
-                HubApplyAction.DEFER_UNTIL_PLAYBACK_STOPPED,
-                HubApplyReason.PLAYBACK_ACTIVE,
-                subscription = outcome.subscription,
-                payload = outcome.payload,
-                etag = outcome.etag,
-            )
             else -> HubRefreshDecision(
                 HubApplyAction.APPLY,
                 HubApplyReason.FETCH_SUCCEEDED,

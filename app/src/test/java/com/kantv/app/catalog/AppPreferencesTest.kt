@@ -84,6 +84,109 @@ class AppPreferencesTest {
         assertEquals("new", AppPreferences({ alreadySaved }, { file }).lastChannelId())
     }
 
+    @Test fun recentChannelsMaintainLruOrderCappedAtTen() = runTest {
+        val prefs = FakeSharedPreferences()
+        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        assertEquals(emptyList<String>(), store.recentChannelIds())
+
+        for (i in 1..12) {
+            store.recordRecentChannel("ch-$i")
+        }
+        assertEquals((12 downTo 3).map { "ch-$it" }, store.recentChannelIds())
+
+        // Re-watching an older channel promotes it to front without duplicates.
+        val promoted = store.recordRecentChannel("ch-5")
+        assertEquals(10, promoted.size)
+        assertEquals("ch-5", promoted.first())
+        assertEquals(listOf("ch-5", "ch-12", "ch-11", "ch-10", "ch-9", "ch-8", "ch-7", "ch-6", "ch-4", "ch-3"), promoted)
+
+        // Blank IDs are ignored and persisted state is shared across instances.
+        assertEquals(promoted, store.recordRecentChannel("   "))
+        val reopened = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        assertEquals(promoted, reopened.recentChannelIds())
+
+        reopened.clearRecentChannels()
+        assertEquals(emptyList<String>(), store.recentChannelIds())
+    }
+
+    @Test fun favoriteChannelsPreserveOrderAndToggleIdempotently() = runTest {
+        val prefs = FakeSharedPreferences()
+        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        assertEquals(emptyList<String>(), store.favoriteChannelIds())
+        assertFalse(store.isFavoriteChannel("ch-1"))
+
+        assertTrue(store.toggleFavoriteChannel("ch-1"))
+        assertTrue(store.toggleFavoriteChannel("ch-2"))
+        assertTrue(store.toggleFavoriteChannel("凤凰中文臺 📺"))
+        assertEquals(listOf("ch-1", "ch-2", "凤凰中文臺 📺"), store.favoriteChannelIds())
+        assertTrue(store.isFavoriteChannel("ch-2"))
+
+        // Idempotent set does not duplicate.
+        assertEquals(listOf("ch-1", "ch-2", "凤凰中文臺 📺"), store.setFavoriteChannel("ch-2", favorite = true))
+
+        // Toggle removes and preserves remaining order.
+        assertFalse(store.toggleFavoriteChannel("ch-2"))
+        assertFalse(store.isFavoriteChannel("ch-2"))
+        assertEquals(listOf("ch-1", "凤凰中文臺 📺"), store.favoriteChannelIds())
+
+        // Corrupt persisted value degrades safely to empty list.
+        prefs.edit().putString("favorite_channel_ids", "{broken").apply()
+        assertEquals(emptyList<String>(), store.favoriteChannelIds())
+    }
+
+    @Test fun resolveLastChannelSurvivesPrimaryIdMigrationViaChannelIdentity() = runTest {
+        val prefs = FakeSharedPreferences()
+        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        val officialCctv1 = ChannelEntity(
+            id = "official-stable-id-1",
+            position = 0,
+            tvgId = "official-ysp-cctv1",
+            name = "CCTV-1 综合",
+            groupTitle = "央视",
+            logoUrl = null,
+            encryptedRequest = "",
+            identityKey = "cctv-1",
+        )
+        val hubCctv1 = ChannelEntity(
+            id = HubChannelIdentity.internalId("CCTV1"),
+            position = 0,
+            tvgId = "CCTV1",
+            name = "CCTV-1 综合",
+            groupTitle = "央视",
+            logoUrl = null,
+            encryptedRequest = "",
+            identityKey = HubChannelIdentity.identityKey("CCTV1"),
+        )
+        val unrelated = ChannelEntity(
+            id = "other-id",
+            position = 1,
+            tvgId = "CCTV2",
+            name = "CCTV-2 财经",
+            groupTitle = "央视",
+            logoUrl = null,
+            encryptedRequest = "",
+            identityKey = "cctv-2",
+        )
+
+        // Saved as official-web channel -> restored when catalog migrates to Hub ID.
+        store.saveLastChannel(officialCctv1)
+        assertEquals(hubCctv1, store.resolveLastChannel(listOf(unrelated, hubCctv1)))
+
+        // Saved as Hub channel -> restored back to official-web ID if Hub offline.
+        store.saveLastChannel(hubCctv1)
+        assertEquals(officialCctv1, store.resolveLastChannel(listOf(unrelated, officialCctv1)))
+
+        // Saved custom hub identity -> restored across ID change via shouldMerge.
+        val customOld = ChannelEntity("old-custom", 0, null, "特色台", null, null, "", identityKey = "hub:custom-1")
+        val customNew = ChannelEntity("new-custom", 0, null, "特色台", null, null, "", identityKey = "hub:custom-1")
+        store.saveLastChannel(customOld)
+        assertEquals(customNew, store.resolveLastChannel(listOf(unrelated, customNew)))
+
+        // Saving a raw ID clears stale identity so unrelated channels are never falsely matched.
+        store.saveLastChannelId("gone-id")
+        assertNull(store.resolveLastChannel(listOf(unrelated, customNew)))
+    }
+
     private fun read(bytes: ByteArray) = LegacyDataStorePreferencesReader.read(bytes)
     private fun entry(name: String, value: ByteArray) =
         field(1, field(1, name.encodeToByteArray()) + field(2, value))

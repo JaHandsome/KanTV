@@ -121,12 +121,15 @@ abstract class CatalogDatabase : RoomDatabase() {
             }
         }
 
-        fun get(context: Context): CatalogDatabase = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(
-                context.applicationContext,
-                CatalogDatabase::class.java,
-                "kantv.db",
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+        fun get(context: Context): CatalogDatabase {
+            SecretBox.init(context)
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    CatalogDatabase::class.java,
+                    "kantv.db",
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+            }
         }
     }
 }

@@ -151,6 +151,93 @@ class EpgRepositoryTest {
         assertEquals(null, client.calls.single().third)
     }
 
+    @Test fun unreachableFallbackDoesNotPoisonFreshPrimaryOrTriggerFiveMinuteStorms() = runTest {
+        val directory = temporaryFolder.newFolder()
+        val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
+        val unmatched = EpgChannelRef("c-missing", "冷门频道", "冷门频道")
+        val freshForMs = 6 * 60 * 60 * 1_000L
+        val cooldownMs = 5 * 60 * 1_000L
+        val client = FakeClient(mutableListOf(
+            modified(xml("CCTV-1 综合", "主源新闻"), "primary-etag"),
+            EpgHttpResult.Failed(EpgFailureCode.NETWORK),
+        ))
+        val repo = DefaultEpgRepository(
+            cacheDir = directory,
+            sourceUrls = listOf("primary", "fallback"),
+            client = client,
+            ioDispatcher = Dispatchers.Unconfined,
+            freshForMs = freshForMs,
+            retryCooldownMs = cooldownMs,
+        )
+
+        val first = repo.load(listOf(cctv1, unmatched), nowMs = 1_000L)
+        assertEquals(EpgSourceState.NETWORK, first.status.state)
+        assertNull("fallback failure must not attach a stale warning to fresh primary", first.status.failure)
+        assertEquals(1_000L, first.status.lastSuccessAtMs)
+        assertEquals(1, first.schedules.size)
+        assertEquals(listOf("primary", "fallback"), client.calls.map { it.first })
+
+        // Even 10 minutes later (> 5m retry cooldown, < 6h primary TTL), fresh primary stays valid with 0 retries.
+        val tenMinLater = repo.load(listOf(cctv1, unmatched), nowMs = 1_000L + 2 * cooldownMs)
+        assertEquals(EpgSourceState.NETWORK, tenMinLater.status.state)
+        assertEquals(2, client.calls.size)
+    }
+
+    @Test fun channelListChangeReusesParsedXmlWithoutRedownloadingOrReparsingAndHonorsPerSourceBackoff() = runTest {
+        val directory = temporaryFolder.newFolder()
+        val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
+        val cctv2 = EpgChannelRef("c2", "CCTV-2 财经", "CCTV-2 财经")
+        val unmatched = EpgChannelRef("c-missing", "冷门频道", "冷门频道")
+        val freshForMs = 6 * 60 * 60 * 1_000L
+        val cooldownMs = 5 * 60 * 1_000L
+        val client = FakeClient(mutableListOf(
+            modified(xml("CCTV-1 综合", "综合节目", "CCTV-2 财经" to "财经节目"), "primary-etag"),
+            EpgHttpResult.Failed(EpgFailureCode.NETWORK),
+            EpgHttpResult.Failed(EpgFailureCode.NETWORK),
+        ))
+        val repo = DefaultEpgRepository(
+            cacheDir = directory,
+            sourceUrls = listOf("primary", "fallback"),
+            client = client,
+            ioDispatcher = Dispatchers.Unconfined,
+            freshForMs = freshForMs,
+            retryCooldownMs = cooldownMs,
+        )
+
+        val initial = repo.load(listOf(cctv1, unmatched), nowMs = 1_000L)
+        assertEquals(1, initial.schedules.size)
+        assertEquals(1, repo.parseCount)
+        assertEquals(listOf("primary", "fallback"), client.calls.map { it.first })
+
+        // Adding CCTV-2 changes channelSignature, yet primary must NOT re-download or re-parse,
+        // and fallback must be skipped while inside its 5m per-source backoff window.
+        val updated = repo.load(listOf(cctv1, cctv2, unmatched), nowMs = 1_000L + 60_000L)
+        assertEquals(EpgSourceState.CACHE, updated.status.state)
+        assertNull(updated.status.failure)
+        assertEquals(2, updated.schedules.size)
+        assertEquals("财经节目", updated.schedules.getValue("c2").programmes.single().title)
+        assertEquals(1, repo.parseCount)
+        assertEquals(2, client.calls.size)
+
+        // Once fallback's 1st backoff (5m) elapses and channel list changes again, fallback tries once
+        // and escalates to 3x backoff (15m) without touching primary.
+        val afterFirstBackoff = repo.load(
+            listOf(cctv1, cctv2, unmatched, EpgChannelRef("c3", "新增", "新增")),
+            nowMs = 1_000L + cooldownMs,
+        )
+        assertEquals(EpgSourceState.CACHE, afterFirstBackoff.status.state)
+        assertEquals(1, repo.parseCount)
+        assertEquals(listOf("primary", "fallback", "fallback"), client.calls.map { it.first })
+
+        // 10m later (< 15m escalated backoff): fallback is still skipped!
+        repo.load(
+            listOf(cctv1, cctv2, unmatched, EpgChannelRef("c4", "再增", "再增")),
+            nowMs = 1_000L + cooldownMs + 2 * cooldownMs,
+        )
+        assertEquals(3, client.calls.size)
+        assertEquals(1, repo.parseCount)
+    }
+
     private fun repository(
         directory: java.io.File,
         client: EpgHttpClient,
