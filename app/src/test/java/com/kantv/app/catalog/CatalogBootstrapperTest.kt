@@ -1,6 +1,8 @@
 package com.kantv.app.catalog
 
 import com.kantv.app.playback.OfficialWebChannelCatalog
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,6 +12,31 @@ class CatalogBootstrapperTest {
         override var officialRevision: String? = null
         override var bundledChecked = false
         override var dedupedRevision: String? = null
+    }
+
+    @Test fun foregroundRefreshWaitsThroughStartupRetryAndUpgradeClear() = runTest {
+        val store = HubSubscriptionStore()
+        store.recordSuccess("{}", "old", 1, 100, applied = true)
+        val versions = object : AppUpgradeStore { override var lastSeenVersionCode = 1 }
+        val startup = CatalogStartup()
+        val heartbeat = async(start = CoroutineStart.UNDISPATCHED) {
+            startup.awaitPreparation()
+            versions.lastSeenVersionCode to store.state().etag
+        }
+        val bootstrap = CatalogBootstrapper(Store(), AppUpgradeGuard(versions, store, {}, 2))
+        var attempts = 0
+        startup.prepareUntilReady(
+            prepare = {
+                assertFalse(heartbeat.isCompleted)
+                if (++attempts == 1) false else {
+                    bootstrap.prepare("rev", { false }, {}, {})
+                    true
+                }
+            },
+            onFirstRetry = { assertFalse(startup.prepared) },
+        )
+        assertTrue(startup.prepared)
+        assertEquals(2 to null, heartbeat.await())
     }
 
     @Test fun secondLaunchDoesNotSeedReadAssetOrRefreshOfficialAgain() = runTest {

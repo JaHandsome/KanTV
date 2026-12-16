@@ -436,14 +436,19 @@ object LanUpdateManager {
                 is PreparedArtifact.Failure -> prepared.message
                 is PreparedArtifact.Ready -> {
                     val result = submitInstall(::isAlive) {
-                        LanPackageInstaller.submit(activity, prepared.file, prepared.manifest)
+                        LanPackageInstaller.submit(activity, prepared.file, prepared.manifest) {
+                            LanUpdateStatusStore.record(app, "安装包已就绪，请在系统提示中确认安装")
+                        }
                     } ?: return@launch
                     when (result) {
                         is InstallSubmission.NeedsUnknownSourcesPermission -> {
                             activity.startActivity(result.intent)
                             "请允许“看电视”安装应用，然后返回再次选择安装更新"
                         }
-                        InstallSubmission.Submitted -> "安装包已就绪，请在系统提示中确认安装"
+                        InstallSubmission.Submitted -> {
+                            if (isAlive()) callback(LanUpdateStatusStore.text(app))
+                            return@launch
+                        }
                         InstallSubmission.Failed -> "无法启动安装，请稍后重试"
                     }
                 }
@@ -513,7 +518,11 @@ object LanUpdateManager {
                         }
                         reason == null
                     },
-                    submit = { LanPackageInstaller.submit(activity, outcome.file, outcome.manifest) },
+                    submit = {
+                        LanPackageInstaller.submit(activity, outcome.file, outcome.manifest) {
+                            LanUpdateStatusStore.record(app, "新版本已就绪，请在系统提示中确认安装", System.currentTimeMillis())
+                        }
+                    },
                 ) ?: return
                 when (result) {
                     is InstallSubmission.NeedsUnknownSourcesPermission -> {
@@ -532,7 +541,7 @@ object LanUpdateManager {
                     }
                     InstallSubmission.Submitted -> {
                         setPermissionPending(app, false)
-                        "新版本已就绪，请在系统提示中确认安装"
+                        return
                     }
                     InstallSubmission.Failed -> {
                         setPermissionPending(app, false)

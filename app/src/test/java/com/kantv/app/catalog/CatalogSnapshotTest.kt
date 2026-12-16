@@ -44,6 +44,24 @@ class CatalogSnapshotTest {
         box.snapshot(emptyList()).changes(rows.toList(), aliases = null, dedupe = false).saved.values.toList()
             .also { box.encryptions = 0 }
 
+    @Test fun roomSnapshotOnlyContainsPlayableNativeHubRoutes() {
+        val payload = """
+            {"hub_schema":2,"channels":[{"channel_id":"news","routes":[
+              {"route":"dash-clearkey","url":"https://fixture.invalid/missing"},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/bad","clearkey":{"k":"ff","kid":"!"}},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/flat","clearkey":{"k":"ff","kid":"00"}},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/jwk",
+               "clearkey":{"keys":[{"kty":"oct","k":"_-7dzLuqmYh3ZlVEMyIRAA","kid":"ABEiM0RVZneImaq7zN3u_w"}]}},
+              {"route":"hls-ts","url":"https://fixture.invalid/free"}
+            ]}]}
+        """.trimIndent()
+        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        val (changes, result) = box.snapshot(emptyList()).applyHubSubscription(subscription)
+        val saved = CatalogSourceCodec.decode(box.decrypt(changes.saved.values.single().encryptedRequest))
+        assertEquals(listOf("flat", "jwk", "free"), saved.map { it.url.substringAfterLast('/') })
+        assertEquals(3, result.sourceCount)
+    }
+
     @Test fun eachStoredRowDecryptsOnceAndOnlyFinalChangesEncrypt() {
         val count = 100
         val existing = List(count) { row("$it", it, source("$it", "feed")) }

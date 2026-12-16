@@ -8,6 +8,7 @@ import com.kantv.app.diagnostics.HubFeedbackUploadWorker
 import com.kantv.app.playback.PlaybackActivityFlag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -18,6 +19,21 @@ import java.net.MalformedURLException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
+
+/** 状态恢复即使失败也要把原取消信号交还给生命周期或 WorkManager。 */
+internal suspend fun <T> rollbackOnCancellation(
+    rollback: suspend () -> Unit,
+    block: suspend () -> T,
+): T = try {
+    block()
+} catch (cancelled: CancellationException) {
+    try {
+        withContext(NonCancellable) { rollback() }
+    } catch (failure: Exception) {
+        cancelled.addSuppressed(failure)
+    }
+    throw cancelled
+}
 
 /**
  * 刷新目录：**枢纽订阅为首选来源**，其后才是用户自建的 M3U 订阅。
@@ -239,15 +255,16 @@ internal data class PlaylistRefreshSummary(
 
 internal interface PlaylistRefreshTarget {
     suspend fun subscriptions(): List<PlaylistSubscriptionEntity>
-    suspend fun recordSubscriptionAttempt(subscriptionId: String, attemptedAtMs: Long)
+    suspend fun recordSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt)
+    suspend fun rollbackSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt)
     suspend fun refreshUrl(subscriptionId: String): String?
     suspend fun import(
         playlist: String,
         origin: String,
-        refreshedAtMs: Long,
+        attempt: PlaylistAttempt,
         userInitiated: Boolean,
     ): CatalogImportResult
-    suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attemptedAtMs: Long)
+    suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attempt: PlaylistAttempt)
 }
 
 /**
@@ -266,20 +283,22 @@ internal object PlaylistRefreshRunner {
     ): PlaylistRefreshSummary = refresh(
         target = object : PlaylistRefreshTarget {
             override suspend fun subscriptions() = repository.subscriptions()
-            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attemptedAtMs: Long) =
-                repository.recordSubscriptionAttempt(subscriptionId, attemptedAtMs)
+            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) =
+                repository.recordSubscriptionAttempt(subscriptionId, attempt)
+            override suspend fun rollbackSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) =
+                repository.rollbackSubscriptionAttempt(subscriptionId, attempt)
             override suspend fun refreshUrl(subscriptionId: String) = repository.refreshUrl(subscriptionId)
             override suspend fun import(
                 playlist: String,
                 origin: String,
-                refreshedAtMs: Long,
+                attempt: PlaylistAttempt,
                 userInitiated: Boolean,
-            ) = repository.import(playlist, origin, refreshedAtMs, userInitiated)
+            ) = repository.import(playlist, origin, attempt, userInitiated)
             override suspend fun recordSubscriptionFailure(
                 subscriptionId: String,
                 status: String,
-                attemptedAtMs: Long,
-            ) = repository.recordSubscriptionFailure(subscriptionId, status, attemptedAtMs)
+                attempt: PlaylistAttempt,
+            ) = repository.recordSubscriptionFailure(subscriptionId, status, attempt)
         },
         force = force,
         playbackActive = playbackActive,
@@ -330,44 +349,47 @@ internal object PlaylistRefreshRunner {
         startedAtMs: Long,
         loader: (String) -> String,
     ): Boolean {
-        return try {
-            // An attempt write failure is isolated to this subscription like a network failure.
-            target.recordSubscriptionAttempt(subscriptionId, startedAtMs)
-            // The repository decrypts only for this request. Do not log, return, or persist this URL.
-            val refreshUrl = target.refreshUrl(subscriptionId)
-            if (refreshUrl == null) {
-                recordFailure(target, subscriptionId, PlaylistRefreshStatus.SUBSCRIPTION_MISSING, startedAtMs)
-                return false
-            }
-            val playlist = loader(refreshUrl)
-            currentCoroutineContext().ensureActive()
-            when (target.import(playlist, refreshUrl, startedAtMs, userInitiated = false)) {
-                is CatalogImportResult.Imported -> true
-                is CatalogImportResult.Rejected -> {
-                    recordFailure(
-                        target,
-                        subscriptionId,
-                        PlaylistRefreshStatus.IMPORT_REJECTED,
-                        startedAtMs,
-                    )
-                    false
+        val attempt = PlaylistAttempt(startedAtMs)
+        return rollbackOnCancellation({ target.rollbackSubscriptionAttempt(subscriptionId, attempt) }) {
+            try {
+                // An attempt write failure is isolated to this subscription like a network failure.
+                target.recordSubscriptionAttempt(subscriptionId, attempt)
+                // The repository decrypts only for this request. Do not log, return, or persist this URL.
+                val refreshUrl = target.refreshUrl(subscriptionId)
+                if (refreshUrl == null) {
+                    recordFailure(target, subscriptionId, PlaylistRefreshStatus.SUBSCRIPTION_MISSING, attempt)
+                    return@rollbackOnCancellation false
                 }
-                is CatalogImportResult.Preserved -> {
-                    recordFailure(
-                        target,
-                        subscriptionId,
-                        PlaylistRefreshStatus.IMPORT_PRESERVED,
-                        startedAtMs,
-                    )
-                    false
+                val playlist = loader(refreshUrl)
+                currentCoroutineContext().ensureActive()
+                when (target.import(playlist, refreshUrl, attempt, userInitiated = false)) {
+                    is CatalogImportResult.Imported -> true
+                    is CatalogImportResult.Rejected -> {
+                        recordFailure(
+                            target,
+                            subscriptionId,
+                            PlaylistRefreshStatus.IMPORT_REJECTED,
+                            attempt,
+                        )
+                        false
+                    }
+                    is CatalogImportResult.Preserved -> {
+                        recordFailure(
+                            target,
+                            subscriptionId,
+                            PlaylistRefreshStatus.IMPORT_PRESERVED,
+                            attempt,
+                        )
+                        false
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                recordFailure(target, subscriptionId, PlaylistRefreshStatus.from(failure), attempt)
+                false
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            currentCoroutineContext().ensureActive()
-            recordFailure(target, subscriptionId, PlaylistRefreshStatus.from(failure), startedAtMs)
-            false
         }
     }
 
@@ -375,11 +397,11 @@ internal object PlaylistRefreshRunner {
         target: PlaylistRefreshTarget,
         subscriptionId: String,
         status: String,
-        startedAtMs: Long,
+        attempt: PlaylistAttempt,
     ) {
         try {
             currentCoroutineContext().ensureActive()
-            target.recordSubscriptionFailure(subscriptionId, status, startedAtMs)
+            target.recordSubscriptionFailure(subscriptionId, status, attempt)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -396,10 +418,11 @@ object PlaylistRefreshPolicy {
         subscriptions.any { shouldRefresh(it, nowMs) }
 
     fun shouldRefresh(subscription: PlaylistSubscriptionEntity, nowMs: Long): Boolean =
-        isStale(subscription.lastAttemptAtMs, nowMs) && isStale(subscription.lastSuccessAtMs, nowMs)
+        nowMs < subscription.lastAttemptAtMs ||
+            (isStale(subscription.lastAttemptAtMs, nowMs) && isStale(subscription.lastSuccessAtMs, nowMs))
 
     private fun isStale(timestampMs: Long?, nowMs: Long): Boolean =
-        timestampMs == null || timestampMs <= 0L || nowMs - timestampMs >= REFRESH_INTERVAL_MS
+        timestampMs == null || timestampMs <= 0L || nowMs < timestampMs || nowMs - timestampMs >= REFRESH_INTERVAL_MS
 }
 
 object PlaylistRefreshStatus {

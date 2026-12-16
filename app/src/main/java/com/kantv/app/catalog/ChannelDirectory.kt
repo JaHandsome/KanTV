@@ -38,7 +38,8 @@ object ChannelDirectory {
 
     private fun cctvOrder(name: String): Int {
         val match = CCTV_NUMBER.find(name) ?: return Int.MAX_VALUE
-        return match.groupValues[1].toInt() * 2 + if (match.groupValues[2] == "+") 1 else 0
+        val number = match.groupValues[1].toIntOrNull()?.takeIf { it in 0..999_999 } ?: return Int.MAX_VALUE
+        return number * 2 + if (match.groupValues[2] == "+") 1 else 0
     }
 
     private fun isCctvChannel(name: String, normalized: String): Boolean =

@@ -1,8 +1,13 @@
 package com.kantv.app.catalog
 
+import com.kantv.app.util.Hashing
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Base64
 import kotlin.math.roundToInt
+
+internal fun JSONObject.stringOrNull(key: String): String? =
+    (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
 /** 解析失败的原因。只保留固定枚举，避免把服务端原文写进日志。 */
 enum class HubParseReason {
@@ -57,7 +62,7 @@ object HubSubscriptionParser {
                     skipped++
                     continue
                 }
-                val channelId = row.optString("channel_id").trim()
+                val channelId = row.stringOrNull("channel_id").orEmpty()
                 if (channelId.isEmpty()) {
                     // 客户端禁止以显示名作为主键，因此无法归因的条目直接跳过。
                     skipped++
@@ -66,16 +71,16 @@ object HubSubscriptionParser {
                 add(
                     HubChannel(
                         channelId = channelId,
-                        display = row.optString("display").trim().ifEmpty { channelId },
-                        groupId = row.optString("group_id").trim().ifEmpty { null },
-                        logo = row.optString("logo").trim().ifEmpty { null },
-                        epgId = row.optString("epg_id").trim().ifEmpty { null },
-                        coverage = HubCoverage.from(row.optString("coverage").ifEmpty { null }),
+                        display = row.stringOrNull("display") ?: channelId,
+                        groupId = row.stringOrNull("group_id"),
+                        logo = row.stringOrNull("logo"),
+                        epgId = row.stringOrNull("epg_id"),
+                        coverage = HubCoverage.from(row.stringOrNull("coverage")),
                         routes = parseRoutes(row.optJSONArray("routes")),
                         fallback = row.optJSONObject("fallback")?.let { fallback ->
-                            val url = fallback.optString("url").trim()
+                            val url = fallback.stringOrNull("url").orEmpty()
                             if (url.isEmpty()) null
-                            else HubFallback(fallback.optString("route").trim(), url)
+                            else HubFallback(fallback.stringOrNull("route").orEmpty(), url)
                         },
                     ),
                 )
@@ -85,19 +90,19 @@ object HubSubscriptionParser {
         val subscription = HubSubscription(
             hubSchema = schema,
             seq = root.optLong("seq", 0L),
-            generatedAt = root.optString("generated_at").trim().ifEmpty { null },
+            generatedAt = root.stringOrNull("generated_at"),
             server = root.optJSONObject("server")?.let { server ->
                 HubServerInfo(
-                    app = server.optString("app").trim().ifEmpty { null },
+                    app = server.stringOrNull("app"),
                     capsSupported = server.optJSONArray("caps_supported").stringList(),
                 )
             } ?: HubServerInfo(null, emptyList()),
             groups = root.optJSONArray("groups")?.let { array ->
                 (0 until array.length()).mapNotNull { index ->
                     val row = array.optJSONObject(index) ?: return@mapNotNull null
-                    val id = row.optString("id").trim()
+                    val id = row.stringOrNull("id").orEmpty()
                     if (id.isEmpty()) null
-                    else HubGroup(id, row.optString("title"), row.optInt("order", 0))
+                    else HubGroup(id, row.stringOrNull("title").orEmpty(), row.optInt("order", 0))
                 }
             }.orEmpty(),
             // §3：signed_params 为 v1.1 加法字段；v1 服务端不投递 → 容忍缺失（null）。
@@ -108,15 +113,15 @@ object HubSubscriptionParser {
                         hosts.keys().asSequence().associateWith { key -> hosts.optJSONArray(key).stringList() }
                     }.orEmpty(),
                     // P0-2 方案 C 契约加法字段：名单指纹（v1.1 服务端未投递 → null）。
-                    fingerprint = params.optString("fingerprint").trim().ifEmpty { null },
+                    fingerprint = params.stringOrNull("fingerprint"),
                 ).takeIf { !it.isEmpty }
             },
             channels = channels,
             aliases = root.optJSONArray("aliases")?.let { array ->
                 (0 until array.length()).mapNotNull { index ->
                     val row = array.optJSONObject(index) ?: return@mapNotNull null
-                    val name = row.optString("name").trim()
-                    val channelId = row.optString("channel_id").trim()
+                    val name = row.stringOrNull("name").orEmpty()
+                    val channelId = row.stringOrNull("channel_id").orEmpty()
                     if (name.isEmpty() || channelId.isEmpty()) null else ChannelAlias(name, channelId)
                 }
             }.orEmpty(),
@@ -129,9 +134,9 @@ object HubSubscriptionParser {
         val routes = buildList {
             for (index in 0 until array.length()) {
                 val row = array.optJSONObject(index) ?: continue
-                val url = row.optString("url").trim()
+                val url = row.stringOrNull("url").orEmpty()
                 if (url.isEmpty()) continue
-                val rawRoute = row.optString("route").trim()
+                val rawRoute = row.stringOrNull("route").orEmpty()
                 add(
                     HubRoute(
                         route = HubRouteType.from(rawRoute),
@@ -139,20 +144,16 @@ object HubSubscriptionParser {
                         url = url,
                         // F1 / §2.5：**只消费服务端下发的 url_key**，绝不在枢纽链路上本地计算。
                         // 为空即不可归因：该线路仍可播放，但不参与回流。
-                        urlKey = row.optString("url_key").trim().ifEmpty { null },
-                        container = row.optString("container").trim().ifEmpty { null },
-                        encryption = row.optString("encryption").trim().ifEmpty { null },
-                        kid = row.optString("kid").trim().ifEmpty { null },
-                        clearkey = row.optJSONObject("clearkey")?.let { clearkey ->
-                            val key = clearkey.optString("k").trim()
-                            val kid = clearkey.optString("kid").trim()
-                            if (key.isEmpty()) null else HubClearKey(key, kid)
-                        },
+                        urlKey = row.stringOrNull("url_key"),
+                        container = row.stringOrNull("container"),
+                        encryption = row.stringOrNull("encryption"),
+                        kid = row.stringOrNull("kid"),
+                        clearkey = row.optJSONObject("clearkey")?.let(::parseClearKey),
                         // §3：drm_uuid 可选；仅 dash-clearkey 且服务端已核实时提供。
-                        drmUuid = row.optString("drm_uuid").trim().ifEmpty { null },
-                        quality = row.optString("quality").trim().ifEmpty { null },
+                        drmUuid = row.stringOrNull("drm_uuid"),
+                        quality = row.stringOrNull("quality"),
                         score = row.optInt("score", 0),
-                        verifiedAt = row.optString("verified_at").trim().ifEmpty { null },
+                        verifiedAt = row.stringOrNull("verified_at"),
                         media = row.optJSONObject("media")?.let { media ->
                             HubRouteMedia(
                                 width = media.optPositiveInt("width"),
@@ -175,6 +176,31 @@ object HubSubscriptionParser {
             .map { it.value }
     }
 
+    // 播放层接收单组十六进制 k/kid。服务端 EME JWK Set 的两个值均为 base64url。
+    private fun parseClearKey(value: JSONObject): HubClearKey? {
+        if (value.has("keys")) {
+            val jwk = value.optJSONArray("keys")?.optJSONObject(0) ?: return null
+            if (jwk.opt("kty") != "oct") return null
+            return HubClearKey(
+                key = decodeOctets(jwk.opt("k") as? String ?: return null) ?: return null,
+                kid = decodeOctets(jwk.opt("kid") as? String ?: return null) ?: return null,
+            )
+        }
+        val key = value.opt("k") as? String ?: return null
+        val kid = value.opt("kid") as? String ?: return null
+        if (!isHex(key) || !isHex(kid)) return null
+        return HubClearKey(key, kid)
+    }
+
+    private fun isHex(value: String): Boolean = value.isNotEmpty() && value.length % 2 == 0 &&
+        value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    private fun decodeOctets(value: String): String? = try {
+        Base64.getUrlDecoder().decode(value).takeIf { it.isNotEmpty() }?.let(Hashing::hex)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
     private fun JSONObject.optPositiveInt(key: String): Int? {
         val number = opt(key) as? Number ?: return null
         val value = number.toDouble()
@@ -184,6 +210,6 @@ object HubSubscriptionParser {
 
     private fun JSONArray?.stringList(): List<String> {
         if (this == null) return emptyList()
-        return (0 until length()).mapNotNull { index -> optString(index).trim().ifEmpty { null } }
+        return (0 until length()).mapNotNull { index -> (opt(index) as? String)?.trim()?.takeIf { it.isNotEmpty() } }
     }
 }

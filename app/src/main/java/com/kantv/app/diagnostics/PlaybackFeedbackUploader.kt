@@ -17,6 +17,8 @@ import com.kantv.app.catalog.HubClientIdentity
 import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubNotice
+import com.kantv.app.catalog.HubSubscriptionStatus
+import com.kantv.app.catalog.stringOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -139,6 +141,54 @@ private class SharedPreferencesFeedbackNoticePersistence(private val prefs: Shar
     }
 }
 
+internal data class FeedbackBatch<T>(val items: List<T>, val end: Long)
+
+/** 用进程内序号确认已发送前缀，避免 POST 期间满队列淘汰旧项后误删新到的同值记录。 */
+private class FeedbackBuffer<T>(
+    private val capacity: Int,
+    read: () -> List<T>,
+    private val write: (List<T>) -> Unit,
+) {
+    private var head = 0L
+    private val items by lazy {
+        val restored = read()
+        restored.takeLast(capacity).toMutableList().also {
+            if (restored.size > capacity) write(it)
+        }
+    }
+
+    @Synchronized
+    fun batch(limit: Int): FeedbackBatch<T> {
+        val prefix = items.take(limit)
+        return FeedbackBatch(prefix, head + prefix.size)
+    }
+
+    @Synchronized
+    fun enqueue(item: T, unique: Boolean = false) {
+        if (unique && item in items) return
+        if (items.size == capacity) {
+            items.removeAt(0)
+            head++
+        }
+        items.add(item)
+        write(items)
+    }
+
+    @Synchronized
+    fun acknowledge(end: Long) {
+        if (end <= head) return
+        items.subList(0, (end - head).toInt()).clear()
+        head = end
+        write(items)
+    }
+
+    @Synchronized
+    fun any(predicate: (T) -> Boolean) = items.any(predicate)
+
+    @Synchronized
+    fun size() = items.size
+}
+
 /**
  * 待上报的协议级 notices（§4 / §5.2）。
  *
@@ -148,28 +198,22 @@ private class SharedPreferencesFeedbackNoticePersistence(private val prefs: Shar
 class FeedbackNoticeQueue(
     private val persistence: FeedbackNoticePersistence = InMemoryFeedbackNoticePersistence(),
 ) {
-    private val items by lazy { FeedbackNoticeCodec.decode(persistence.read()).toMutableList() }
+    private val buffer = FeedbackBuffer(
+        capacity = CAPACITY,
+        read = { FeedbackNoticeCodec.decode(persistence.read()) },
+        write = { persistence.write(FeedbackNoticeCodec.encode(it)) },
+    )
 
-    @Synchronized
-    fun pending(limit: Int = Int.MAX_VALUE): List<HubNotice> = items.take(limit)
+    fun pending(limit: Int = Int.MAX_VALUE): List<HubNotice> = buffer.batch(limit).items
+    fun enqueue(notice: HubNotice) = buffer.enqueue(notice, unique = true)
+    fun size(): Int = buffer.size()
 
-    @Synchronized
-    fun enqueue(notice: HubNotice) {
-        if (items.none { it.code == notice.code && it.detail == notice.detail }) {
-            items.add(notice)
-            persistence.write(FeedbackNoticeCodec.encode(items))
-        }
+    internal fun batch() = buffer.batch(FeedbackThrottlePolicy.BATCH_MAX_NOTICES)
+    internal fun acknowledge(batch: FeedbackBatch<HubNotice>) = buffer.acknowledge(batch.end)
+
+    internal companion object {
+        const val CAPACITY = 64
     }
-
-    @Synchronized
-    internal fun removeFirst(count: Int) {
-        if (count == 0) return
-        items.subList(0, count).clear()
-        persistence.write(FeedbackNoticeCodec.encode(items))
-    }
-
-    @Synchronized
-    fun size(): Int = items.size
 }
 
 internal object FeedbackNoticeCodec {
@@ -185,9 +229,8 @@ internal object FeedbackNoticeCodec {
             val array = JSONArray(payload)
             (0 until array.length()).mapNotNull { index ->
                 val row = array.optJSONObject(index) ?: return@mapNotNull null
-                val code = row.optString("code")
-                if (code.isEmpty()) null
-                else HubNotice(code, row.optString("detail"))
+                val code = row.stringOrNull("code") ?: return@mapNotNull null
+                HubNotice(code, row.stringOrNull("detail").orEmpty())
             }
         } catch (_: Exception) {
             emptyList()
@@ -203,33 +246,26 @@ internal object FeedbackNoticeCodec {
 class PlaybackFeedbackQueue(
     private val persistence: FeedbackQueuePersistence = InMemoryFeedbackQueuePersistence(),
 ) {
-    private val items by lazy { FeedbackQueueCodec.decode(persistence.read()).toMutableList() }
+    private val buffer = FeedbackBuffer(
+        capacity = CAPACITY,
+        read = { FeedbackQueueCodec.decode(persistence.read()) },
+        write = { persistence.write(FeedbackQueueCodec.encode(it)) },
+    )
 
     // One consumer per process queue, even if a cancelled WorkManager job is still in POST.
     internal val uploading = AtomicBoolean()
 
-    @Synchronized
-    fun pending(limit: Int = Int.MAX_VALUE): List<PlaybackFeedbackResult> = items.take(limit)
+    fun pending(limit: Int = Int.MAX_VALUE): List<PlaybackFeedbackResult> = buffer.batch(limit).items
+    fun enqueue(result: PlaybackFeedbackResult) = buffer.enqueue(result)
+    fun hasPendingFailure(): Boolean = buffer.any { it.outcome == FeedbackOutcome.FAIL }
+    fun size(): Int = buffer.size()
 
-    @Synchronized
-    fun enqueue(result: PlaybackFeedbackResult) {
-        items.add(result)
-        persistence.write(FeedbackQueueCodec.encode(items))
+    internal fun batch() = buffer.batch(FeedbackThrottlePolicy.BATCH_MAX_RESULTS)
+    internal fun acknowledge(batch: FeedbackBatch<PlaybackFeedbackResult>) = buffer.acknowledge(batch.end)
+
+    internal companion object {
+        const val CAPACITY = 256
     }
-
-    /** Only acknowledge the sent prefix. A concurrent append can have identical field values. */
-    @Synchronized
-    internal fun removeFirst(count: Int) {
-        if (count == 0) return
-        items.subList(0, count).clear()
-        persistence.write(FeedbackQueueCodec.encode(items))
-    }
-
-    @Synchronized
-    fun hasPendingFailure(): Boolean = items.any { it.outcome == FeedbackOutcome.FAIL }
-
-    @Synchronized
-    fun size(): Int = items.size
 }
 
 internal class HubFeedbackQueues(private val prefs: SharedPreferences) {
@@ -245,6 +281,9 @@ internal class HubFeedbackQueues(private val prefs: SharedPreferences) {
     companion object {
         private const val LAST_FLUSH = "last_flush_at_ms"
         @Volatile private var instance: HubFeedbackQueues? = null
+
+        fun configured(token: String, open: () -> HubFeedbackQueues): HubFeedbackQueues? =
+            if (HubEndpointPolicy.validToken(token)) open() else null
 
         fun get(context: Context): HubFeedbackQueues = instance ?: synchronized(this) {
             instance ?: HubFeedbackQueues(
@@ -294,26 +333,25 @@ internal object FeedbackQueueCodec {
             val array = JSONArray(payload)
             (0 until array.length()).mapNotNull { index ->
                 val row = array.optJSONObject(index) ?: return@mapNotNull null
-                val channelId = row.optString("channel_id")
-                val urlKey = row.optString("url_key")
-                if (channelId.isEmpty() || urlKey.isEmpty()) return@mapNotNull null
+                val channelId = row.stringOrNull("channel_id") ?: return@mapNotNull null
+                val urlKey = row.stringOrNull("url_key") ?: return@mapNotNull null
                 PlaybackFeedbackResult(
                     channelId = channelId,
                     urlKey = urlKey,
-                    route = row.optString("route"),
-                    outcome = row.optString("outcome").let { wire ->
+                    route = row.stringOrNull("route").orEmpty(),
+                    outcome = row.stringOrNull("outcome").orEmpty().let { wire ->
                         FeedbackOutcome.entries.firstOrNull { it.wireName == wire }
                     } ?: return@mapNotNull null,
-                    engine = row.optString("engine").let { wire ->
+                    engine = row.stringOrNull("engine").orEmpty().let { wire ->
                         FeedbackEngine.entries.firstOrNull { it.wireName == wire }
                     } ?: FeedbackEngine.MEDIA3,
                     firstFrameMs = if (row.isNull("first_frame_ms")) null else row.optLong("first_frame_ms"),
                     stalls = row.optInt("stalls", 0),
                     stallSeconds = row.optLong("stall_seconds", 0L),
                     playSeconds = row.optLong("play_seconds", 0L),
-                    failReason = row.optString("fail_reason").takeIf { it.isNotEmpty() }
+                    failReason = row.stringOrNull("fail_reason")
                         ?.let { wire -> FeedbackFailReason.entries.firstOrNull { it.wireName == wire } },
-                    observedAt = row.optString("observed_at"),
+                    observedAt = row.stringOrNull("observed_at").orEmpty(),
                     activeSeconds = row.optLong("active_seconds", 0L),
                     freezeSeconds = row.optLong("freeze_seconds", 0L),
                     freezeSegments = row.optInt("freeze_segments", 0),
@@ -356,7 +394,10 @@ sealed interface FeedbackFlushOutcome {
     /** 无需上报（无待发结果与 notices、未配对 token、地址非法或未到节流时点）。 */
     data class Skipped(val reason: String) : FeedbackFlushOutcome
 
-    /** 服务端拒绝或网络失败；队列保留，等待下次。 */
+    /** 请求体永久无效，只丢弃此次发送的前缀。 */
+    data class Dropped(val status: String) : FeedbackFlushOutcome
+
+    /** 鉴权、限流或网络失败等保留队列，等待下次。 */
     data class Rejected(val status: String) : FeedbackFlushOutcome
 }
 
@@ -393,8 +434,11 @@ class PlaybackFeedbackUploader(
         do {
             val hasTail = queue.size() > FeedbackThrottlePolicy.BATCH_MAX_RESULTS
             outcome = flush(queue, notices, force = finishTail)
-            if (outcome !is FeedbackFlushOutcome.Uploaded) return outcome
-            onUploaded(outcome)
+            when (outcome) {
+                is FeedbackFlushOutcome.Uploaded -> onUploaded(outcome)
+                is FeedbackFlushOutcome.Dropped -> Unit
+                else -> return outcome
+            }
             finishTail = hasTail
             batches++
         } while (batches < 10 && (finishTail || isDue(queue, notices)))
@@ -415,7 +459,7 @@ class PlaybackFeedbackUploader(
         queue: PlaybackFeedbackQueue,
         notices: FeedbackNoticeQueue,
     ): Boolean = when (outcome) {
-        is FeedbackFlushOutcome.Uploaded -> isDue(queue, notices)
+        is FeedbackFlushOutcome.Uploaded, is FeedbackFlushOutcome.Dropped -> isDue(queue, notices)
         is FeedbackFlushOutcome.Skipped ->
             (outcome.reason == "EMPTY" || outcome.reason == "THROTTLED") && isDue(queue, notices)
         is FeedbackFlushOutcome.Rejected -> false
@@ -439,8 +483,10 @@ class PlaybackFeedbackUploader(
         notices: FeedbackNoticeQueue,
         force: Boolean,
     ): FeedbackFlushOutcome {
-        val batch = queue.pending(FeedbackThrottlePolicy.BATCH_MAX_RESULTS)
-        val noticeBatch = notices.pending(FeedbackThrottlePolicy.BATCH_MAX_NOTICES)
+        val results = queue.batch()
+        val messages = notices.batch()
+        val batch = results.items
+        val noticeBatch = messages.items
         if (batch.isEmpty() && noticeBatch.isEmpty()) return FeedbackFlushOutcome.Skipped("EMPTY")
         if (!HubEndpointPolicy.validEndpoint(endpoint)) return FeedbackFlushOutcome.Skipped("ENDPOINT_INVALID")
         if (!HubEndpointPolicy.validToken(token)) return FeedbackFlushOutcome.Skipped("TOKEN_MISSING")
@@ -463,13 +509,15 @@ class PlaybackFeedbackUploader(
         val response = try {
             transport.post(HubEndpointPolicy.feedbackUri(endpoint), token, body)
         } catch (failure: Exception) {
-            return FeedbackFlushOutcome.Rejected(com.kantv.app.catalog.HubSubscriptionStatus.from(failure))
+            return FeedbackFlushOutcome.Rejected(HubSubscriptionStatus.from(failure))
         }
-        if (response.code !in 200..299) {
-            return FeedbackFlushOutcome.Rejected(com.kantv.app.catalog.HubSubscriptionStatus.http(response.code))
+        val permanent = response.code == 400 || response.code == 413 || response.code == 422
+        if (!permanent && response.code !in 200..299) {
+            return FeedbackFlushOutcome.Rejected(HubSubscriptionStatus.http(response.code))
         }
-        queue.removeFirst(batch.size)
-        notices.removeFirst(noticeBatch.size)
+        queue.acknowledge(results)
+        notices.acknowledge(messages)
+        if (permanent) return FeedbackFlushOutcome.Dropped(HubSubscriptionStatus.http(response.code))
         recordFlush(nowMs())
         return FeedbackFlushOutcome.Uploaded(
             accepted = batch.size,
@@ -501,7 +549,9 @@ internal class FeedbackWorkHandoff {
 class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val configuration = HubConfig.read(applicationContext)
-        val queues = HubFeedbackQueues.get(applicationContext)
+        val queues = HubFeedbackQueues.configured(configuration.feedbackToken) {
+            HubFeedbackQueues.get(applicationContext)
+        } ?: return@withContext Result.success()
         val uploader = PlaybackFeedbackUploader(
             endpoint = configuration.endpoint,
             token = configuration.feedbackToken,
@@ -535,6 +585,11 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
 
         /** 同一轮只追加一次，后续入队仍由 KEEP 合并。 */
         fun schedule(context: Context) {
+            if (!HubEndpointPolicy.validToken(HubConfig.read(context).feedbackToken)) return
+            scheduleConfigured(context)
+        }
+
+        private fun scheduleConfigured(context: Context) {
             val request = OneTimeWorkRequestBuilder<HubFeedbackUploadWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .build()
@@ -548,8 +603,19 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
          * `detail` 只允许写入固定说明，**不得**包含 URL、header 或凭据。
          */
         fun reportNotice(context: Context, notice: HubNotice) {
-            HubFeedbackQueues.get(context).notices.enqueue(notice)
-            schedule(context)
+            enqueue(context) { notices.enqueue(notice) }
+        }
+
+        fun reportResult(context: Context, result: PlaybackFeedbackResult) {
+            enqueue(context) { results.enqueue(result) }
+        }
+
+        private fun enqueue(context: Context, append: HubFeedbackQueues.() -> Unit) {
+            val queues = HubFeedbackQueues.configured(HubConfig.read(context).feedbackToken) {
+                HubFeedbackQueues.get(context)
+            } ?: return
+            queues.append()
+            scheduleConfigured(context)
         }
     }
 }

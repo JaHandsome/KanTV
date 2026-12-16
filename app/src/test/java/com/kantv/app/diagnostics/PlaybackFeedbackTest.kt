@@ -16,7 +16,10 @@ import com.kantv.app.playback.PlaybackEvent
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.RouteSession
+import com.kantv.app.playback.PlaybackRoute
+import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.recordNativeFailure
+import com.kantv.app.startedFeedbackRequest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -33,6 +36,136 @@ class PlaybackFeedbackTest {
     private val urlKey = "0123456789abcdef0123456789abcdef01234567"
 
     // ---------- 采集 ----------
+
+    @Test fun nullIdentifiersInPersistedFeedbackAreNotUploadedAsStrings() {
+        val missing = org.json.JSONObject.NULL
+        val result = org.json.JSONObject().put("channel_id", missing).put("url_key", urlKey).put("outcome", "ok")
+        val notice = org.json.JSONObject().put("code", missing)
+        assertTrue(FeedbackQueueCodec.decode(org.json.JSONArray().put(result).toString()).isEmpty())
+        assertTrue(FeedbackNoticeCodec.decode(org.json.JSONArray().put(notice).toString()).isEmpty())
+    }
+
+    @Test fun permanentlyRejectedHeadDoesNotDelayThePartialTail() {
+        val queues = HubFeedbackQueues(FakeSharedPreferences())
+        repeat(FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1) { queues.results.enqueue(result()) }
+        val transport = object : FeedbackTransport {
+            var calls = 0
+            override fun post(uri: String, token: String, body: String) =
+                FeedbackHttpResponse(if (++calls == 1) 422 else 202, "")
+        }
+        val outcome = uploader(transport, VALID_TOKEN).drain(queues.results, queues.notices)
+        assertEquals(FeedbackFlushOutcome.Uploaded(1, 0), outcome)
+        assertEquals(2, transport.calls)
+        assertEquals(0, queues.results.size())
+    }
+
+    @Test fun onlyActiveNativeAndSuccessfullyLaunchedWebRoutesStartFeedback() {
+        var abortWeb = true
+        lateinit var coordinator: PlaybackCoordinator
+        coordinator = PlaybackCoordinator(
+            engineFactory = { FakeEngine() },
+            scheduler = FakeScheduler(),
+            diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L },
+            onStateChanged = {},
+            onFirstFrame = {},
+            onOfficialWeb = { _, _ -> if (abortWeb) coordinator.stop() },
+        )
+        val web = PlaybackRequest("ch", "https://www.yangshipin.cn/tv/home#kantv-cctv1", hubUrlKey = urlKey)
+        val blocked = coordinator.selectRoute(PlaybackRoute.Blocked("ch", "blocked"))
+        assertNull(coordinator.startedFeedbackRequest(blocked, web))
+        val page = PlaybackRouteClassifier.classify(listOf(web))
+        assertNull(coordinator.startedFeedbackRequest(coordinator.selectRoute(page), web))
+        abortWeb = false
+        val active = coordinator.selectRoute(page)
+        assertEquals(web, coordinator.startedFeedbackRequest(active, web))
+        val native = PlaybackRequest("ch", "https://fixture.invalid/a", hubUrlKey = urlKey)
+        val started = coordinator.selectRoute(PlaybackRoute.Native("ch", listOf(native)))
+        assertEquals(native, coordinator.startedFeedbackRequest(started, web))
+        assertNull(coordinator.startedFeedbackRequest(active, web))
+    }
+
+    @Test fun clockCorrectionChangesNeitherDurationsNorTheStartTimestamp() {
+        var elapsed = 200L
+        var wall = 86_400_000L
+        val collector = PlaybackFeedbackCollector(
+            nowMs = { elapsed },
+            zoneOffsetMinutes = { 0 },
+            wallClockMs = { wall },
+        )
+        collector.begin(session())
+        wall = 0L
+        elapsed += 1_500L
+        collector.onFirstFrame()
+        collector.onStallStarted()
+        elapsed += 7_000L
+        collector.onStallEnded()
+        collector.onWatchingStopped()
+        elapsed += 3_000L
+        val result = requireNotNull(collector.finish())
+        assertEquals("1970-01-02T00:00:00+00:00", result.observedAt)
+        assertEquals(1_500L, result.firstFrameMs)
+        assertEquals(7L, result.stallSeconds)
+        assertEquals(7L, result.freezeSeconds)
+        assertEquals(8L, result.activeSeconds)
+        assertEquals(11L, result.playSeconds)
+    }
+
+    @Test fun missingQualityIsUnknownInBothNativeDiagnosticPaths() {
+        val json = org.json.JSONObject().put("quality", org.json.JSONObject.NULL)
+        assertEquals("unknown", diagnosticSourceQuality(json.opt("quality") as? String))
+        assertEquals("unknown", diagnosticSourceQuality(" null "))
+        assertEquals("HD", diagnosticSourceQuality("HD"))
+    }
+
+    @Test fun tokenlessBuildNeverOpensTheFeedbackQueuesForWriting() {
+        for (token in listOf("", "short")) {
+            assertNull(HubFeedbackQueues.configured(token) { error("must not open preferences") })
+        }
+        val queues = HubFeedbackQueues(FakeSharedPreferences())
+        assertEquals(queues, HubFeedbackQueues.configured(VALID_TOKEN) { queues })
+    }
+
+    @Test fun overflowDuringPostDoesNotAcknowledgeNewArrivals() {
+        val prefs = FakeSharedPreferences()
+        val results = List(PlaybackFeedbackQueue.CAPACITY + 1) { result().copy(channelId = "$it") }
+        val notices = List(FeedbackNoticeQueue.CAPACITY + 1) { HubNotice("test", "$it") }
+        prefs.edit().putString("pending_results", FeedbackQueueCodec.encode(results))
+            .putString("pending_notices", FeedbackNoticeCodec.encode(notices)).apply()
+        val queues = HubFeedbackQueues(prefs)
+        assertEquals(results.drop(1), queues.results.pending())
+        assertEquals(notices.drop(1), queues.notices.pending())
+        val transport = object : FeedbackTransport {
+            override fun post(uri: String, token: String, body: String): FeedbackHttpResponse {
+                queues.results.enqueue(results[1])
+                queues.notices.enqueue(notices[0])
+                return FeedbackHttpResponse(202, "")
+            }
+        }
+        uploader(transport, VALID_TOKEN).flush(queues.results, queues.notices)
+        val restored = HubFeedbackQueues(prefs)
+        assertEquals(results.drop(1 + FeedbackThrottlePolicy.BATCH_MAX_RESULTS) + results[1], restored.results.pending())
+        assertEquals(notices.drop(1 + FeedbackThrottlePolicy.BATCH_MAX_NOTICES) + notices[0], restored.notices.pending())
+    }
+
+    @Test fun onlyPermanentPayloadErrorsDiscardBothSentPrefixes() {
+        for (code in listOf(400, 413, 422, 401, 403, 408, 429, 500)) {
+            val queues = HubFeedbackQueues(FakeSharedPreferences())
+            repeat(FeedbackThrottlePolicy.BATCH_MAX_RESULTS) { queues.results.enqueue(result()) }
+            queues.results.enqueue(result().copy(channelId = "tail"))
+            queues.notices.enqueue(HubNotice("test", "notice"))
+            val outcome = uploader(RecordingTransport(code), VALID_TOKEN).flush(queues.results, queues.notices)
+            if (code in listOf(400, 413, 422)) {
+                assertEquals(FeedbackFlushOutcome.Dropped("HTTP_$code"), outcome)
+                assertEquals("tail", queues.results.pending().single().channelId)
+                assertEquals(0, queues.notices.size())
+            } else {
+                assertEquals(FeedbackFlushOutcome.Rejected("HTTP_$code"), outcome)
+                assertEquals(FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 1, queues.results.size())
+                assertEquals(1, queues.notices.size())
+            }
+        }
+    }
 
     @Test fun webFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
         val engine = FakeEngine()
@@ -340,7 +473,7 @@ class PlaybackFeedbackTest {
         queue.enqueue(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.NETWORK))
         assertEquals(2, queue.size())
         assertTrue(queue.hasPendingFailure())
-        queue.removeFirst(queue.size())
+        queue.acknowledge(queue.batch())
         assertEquals(0, queue.size())
         assertFalse(queue.hasPendingFailure())
     }

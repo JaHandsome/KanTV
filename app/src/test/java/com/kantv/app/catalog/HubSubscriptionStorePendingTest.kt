@@ -17,7 +17,7 @@ class HubSubscriptionStorePendingTest {
     private fun payload(name: String) =
         """{"hub_schema":2,"seq":9,"channels":[{"channel_id":"one","display":"$name"}]}"""
 
-    @Test fun registryNeverPublishesPendingEvenOnFirstFetchOrColdStart() {
+    @Test fun registryNeverPublishesPendingEvenOnFirstFetchOrColdStart() = runBlocking {
         val store = HubSubscriptionStore()
         val registry = HubRouteRegistry(store, emptyList())
         val id = HubChannelIdentity.internalId("one")
@@ -43,7 +43,7 @@ class HubSubscriptionStorePendingTest {
 
     private fun reopen() = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, appliedFile))
 
-    @Test fun bothTwoFileLayoutsRetainTheAppliedBodyWhenWatermarksDiffer() {
+    @Test fun bothTwoFileLayoutsRetainTheAppliedBodyWhenWatermarksDiffer() = runBlocking {
         for (hasMarker in listOf(false, true)) {
             prefs.edit(commit = true) {
                 putString("status", HubSubscriptionStatus.SUCCESS)
@@ -86,9 +86,11 @@ class HubSubscriptionStorePendingTest {
                 override suspend fun applyHubSubscription(
                     subscription: HubSubscription,
                     startedAtMs: Long,
+                    publish: () -> Unit,
                 ): CatalogImportResult {
                     assertEquals("applied", registry.subscription()?.channels?.single()?.display)
                     assertEquals("latest", subscription.channels.single().display)
+                    publish()
                     count++
                     return CatalogImportResult.Imported(ImportSummary(1, 0, emptySet()), 1, 0)
                 }
@@ -136,7 +138,7 @@ class HubSubscriptionStorePendingTest {
         assertEquals(requests(web), requests(main))
     }
 
-    @Test fun legacyFileWithDifferentSeqOrEtagIsQuarantinedUntilApplied() {
+    @Test fun legacyFileWithDifferentSeqOrEtagIsQuarantinedUntilApplied() = runBlocking {
         for ((seq, etag) in listOf(8L to "v1", 9L to "v2")) {
             prefs.edit(commit = true) {
                 putString("status", HubSubscriptionStatus.SUCCESS)
@@ -158,7 +160,7 @@ class HubSubscriptionStorePendingTest {
         }
     }
 
-    @Test fun matchingLegacyWatermarksKeepExistingPayloadAndNewImmediateSuccessSupersedesPending() {
+    @Test fun matchingLegacyWatermarksKeepExistingPayloadAndNewImmediateSuccessSupersedesPending() = runBlocking {
         prefs.edit(commit = true) {
             putString("status", HubSubscriptionStatus.SUCCESS)
             putLong("seq", 9L)

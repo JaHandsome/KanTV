@@ -22,7 +22,12 @@ object LanPackageInstaller {
     private const val INSTALL_ACTION = "com.kantv.app.action.LAN_UPDATE_INSTALL_RESULT"
     @Volatile private var initiatingActivity = WeakReference<Activity>(null)
 
-    fun submit(activity: Activity, apk: File, manifest: LanReleaseManifest): InstallSubmission {
+    fun submit(
+        activity: Activity,
+        apk: File,
+        manifest: LanReleaseManifest,
+        recordReady: () -> Unit,
+    ): InstallSubmission {
         val app = activity.applicationContext
         if (!app.packageManager.canRequestPackageInstalls()) {
             return InstallSubmission.NeedsUnknownSourcesPermission(
@@ -55,13 +60,19 @@ object LanPackageInstaller {
                     PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0,
                 )
                 initiatingActivity = WeakReference(activity)
-                session.commit(callback.intentSender)
+                commitInstall(recordReady) { session.commit(callback.intentSender) }
             }
-            InstallSubmission.Submitted
         } catch (_: Exception) {
             if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
             InstallSubmission.Failed
         }
+    }
+
+    // commit 可能在提交线程返回前触发广播。提交成功后的状态只由接收器更新。
+    internal fun commitInstall(recordReady: () -> Unit, commit: () -> Unit): InstallSubmission {
+        recordReady()
+        commit()
+        return InstallSubmission.Submitted
     }
 
     internal fun isInstallResult(intent: Intent): Boolean = intent.action == INSTALL_ACTION

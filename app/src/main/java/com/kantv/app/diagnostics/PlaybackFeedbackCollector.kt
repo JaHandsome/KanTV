@@ -27,7 +27,7 @@ data class PlaybackFeedbackResult(
     val failReason: FeedbackFailReason?,
     val observedAt: String,
     /**
-     * 「用户实际在看」的墙钟秒数：屏幕亮 + 应用在前台 + 该频道是当前频道 + 用户未主动暂停。
+     * 「用户实际在看」的累计秒数：屏幕亮 + 应用在前台 + 该频道是当前频道 + 用户未主动暂停。
      * **包含**缓冲等待与自动恢复耗时（契约：冻结率的分母；`freeze_seconds ≤ active_seconds`）。
      */
     val activeSeconds: Long = 0,
@@ -84,10 +84,12 @@ data class FeedbackSessionKey(
  * - 播放结束或失败 → [finish]
  */
 class PlaybackFeedbackCollector(
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val zoneOffsetMinutes: () -> Int = { TimeZone.getDefault().rawOffset / 60_000 },
+    private val wallClockMs: () -> Long = System::currentTimeMillis,
 ) {
     private var session: FeedbackSessionKey? = null
+    private var observedAtMs = 0L
     private var startedAtMs = 0L
     private var firstFrameMs: Long? = null
     private var stalls = 0
@@ -118,6 +120,7 @@ class PlaybackFeedbackCollector(
 
     fun begin(session: FeedbackSessionKey, nowMs: Long = this.nowMs()) {
         this.session = session
+        observedAtMs = wallClockMs()
         startedAtMs = nowMs
         firstFrameMs = null
         stalls = 0
@@ -246,7 +249,7 @@ class PlaybackFeedbackCollector(
 
         val playSeconds = ((nowMs - startedAtMs) / 1_000L).coerceAtLeast(0L)
         val activeSeconds = (activeMs / 1_000L).coerceAtLeast(0L)
-        // 墙钟回拨时，可用观看时长可能短于已结算的冻结段。时长与段数必须一起收窄。
+        // 对异常的事件顺序仍保留契约约束，时长与段数一起收窄。
         val freezeSeconds = (freezeMs / 1_000L).coerceAtMost(activeSeconds)
             .takeIf { it >= FeedbackFreezeContract.THRESHOLD_SECONDS } ?: 0L
         val segments = minOf(
@@ -279,7 +282,7 @@ class PlaybackFeedbackCollector(
             stallSeconds = stallSeconds,
             playSeconds = playSeconds,
             failReason = failReason ?: if (outcome == FeedbackOutcome.FAIL) FeedbackFailReason.UNKNOWN else null,
-            observedAt = HubTimestamps.iso8601(startedAtMs, zoneOffsetMinutes()),
+            observedAt = HubTimestamps.iso8601(observedAtMs, zoneOffsetMinutes()),
             activeSeconds = activeSeconds,
             freezeSeconds = freezeSeconds,
             freezeSegments = segments,

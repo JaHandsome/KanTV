@@ -2,6 +2,7 @@ package com.kantv.app.catalog
 
 import android.content.Context
 import androidx.core.content.edit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -13,6 +14,7 @@ import java.net.UnknownHostException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
 
 /**
@@ -67,6 +69,7 @@ object HubSubscriptionStatus {
     const val NETWORK_UNAVAILABLE = "NETWORK_UNAVAILABLE"
     const val NETWORK_IO = "NETWORK_IO"
     const val NETWORK_BLOCKED = "NETWORK_BLOCKED"
+    const val STORAGE_IO = "STORAGE_IO"
     const val ENDPOINT_INVALID = "ENDPOINT_INVALID"
 
     /** HTTP 状态码统一格式化为 HTTP_<code>，与 PlaylistRefreshStatus 习惯保持一致。 */
@@ -74,6 +77,7 @@ object HubSubscriptionStatus {
 
     /** 异常 → 固定状态码；绝不透出异常文本、URL 或请求头。 */
     fun from(failure: Throwable): String = when (failure) {
+        is CancellationException -> throw failure
         is SocketTimeoutException -> NETWORK_TIMEOUT
         is UnknownHostException, is ConnectException, is SSLException -> NETWORK_UNAVAILABLE
         is SecurityException -> NETWORK_BLOCKED
@@ -183,7 +187,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     private fun persistMetadata(state: HubSubscriptionState, bodiesWritten: Boolean) {
-        prefs.edit(commit = bodiesWritten) {
+        val editor = prefs.edit().apply {
             // 仅更新时钟与状态时，保留未迁移的旧正文和原来的存储格式。
             if (bodiesWritten) {
                 putBoolean(KEY_PENDING, state.hasPendingApply)
@@ -203,6 +207,11 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
             } else {
                 putString(KEY_SIGNED_PARAMS_FP, state.signedParamsFingerprint)
             }
+        }
+        if (bodiesWritten) {
+            if (!editor.commit()) throw IOException("Hub metadata commit failed")
+        } else {
+            editor.apply()
         }
     }
 
@@ -279,7 +288,7 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 
     override fun clear() = synchronized(fileLock) {
-        prefs.edit(commit = true) { clear() }
+        if (!prefs.edit().clear().commit()) throw IOException("Hub metadata clear failed")
         writePayload(payloadFile, null)
         writePayload(pendingFile, null)
         writePayload(alternatePendingFile, null)
@@ -309,14 +318,20 @@ class SharedPreferencesHubSubscriptionPersistence internal constructor(
     }
 }
 
-/**
- * 订阅状态读写。所有成功写入都要求「时间不倒退」，避免过期响应覆盖新结果
- * （与 [CatalogRepository] 对 M3U 刷新的既有语义保持一致）。
- */
+/** 只在本进程比较尝试顺序。墙钟只用于持久化刷新时间和退避。 */
+internal data class HubAttempt(
+    val token: Long,
+    val clearEpoch: Long,
+    val previous: HubSubscriptionState,
+)
+
 class HubSubscriptionStore(
     private val persistence: HubSubscriptionPersistence = InMemoryHubSubscriptionPersistence(),
 ) {
     private val mutation = Mutex()
+    private val sequence = AtomicLong()
+    private var clearEpoch = 0L
+    private var activeAttempt: HubAttempt? = null
 
     fun state(): HubSubscriptionState = persistence.read() ?: HubSubscriptionState()
 
@@ -324,21 +339,64 @@ class HubSubscriptionStore(
 
     /**
      * 串行化「记下一次尝试」和「把响应写进目录」。
-     * 网络请求留在锁外；否则后返回的旧响应会在时间戳检查之后仍把目录改回去。
+     * 网络请求留在锁外；否则后返回的旧响应会在序号检查之后仍把目录改回去。
      */
     internal suspend fun <T> mutate(block: suspend () -> T): T = mutation.withLock { block() }
 
-    /** 记录一次拉取尝试；新尝试时间戳更旧时忽略（过期响应不覆盖新结果）。 */
-    fun recordAttempt(nowMs: Long): HubSubscriptionState {
+    internal fun recordAttempt(nowMs: Long): HubAttempt {
         val previous = state()
-        if (nowMs < previous.lastAttemptAtMs) return previous
-        val updated = previous.copy(
-            lastAttemptAtMs = nowMs,
-            status = HubSubscriptionStatus.UPDATING,
-            nextRetryAtMs = 0L,
+        // 强制同步可以覆盖正在拉取的请求。取消最新请求时不能恢复一个失效的 UPDATING。
+        val baseline = if (previous.status == HubSubscriptionStatus.UPDATING) {
+            activeAttempt?.previous ?: previous.copy(
+                lastAttemptAtMs = 0L,
+                status = if (previous.hasSuccessfulSubscription) {
+                    HubSubscriptionStatus.SUCCESS
+                } else {
+                    HubSubscriptionStatus.NEVER_FETCHED
+                },
+            )
+        } else {
+            previous
+        }
+        val attempt = HubAttempt(sequence.incrementAndGet(), clearEpoch, baseline)
+        persistence.writeMetadata(
+            previous.copy(lastAttemptAtMs = nowMs, status = HubSubscriptionStatus.UPDATING, nextRetryAtMs = 0L),
         )
-        persistence.writeMetadata(updated)
-        return updated
+        activeAttempt = attempt
+        return attempt
+    }
+
+    private fun isCurrent(attempt: HubAttempt): Boolean =
+        attempt.clearEpoch == clearEpoch && activeAttempt?.token == attempt.token
+
+    internal suspend fun <T : Any> complete(attempt: HubAttempt, apply: suspend () -> T): T? = mutate {
+        if (!isCurrent(attempt)) return@mutate null
+        try {
+            apply().also { activeAttempt = null }
+        } catch (failure: Exception) {
+            // 取消时保留令牌供 NonCancellable 回滚核对。
+            if (failure !is CancellationException) activeAttempt = null
+            throw failure
+        }
+    }
+
+    internal fun rollbackAttempt(attempt: HubAttempt) {
+        if (!isCurrent(attempt)) return
+        val current = state()
+        val previous = attempt.previous
+        // 在途期间可能补应用了旧版 pending，不能回滚正文或已应用水位。
+        persistence.writeMetadata(
+            current.copy(
+                lastAttemptAtMs = previous.lastAttemptAtMs,
+                status = if (current.status == HubSubscriptionStatus.UPDATING) previous.status else current.status,
+                nextRetryAtMs = previous.nextRetryAtMs,
+            ),
+        )
+        activeAttempt = null
+    }
+
+    internal fun restorePublication(previous: HubSubscriptionState) {
+        if (state() != previous) persistence.write(previous)
     }
 
     /** 记录一次失败；只保存固定状态码，保留上一次成功结果，并按退避/Retry-After 计算下次重试时间。 */
@@ -348,7 +406,6 @@ class HubSubscriptionStore(
         retryAfterSeconds: Long? = null,
     ): HubSubscriptionState {
         val previous = state()
-        if (nowMs < previous.lastAttemptAtMs) return previous
         val schemaUnsupported = status == HubSubscriptionStatus.SCHEMA_UNSUPPORTED
         val failures = if (schemaUnsupported) 0 else previous.consecutiveFailures + 1
         val nextRetryAt = when {
@@ -370,7 +427,6 @@ class HubSubscriptionStore(
     /** 记录一次 304：不重建目录，也不改变 etag/payload，同时清除失败退避状态。 */
     fun recordNotModified(nowMs: Long): HubSubscriptionState {
         val previous = state()
-        if (nowMs < previous.lastAttemptAtMs) return previous
         val updated = previous.copy(
             lastAttemptAtMs = nowMs,
             status = HubSubscriptionStatus.NOT_MODIFIED,
@@ -392,17 +448,13 @@ class HubSubscriptionStore(
         preserveFreshness: Boolean = false,
     ): HubSubscriptionState {
         val previous = state()
-        // 补应用使用锁内已接受的正文。后续拉取的尝试时间不能阻止它与目录同步生效。
-        if (!preserveFreshness && nowMs < previous.lastAttemptAtMs) return previous
         val resolvedEtag = etag ?: previous.etag
         val updated = previous.copy(
             etag = resolvedEtag,
             seq = seq,
             appliedPayload = if (applied) payload else previous.appliedPayload,
             pendingPayload = if (applied) null else payload,
-            // 尝试时钟只由 recordAttempt 推进。补应用的墙钟更晚，若写进 lastAttempt，
-            // 会把已经在路上的那次刷新判成过期响应丢掉。
-            lastAttemptAtMs = previous.lastAttemptAtMs.takeIf { it > 0L } ?: nowMs,
+            lastAttemptAtMs = if (preserveFreshness) previous.lastAttemptAtMs else nowMs,
             // 补应用同一份正文时不把新鲜度拨到停播时刻，否则两小时强制重拉会被推迟。
             lastSuccessAtMs = if (preserveFreshness && previous.lastSuccessAtMs > 0L) {
                 previous.lastSuccessAtMs
@@ -422,5 +474,9 @@ class HubSubscriptionStore(
     }
 
     /** 清空订阅元数据与 payload 文件（升级残留防御）；不碰 Room 目录、EPG 与用户订阅。 */
-    fun clear() = persistence.clear()
+    suspend fun clear() = mutation.withLock {
+        clearEpoch++
+        activeAttempt = null
+        persistence.clear()
+    }
 }

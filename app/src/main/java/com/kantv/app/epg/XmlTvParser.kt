@@ -26,9 +26,9 @@ internal class XmlTvFeed(
         val matchedIds = mutableSetOf<String>()
         val result = linkedMapOf<String, EpgChannelSchedule>()
         for (feedChannel in channels) {
+            val rawProgrammes = programmesByFeedId[feedChannel.id]
+            if (rawProgrammes.isNullOrEmpty()) continue
             val chosen = chooseChannel(feedChannel)?.takeIf { matchedIds.add(it.channelId) } ?: continue
-            val rawProgrammes = programmesByFeedId[feedChannel.id].orEmpty()
-            if (rawProgrammes.isEmpty()) continue
             val items = rawProgrammes
                 .distinctBy { it.startMs to it.endMs }
                 .sortedBy { it.startMs }

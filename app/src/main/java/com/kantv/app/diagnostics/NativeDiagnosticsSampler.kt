@@ -230,11 +230,7 @@ class NativeDiagnosticsSampler(
             elapsedMs = now,
             values = NativeDiagnosticMapper.fromSnapshot(snapshot).copy(
                 sourceRoute = identity?.route?.wireName?.takeIf { it.isNotBlank() } ?: "unknown",
-                // The payload's own label, with the parser's literal "null" normalised away: the line
-                // genuinely declared no quality, and "unknown" says that without pretending otherwise.
-                sourceQuality = identity?.quality
-                    ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-                    ?: "unknown",
+                sourceQuality = diagnosticSourceQuality(identity?.quality),
                 sourceUrlKey = identity?.urlKey?.take(SOURCE_URL_KEY_PREFIX) ?: "unknown",
                 sourceScoreUpstream = identity?.score ?: -1,
                 userVisibleState = visibleState,
@@ -362,9 +358,7 @@ class NativeDiagnosticsSampler(
                     ?.hlsDiscontinuitySequence ?: -1,
                 tsWouldRepair = snapshot.transportStreamObservation?.wouldRepair ?: false,
                 sourceRoute = sourceIdentity?.route?.wireName?.takeIf { it.isNotBlank() } ?: "unknown",
-                sourceQuality = sourceIdentity?.quality
-                    ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
-                    ?: "unknown",
+                sourceQuality = diagnosticSourceQuality(sourceIdentity?.quality),
                 sourceUrlKey = sourceIdentity?.urlKey?.take(SOURCE_URL_KEY_PREFIX) ?: "unknown",
                 sourceScoreUpstream = sourceIdentity?.score ?: -1,
                 userVisibleState = visibleState,
@@ -717,3 +711,6 @@ internal class NativeDiagnosticSamplingLoop(
         const val INTERVAL_MS = 3_000L
     }
 }
+
+internal fun diagnosticSourceQuality(quality: String?): String =
+    quality?.trim()?.takeUnless { it.isEmpty() || it.equals("null", ignoreCase = true) } ?: "unknown"

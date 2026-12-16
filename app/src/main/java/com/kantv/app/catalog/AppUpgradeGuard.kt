@@ -39,7 +39,7 @@ class AppUpgradeGuard(
     private val requestForcedRefresh: () -> Unit,
     private val currentVersionCode: Int = BuildConfig.VERSION_CODE,
 ) {
-    fun run() {
+    suspend fun run() {
         if (currentVersionCode <= store.lastSeenVersionCode) return
         hubSubscriptionStore.clear()
         store.lastSeenVersionCode = currentVersionCode

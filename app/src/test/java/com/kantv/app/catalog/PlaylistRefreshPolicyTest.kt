@@ -3,6 +3,12 @@ package com.kantv.app.catalog
 import androidx.work.ExistingWorkPolicy
 import com.kantv.app.data.ImportIssue
 import com.kantv.app.data.ImportSummary
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +19,56 @@ import java.net.SocketTimeoutException
 
 class PlaylistRefreshPolicyTest {
     private val nowMs = 2 * PlaylistRefreshPolicy.REFRESH_INTERVAL_MS
+
+    @Test fun rollbackIsDueImmediatelyButOnlyTheLatestAttemptMayWrite() {
+        val original = subscription(nowMs + 1, nowMs - 1, "rollback")
+        assertTrue(PlaylistRefreshPolicy.shouldRefresh(original, nowMs))
+        val first = PlaylistAttempt(nowMs)
+        val updating = requireNotNull(first.begin(original))
+        assertEquals(nowMs, updating.lastAttemptAtMs)
+        val newer = PlaylistAttempt(100)
+        assertTrue(newer.claim(original.id))
+        assertFalse(first.claim(original.id))
+        assertEquals(null, first.rollback(updating))
+        assertTrue(PlaylistAttempt(100).claim(original.id))
+        assertFalse(newer.claim(original.id))
+        assertFalse(PlaylistRefreshPolicy.shouldRefresh(original.copy(lastAttemptAtMs = 100, lastSuccessAtMs = nowMs), 101))
+    }
+
+    @Test fun stoppedWorkerRestoresTheAttemptUnderANonCancelledContext() = runTest {
+        val original = subscription(100, 50, "cancel")
+        var row = original
+        val loading = CompletableDeferred<Unit>()
+        val target = object : PlaylistRefreshTarget {
+            override suspend fun subscriptions() = listOf(row)
+            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) {
+                row = requireNotNull(attempt.begin(row))
+            }
+            override suspend fun rollbackSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) {
+                currentCoroutineContext().ensureActive()
+                row = requireNotNull(attempt.rollback(row))
+            }
+            override suspend fun refreshUrl(subscriptionId: String): String {
+                loading.complete(Unit)
+                awaitCancellation()
+            }
+            override suspend fun import(
+                playlist: String,
+                origin: String,
+                attempt: PlaylistAttempt,
+                userInitiated: Boolean,
+            ): CatalogImportResult = error("stopped")
+            override suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attempt: PlaylistAttempt) =
+                error("cancellation is not a failure")
+        }
+        val job = launch { PlaylistRefreshRunner.refresh(target, force = false, nowMs = { nowMs }) }
+        loading.await()
+        assertEquals("UPDATING", row.status)
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+        assertEquals(original, row)
+        assertTrue(PlaylistRefreshPolicy.shouldRefresh(row, nowMs))
+    }
 
     @Test fun `manual force refresh uses REPLACE policy while non-force uses KEEP`() {
         assertEquals(ExistingWorkPolicy.REPLACE, PlaylistRefreshScheduler.manualWorkPolicy(force = true))
@@ -47,12 +103,13 @@ class PlaylistRefreshPolicyTest {
         val recordedFailures = mutableMapOf<String, String>()
         val target = object : PlaylistRefreshTarget {
             override suspend fun subscriptions() = subs
-            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attemptedAtMs: Long) = Unit
+            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) = Unit
+            override suspend fun rollbackSubscriptionAttempt(subscriptionId: String, attempt: PlaylistAttempt) = Unit
             override suspend fun refreshUrl(subscriptionId: String) = "https://example.invalid/$subscriptionId.m3u"
             override suspend fun import(
                 playlist: String,
                 origin: String,
-                refreshedAtMs: Long,
+                attempt: PlaylistAttempt,
                 userInitiated: Boolean,
             ): CatalogImportResult = when {
                 origin.endsWith("ok.m3u") -> CatalogImportResult.Imported(
@@ -64,7 +121,7 @@ class PlaylistRefreshPolicyTest {
                     summary = ImportSummary(acceptedChannels = 0, rejectedLines = 0, issueCodes = setOf(ImportIssue.EMPTY_PLAYLIST)),
                 )
             }
-            override suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attemptedAtMs: Long) {
+            override suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attempt: PlaylistAttempt) {
                 recordedFailures[subscriptionId] = status
             }
         }

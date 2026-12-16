@@ -26,6 +26,20 @@ class AutomaticUpdateAttemptTest {
         publishedAt = "2026-12-16T10:00:00Z",
     )
 
+    @Test fun receiverCanFinishOrRequestConfirmationBeforeCommitReturns() = runBlocking {
+        for (receiver in listOf("等待系统安装确认", "更新安装成功", "系统未完成安装，当前版本保持不变")) {
+            val writes = mutableListOf<String>()
+            val result = LanUpdateManager.submitInstall({ true }) {
+                LanPackageInstaller.commitInstall(
+                    recordReady = { writes.add("已就绪") },
+                    commit = { writes.add(receiver) },
+                )
+            }
+            assertSame(InstallSubmission.Submitted, result)
+            assertEquals(listOf("已就绪", receiver), writes)
+        }
+    }
+
     @Test fun blockingInstallLeavesCallerFreeAndKeepsAutomaticAttemptBusyThroughResultDelivery() = runBlocking {
         val attempt = AutomaticUpdateAttempt()
         val caller = Thread.currentThread()

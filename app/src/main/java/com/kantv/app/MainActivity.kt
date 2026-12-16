@@ -26,6 +26,7 @@ import com.kantv.app.epg.*
 import com.kantv.app.catalog.AppPreferences
 import com.kantv.app.catalog.CatalogImportResult
 import com.kantv.app.catalog.CatalogRepository
+import com.kantv.app.catalog.CatalogStartup
 import com.kantv.app.catalog.OfficialWebsiteCatalog
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelAliasStore
@@ -34,6 +35,7 @@ import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubRefreshPolicy
 import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.catalog.HubWiring
+import com.kantv.app.catalog.PlaylistAttempt
 import com.kantv.app.catalog.PlaylistLoader
 import com.kantv.app.ui.ChannelBrowseNav
 import com.kantv.app.ui.ChannelBrowsePanel
@@ -52,7 +54,7 @@ import com.kantv.app.ui.TvDirectionalKeyGate
 import com.kantv.app.ui.channelListRefreshResultText
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.diagnostics.NativeDiagnosticsSampler
-import com.kantv.app.diagnostics.HubFeedbackQueues
+import com.kantv.app.diagnostics.HubFeedbackUploadWorker
 import com.kantv.app.diagnostics.PlaybackFeedbackCollector
 import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.playback.MainThreadRetryScheduler
@@ -80,6 +82,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -152,6 +155,27 @@ private fun failReasonFor(kind: PlaybackErrorKind): FeedbackFailReason = when (k
     PlaybackErrorKind.OFFLINE, PlaybackErrorKind.TEMPORARY_NETWORK -> FeedbackFailReason.NETWORK
     PlaybackErrorKind.BEHIND_LIVE_WINDOW -> FeedbackFailReason.TIMEOUT
     PlaybackErrorKind.UNKNOWN -> FeedbackFailReason.UNKNOWN
+}
+
+internal suspend fun Flow<List<ChannelEntity>>.collectChannelUpdates(
+    refreshRecentsAndFavoritesCache: suspend () -> Unit,
+    render: suspend (List<ChannelEntity>) -> Unit,
+) = collectLatest { rows ->
+    val ordered = withContext(Dispatchers.Default) { com.kantv.app.catalog.ChannelDirectory.ordered(rows) }
+    refreshRecentsAndFavoritesCache()
+    render(ordered)
+}
+
+internal fun PlaybackCoordinator.startedFeedbackRequest(
+    session: RouteSession,
+    selected: PlaybackRequest?,
+): PlaybackRequest? = when (session.route) {
+    is PlaybackRoute.Blocked -> null
+    is PlaybackRoute.Native -> activeRequest()?.takeIf { acceptsNativeDiagnostics(session.sessionId) }
+    // launchOfficialWeb 中止时会同步 stop，原会话已失效。
+    is PlaybackRoute.OfficialWeb -> selected?.takeIf {
+        acceptsOfficialWebResult(session.sessionId, session.routeGeneration)
+    }
 }
 
 internal fun PlaybackFeedbackCollector.recordNativeFailure(kind: PlaybackErrorKind) {
@@ -265,8 +289,7 @@ class MainActivity : AppCompatActivity() {
     /** 仅在冷启动首次恢复频道/落点时执行一次，后续后台目录更新不得抢占搜索/设置/浏览焦点。 */
     private var initialRestoreCompleted = false
     /** 目录准备已完成（后台协程跑完 prepareCatalogStartup）；空列表提示以此为门。 */
-    @Volatile
-    private var catalogPrepared = false
+    private val catalogStartup = CatalogStartup()
     /**
      * 启动期列表渲染冻结（无感启动，2026-09-20）：onCreate 起冻结，用户第一次按键时解冻。
      * 冻结期间频道数据照常更新（供播放候选），但列表屏幕不跟着重排；仅当冻结期间确实有目录更新
@@ -497,31 +520,20 @@ class MainActivity : AppCompatActivity() {
         // 目录准备（首次安装/版本升级时才真正做工作；平时是一次有界的本地读取）与
         // 频道列表渲染并行执行：列表能立刻出来，准备在后台静默完成。
         scope.launch {
-            var catalogAttempt = 0
-            while (true) {
-                if (prepareCatalogStartup()) {
-                    catalogPrepared = true
-                    break
-                }
-                catalogAttempt++
-                if (catalogAttempt == 1) {
-                    showStatus("正在准备频道…\n首次启动需要一点时间，会自动重试。")
-                }
-                kotlinx.coroutines.delay(minOf(30_000L, 2_000L shl (catalogAttempt - 1).coerceAtMost(4)))
+            catalogStartup.prepareUntilReady(::prepareCatalogStartup) {
+                showStatus("正在准备频道…\n首次启动需要一点时间，会自动重试。")
             }
         }
         scope.launch {
-            repository.observeChannels().collectLatest { newChannels ->
-                channels = withContext(Dispatchers.Default) {
-                    com.kantv.app.catalog.ChannelDirectory.ordered(newChannels)
-                }
+            repository.observeChannels().collectChannelUpdates(::refreshRecentsAndFavoritesCache) { newChannels ->
+                channels = newChannels
                 settingsPanel.refreshChannelListSummary()
                 val action = PlaybackUxPolicy.decideCatalogUpdateAction(
                     bootstrapped = bootstrapped,
                     initialRestoreCompleted = initialRestoreCompleted,
                     hasChannels = channels.isNotEmpty(),
                     importing = importing,
-                    catalogPrepared = catalogPrepared,
+                    catalogPrepared = catalogStartup.prepared,
                     hasDevPlaylistUrl = BuildConfig.DEV_PLAYLIST_URL.isNotBlank(),
                     screenIsFullscreen = screen == Screen.FULLSCREEN,
                     screenIsGroups = screen == Screen.GROUPS,
@@ -624,7 +636,10 @@ class MainActivity : AppCompatActivity() {
         val epoch = ++lifecycleEpoch
         com.kantv.app.update.LanUpdateManager.scheduleForegroundAutoUpdate(this)
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppForegrounded()
-        scope.launch { com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity) }
+        scope.launch {
+            catalogStartup.awaitPreparation()
+            com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
+        }
         val resumeToken = if (::coordinator.isInitialized) coordinator.currentSelectionToken() else null
         scope.launch {
             runCatching {
@@ -687,7 +702,7 @@ class MainActivity : AppCompatActivity() {
                     PlaybackUxPolicy.ResumePostStopAction.NONE -> Unit
                 }
             }
-            // 回到前台继续累计"用户在看"的墙钟（无活跃附着时收集器内部直接忽略）。
+            // 回到前台继续累计"用户在看"的时长（无活跃附着时收集器内部直接忽略）。
             feedbackCollector.onWatchingStarted()
             openingHandler.removeCallbacks(openingTick)
             if (currentPlaybackState is PlaybackUiState.Loading || currentPlaybackState is PlaybackUiState.Recovering) {
@@ -1035,30 +1050,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private suspend fun syncForegroundHubIfDue(minIntervalMs: Long) {
+        catalogStartup.awaitPreparation()
+        runCatching {
+            HubWiring.syncIfDue(
+                context = this,
+                minIntervalMs = minIntervalMs,
+                repository = repository,
+                playbackActive = PlaybackActivityFlag::isActive,
+            )
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    }
+
     /** 前台周期轻量同步：onStart 20s 防抖触发一次，之后每 5 分钟条件拉取（304 零重建）。 */
     private fun startForegroundHubHeartbeat() {
         foregroundHubSyncJob?.cancel()
         if (!HubWiring.isHubConfigured(this)) return
         foregroundHubSyncJob = scope.launch {
-            runCatching {
-                HubWiring.syncIfDue(
-                    context = this@MainActivity,
-                    minIntervalMs = HubRefreshPolicy.FOREGROUND_RESUME_MIN_INTERVAL_MS,
-                    repository = repository,
-                    playbackActive = PlaybackActivityFlag::isActive,
-                )
-            }
+            syncForegroundHubIfDue(HubRefreshPolicy.FOREGROUND_RESUME_MIN_INTERVAL_MS)
             while (activityStarted && !isFinishing && !isDestroyed) {
                 delay(HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS)
                 if (!activityStarted || isFinishing || isDestroyed) break
-                runCatching {
-                    HubWiring.syncIfDue(
-                        context = this@MainActivity,
-                        minIntervalMs = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
-                        repository = repository,
-                        playbackActive = PlaybackActivityFlag::isActive,
-                    )
-                }
+                syncForegroundHubIfDue(HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS)
             }
         }
     }
@@ -1066,16 +1079,7 @@ class MainActivity : AppCompatActivity() {
     /** 打开浏览或搜索页时按 60s 防抖触发一次轻量同步。 */
     private fun triggerBrowseHubSync() {
         if (!HubWiring.isHubConfigured(this)) return
-        scope.launch {
-            runCatching {
-                HubWiring.syncIfDue(
-                    context = this@MainActivity,
-                    minIntervalMs = HubRefreshPolicy.BROWSE_SYNC_MIN_INTERVAL_MS,
-                    repository = repository,
-                    playbackActive = PlaybackActivityFlag::isActive,
-                )
-            }
-        }
+        scope.launch { syncForegroundHubIfDue(HubRefreshPolicy.BROWSE_SYNC_MIN_INTERVAL_MS) }
     }
 
     private fun cancelFailureOrchestration(clearPendingFallback: Boolean) {
@@ -1278,8 +1282,7 @@ class MainActivity : AppCompatActivity() {
     private fun finishHubFeedback() {
         activeFeedbackUrlKey = null
         val result = feedbackCollector.finish() ?: return
-        HubFeedbackQueues.get(this).results.enqueue(result)
-        com.kantv.app.diagnostics.HubFeedbackUploadWorker.schedule(this)
+        HubFeedbackUploadWorker.reportResult(this, result)
     }
 
     private suspend fun restoreLastChannel() {
@@ -1509,7 +1512,7 @@ class MainActivity : AppCompatActivity() {
                     val routeSession = resolution.session
                     currentAttemptRouteSnapshots = PlaybackUxPolicy.routeSnapshots(resolution.attemptedRequests)
                     val selected = resolution.attemptedRequests.firstOrNull()
-                    val started = (routeSession.route as? PlaybackRoute.Native)?.requests?.firstOrNull() ?: selected
+                    val started = coordinator.startedFeedbackRequest(routeSession, selected)
                     if (started != null && started.hubUrlKey != activeFeedbackUrlKey) {
                         beginHubFeedback(channel, started)
                     }
@@ -2161,9 +2164,9 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val refreshStartedAtMs = System.currentTimeMillis()
+                    val attempt = PlaylistAttempt()
                     val text = PlaylistLoader().fromUrl(url)
-                    repository.import(text, url, refreshStartedAtMs)
+                    repository.import(text, url, attempt)
                 }
             }
             importing = false

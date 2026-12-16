@@ -4,6 +4,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ChannelDirectoryTest {
+    @Test fun outOfRangeCctvNumbersSortLastInOriginalPositionOrder() {
+        val names = listOf("CCTV-2147483647", "CCTV-999999+", "CCTV-99999999999", "CCTV-1000000", "CCTV-5")
+        val rows = names.mapIndexed { i, name -> ChannelEntity("$i", i, null, name, null, null, "") }
+        assertEquals(
+            listOf("CCTV-5", "CCTV-999999+", "CCTV-2147483647", "CCTV-99999999999", "CCTV-1000000"),
+            ChannelDirectory.ordered(rows.reversed()).map { it.name },
+        )
+    }
+
     @Test fun categoriesFollowChannelNotProvider() {
         assertEquals("卫视", ChannelDirectory.category("广东卫视", "广东荔枝网"))
         assertEquals("卫视", ChannelDirectory.category("广东卫视", "央视频·卫视"))

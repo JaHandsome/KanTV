@@ -2,8 +2,12 @@ package com.kantv.app.catalog
 
 import com.kantv.app.BuildConfig
 import com.kantv.app.playback.PlaybackActivityFlag
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 sealed interface HubRefreshOutcome {
     data class Applied(val seq: Long, val channelCount: Int, val sourceCount: Int) : HubRefreshOutcome
@@ -25,9 +29,11 @@ sealed interface HubRefreshOutcome {
  * 可以在 JVM 单测里跑通，而不必启动 Room / Android。
  */
 interface HubCatalogSink {
+    /** 在目录事务最后一步调用 publish，发布失败必须中止事务。 */
     suspend fun applyHubSubscription(
         subscription: HubSubscription,
-        startedAtMs: Long = System.currentTimeMillis(),
+        startedAtMs: Long,
+        publish: () -> Unit,
     ): CatalogImportResult
 }
 
@@ -72,28 +78,22 @@ class HubSubscriptionCoordinator(
                 }
                 Prefetch.Finished(outcome)
             } else {
-                store.recordAttempt(nowMs)
-                Prefetch.Ready(state)
+                Prefetch.Ready(state, store.recordAttempt(nowMs))
             }
         }
-        val state = when (prefetched) {
-            is Prefetch.Finished -> return@withContext prefetched.outcome
-            is Prefetch.Ready -> prefetched.state
-        }
-        val ifNoneMatch = if (HubRefreshPolicy.shouldOmitIfNoneMatch(state, nowMs)) {
-            null
-        } else {
-            state.etag.takeIf { state.hasSuccessfulSubscription }
-        }
-        val outcome = client.fetch(ifNoneMatch = ifNoneMatch)
-        // 播放状态和「有没有更新的尝试」都在响应落地时再看。请求发出时的快照会把
-        // 已经停播的订阅继续缓着，或让后返回的旧正文覆盖目录。
-        store.mutate {
-            if (nowMs < store.state().lastAttemptAtMs) {
-                HubRefreshOutcome.Skipped("STALE")
+        if (prefetched is Prefetch.Finished) return@withContext prefetched.outcome
+        val (state, attempt) = prefetched as Prefetch.Ready
+        rollbackOnCancellation({ store.mutate { store.rollbackAttempt(attempt) } }) {
+            val ifNoneMatch = if (HubRefreshPolicy.shouldOmitIfNoneMatch(state, nowMs)) {
+                null
             } else {
-                val playing = playbackActive()
-                val decision = HubRefreshPolicy.decide(outcome, playing, supportedSchema)
+                state.etag.takeIf { state.hasSuccessfulSubscription }
+            }
+            val outcome = client.fetch(ifNoneMatch = ifNoneMatch)
+            // 阻塞 HTTP 返回时，前台或 Worker 可能已停止。
+            currentCoroutineContext().ensureActive()
+            store.complete(attempt) {
+                val decision = HubRefreshPolicy.decide(outcome, playbackActive(), supportedSchema)
                 when (decision.action) {
                     HubApplyAction.KEEP_PREVIOUS -> {
                         val kept = keepPrevious(decision, outcome, nowMs)
@@ -106,7 +106,7 @@ class HubSubscriptionCoordinator(
                     }
                     HubApplyAction.APPLY -> apply(decision, nowMs)
                 }
-            }
+            } ?: HubRefreshOutcome.Skipped("STALE")
         }
     }
 
@@ -206,7 +206,7 @@ class HubSubscriptionCoordinator(
 
     private sealed interface Prefetch {
         data class Finished(val outcome: HubRefreshOutcome) : Prefetch
-        data class Ready(val state: HubSubscriptionState) : Prefetch
+        data class Ready(val state: HubSubscriptionState, val attempt: HubAttempt) : Prefetch
     }
 
     /** §4 的 detail 只写协商事实，不含任何 URL / header / 凭据。 */
@@ -258,12 +258,41 @@ class HubSubscriptionCoordinator(
         nowMs: Long,
         preserveFreshness: Boolean = false,
     ): HubRefreshOutcome {
-        noteFingerprintChange(subscription)
-        val result = sink.applyHubSubscription(subscription, nowMs)
-        aliasCache?.replace(subscription.aliasTable())
-        store.recordSuccess(payload, etag, seq, nowMs, applied = true,
-            signedParamsFingerprint = subscription.signedParams?.fingerprint,
-            preserveFreshness = preserveFreshness)
+        val previous = store.state()
+        val previousAliases = aliasCache?.current()
+        var publishing = false
+        var replacingAliases = false
+        val result = try {
+            sink.applyHubSubscription(subscription, nowMs) {
+                publishing = true
+                store.recordSuccess(
+                    payload, etag, seq, nowMs,
+                    applied = true,
+                    signedParamsFingerprint = subscription.signedParams?.fingerprint,
+                    preserveFreshness = preserveFreshness,
+                )
+                if (aliasCache != null) {
+                    replacingAliases = true
+                    aliasCache.replace(subscription.aliasTable())
+                }
+            }
+        } catch (failure: CatalogPostCommitException) {
+            throw failure
+        } catch (failure: Exception) {
+            // Room 事务回滚时，已写入的正文和别名也要恢复。写正文失败时别名尚未发布。
+            try {
+                if (publishing) store.restorePublication(previous)
+                if (replacingAliases && previousAliases != null) aliasCache?.replace(previousAliases)
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+                throw failure
+            }
+            if (failure is CancellationException) throw failure
+            store.recordFailure(HubSubscriptionStatus.STORAGE_IO, nowMs)
+            if (!publishing && failure !is IOException) throw failure
+            return HubRefreshOutcome.Failed(HubSubscriptionStatus.STORAGE_IO)
+        }
+        noteFingerprintChange(subscription, previous.signedParamsFingerprint)
         return when (result) {
             is CatalogImportResult.Imported -> HubRefreshOutcome.Applied(seq, result.channelCount, result.sourceCount)
             // 空清单同样视为成功（服务端可能只投递 unsupported_for_client）。
@@ -278,9 +307,8 @@ class HubSubscriptionCoordinator(
      * 客户端不持有跨启动持久的 url_key 归因缓存（payload 即服务端原文，ETag 机制保证
      * 指纹变化后下一次刷新必拉新 payload），因此只需留痕，无需清理任何本地状态。
      */
-    private fun noteFingerprintChange(subscription: HubSubscription) {
+    private fun noteFingerprintChange(subscription: HubSubscription, previous: String?) {
         val current = subscription.signedParams?.fingerprint ?: return
-        val previous = store.state().signedParamsFingerprint
         if (current != previous) {
             onSignedParamsFingerprintChange(previous, current)
         }

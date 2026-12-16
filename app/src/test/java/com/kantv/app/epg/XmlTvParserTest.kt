@@ -14,6 +14,21 @@ import java.util.Locale
 import java.util.zip.GZIPOutputStream
 
 class XmlTvParserTest {
+    @Test fun emptyChannelDoesNotClaimTheMatchBeforeAPopulatedChannel() {
+        val xml = """
+            <tv>
+              <channel id="empty"><display-name>广东卫视</display-name></channel>
+              <channel id="full"><display-name>广东卫视</display-name></channel>
+              <programme channel="full" start="20260910110000 +0800" stop="20260910120000 +0800">
+                <title>午间</title>
+              </programme>
+            </tv>
+        """.trimIndent()
+        val requested = EpgChannelRef("c1", null, "广东卫视")
+        val schedule = XmlTvParser.parse(xml.byteInputStream(), listOf(requested)).getValue("c1")
+        assertEquals("午间", schedule.programmes.single().title)
+    }
+
     @Test fun matchesOfficialIdentityAndReturnsCompleteOrderedSchedule() {
         val channel = EpgChannelRef(
             channelId = "official-row",

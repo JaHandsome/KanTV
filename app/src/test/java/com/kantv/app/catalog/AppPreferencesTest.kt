@@ -1,5 +1,9 @@
 package com.kantv.app.catalog
 
+import com.kantv.app.collectChannelUpdates
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +16,33 @@ import org.junit.rules.TemporaryFolder
 class AppPreferencesTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
     private val key = "last_successful_channel"
+
+    @Test fun foregroundChannelEmissionReadsMigratedFavoritesAndRecentsBeforeRendering() = runTest {
+        val prefs = FakeSharedPreferences()
+        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        val id = HubChannelIdentity.internalId("east")
+        val channel = ChannelEntity(id, 2, "east", "东区台", null, null, "", "hub:east")
+        var favorites = store.setFavoriteChannel("local", true)
+        var recents = store.recordRecentChannel("local")
+        val rendered = mutableListOf<Pair<List<String>, List<String>>>()
+        val observer = CatalogPublication.update {
+            // Room may invalidate channels while the writer is still migrating preference ids.
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                CatalogPublication.observe(flowOf(listOf(channel))).collectChannelUpdates(
+                    refreshRecentsAndFavoritesCache = {
+                        recents = store.recentChannelIds()
+                        favorites = store.favoriteChannelIds()
+                    },
+                    render = { rendered.add(favorites to recents) },
+                )
+            }
+            assertTrue(rendered.isEmpty())
+            store.replaceHubChannelIds(mapOf("local" to channel))
+            job
+        }
+        observer.join()
+        assertEquals(listOf(listOf(id) to listOf(id)), rendered)
+    }
 
     @Test fun readsSingleStringAndIgnoresUnrelatedEntriesInEitherOrder() {
         val channel = entry(key, string("channel-1"))

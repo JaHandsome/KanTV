@@ -4,10 +4,30 @@ import android.content.Context
 import com.kantv.app.util.Hashing
 import com.kantv.app.playback.OfficialWebChannelCatalog
 import com.kantv.app.playback.SupportedWebLivePage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+/** 仅在升级检查和本地目录准备均成功后放行前台同步。重试期间列表仍可显示。 */
+internal class CatalogStartup {
+    private val ready = CompletableDeferred<Unit>()
+    val prepared: Boolean get() = ready.isCompleted
+
+    suspend fun awaitPreparation() = ready.await()
+
+    suspend fun prepareUntilReady(prepare: suspend () -> Boolean, onFirstRetry: () -> Unit) {
+        var attempt = 0
+        while (!prepare()) {
+            if (attempt == 0) onFirstRetry()
+            delay(minOf(30_000L, 2_000L shl attempt.coerceAtMost(4)))
+            attempt++
+        }
+        ready.complete(Unit)
+    }
+}
 
 interface CatalogBootstrapStore {
     var officialRevision: String?

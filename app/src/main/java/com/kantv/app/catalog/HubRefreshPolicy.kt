@@ -103,7 +103,7 @@ object HubRefreshPolicy {
         minIntervalMs: Long = REFRESH_INTERVAL_MS,
     ): Boolean {
         if (force) return true
-        if (state.lastAttemptAtMs <= 0L) return true
+        if (state.lastAttemptAtMs <= 0L || nowMs < state.lastAttemptAtMs) return true
         if (state.nextRetryAtMs > 0L) {
             return nowMs >= state.nextRetryAtMs
         }
@@ -122,7 +122,8 @@ object HubRefreshPolicy {
 
     /** 最近一次成功订阅超过 [MAX_PAYLOAD_AGE_MS] 时跳过条件请求头，防止 304 无限续期过期签名。 */
     fun shouldOmitIfNoneMatch(state: HubSubscriptionState, nowMs: Long): Boolean =
-        state.hasSuccessfulSubscription && nowMs - state.lastSuccessAtMs >= MAX_PAYLOAD_AGE_MS
+        state.hasSuccessfulSubscription &&
+            (nowMs < state.lastSuccessAtMs || nowMs - state.lastSuccessAtMs >= MAX_PAYLOAD_AGE_MS)
 
     fun decide(
         outcome: HubFetchOutcome,

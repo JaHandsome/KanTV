@@ -1,5 +1,7 @@
 package com.kantv.app.catalog
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,6 +18,64 @@ class HubSubscriptionParserTest {
         val outcome = HubSubscriptionParser.parse(fixture())
         assertTrue("fixture 必须能解析", outcome is HubParseOutcome.Parsed)
         (outcome as HubParseOutcome.Parsed).subscription
+    }
+
+    private fun clearKey(value: String): HubClearKey? {
+        val payload = """
+            {"hub_schema":2,"channels":[{"channel_id":"news","routes":[
+              {"route":"dash-clearkey","url":"https://fixture.invalid/a","clearkey":$value}
+            ]}]}
+        """.trimIndent()
+        val parsed = HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed
+        return parsed.subscription.channels.single().routes.single().clearkey
+    }
+
+    @Test fun serverOctetJwkDecodesWithOrWithoutPadding() {
+        for (pad in listOf("", "==")) {
+            val jwk = """
+                {"keys":[{"kty":"oct","k":"_-7dzLuqmYh3ZlVEMyIRAA$pad","kid":"ABEiM0RVZneImaq7zN3u_w$pad"}],
+                 "type":"temporary"}
+            """.trimIndent()
+            assertEquals(HubClearKey("ffeeddccbbaa99887766554433221100", "00112233445566778899aabbccddeeff"), clearKey(jwk))
+        }
+    }
+
+    @Test fun malformedJwkOrIncompleteFlatKeyIsNeverPlayable() {
+        val valid = """{"keys":[{"kty":"oct","k":"_w","kid":"AA"}]}"""
+        assertEquals(HubClearKey("ff", "00"), clearKey(valid))
+        for (invalid in listOf("", "=", "A", "AA+", "AA/", "A!", "AA===", "A A")) {
+            assertNull(clearKey(valid.replace("_w", invalid)))
+            assertNull(clearKey(valid.replace("AA", invalid)))
+        }
+        assertNull(clearKey(valid.replace("oct", "RSA")))
+        assertNull(clearKey("""{"keys":[]}"""))
+        for (invalid in listOf("", "f", "nothex", "xx", "0x12")) {
+            assertNull(clearKey("""{"k":"$invalid","kid":"ab"}"""))
+            assertNull(clearKey("""{"k":"ab","kid":"$invalid"}"""))
+        }
+        assertNull(clearKey("""{"k":"ab"}"""))
+    }
+
+    @Test fun jsonNullIsAbsentInIdentifiersMetadataAndStringArrays() {
+        val absent = JSONObject.NULL
+        val route = JSONObject().put("url", "https://fixture.invalid/a").put("quality", absent)
+            .put("url_key", absent).put("kid", absent).put("route", "hls-ts")
+        val channel = JSONObject().put("channel_id", "news").put("display", absent).put("logo", absent)
+            .put("routes", JSONArray().put(route).put(JSONObject().put("url", absent)))
+        val root = JSONObject().put("hub_schema", 2).put("generated_at", absent)
+            .put("channels", JSONArray().put(channel).put(JSONObject().put("channel_id", absent)))
+            .put("server", JSONObject().put("caps_supported", JSONArray().put(absent).put(42).put(" hls-ts ")))
+        val parsed = HubSubscriptionParser.parse(root.toString()) as HubParseOutcome.Parsed
+        assertEquals(1, parsed.skippedChannels)
+        assertNull(parsed.subscription.generatedAt)
+        assertEquals(listOf("hls-ts"), parsed.subscription.server.capsSupported)
+        val news = parsed.subscription.channels.single()
+        assertEquals("news", news.display)
+        assertNull(news.logo)
+        val source = news.routes.single()
+        assertNull(source.quality)
+        assertNull(source.kid)
+        assertFalse(source.attributable)
     }
 
     @Test fun `unknown fields are ignored everywhere`() {

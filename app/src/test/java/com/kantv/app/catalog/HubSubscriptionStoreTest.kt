@@ -1,6 +1,7 @@
 package com.kantv.app.catalog
 
 import androidx.core.content.edit
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -170,7 +171,7 @@ class HubSubscriptionStoreTest {
         assertFalse("legacy inline key must be removed after migration", prefs.contains("payload"))
     }
 
-    @Test fun `clear removes the prefs keys and deletes the payload file`() {
+    @Test fun `clear removes the prefs keys and deletes the payload file`() = runBlocking {
         val prefs = FakeSharedPreferences()
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
@@ -228,7 +229,7 @@ class HubSubscriptionStoreTest {
         assertEquals(refreshedPayload, payloadFile.readText(Charsets.UTF_8))
     }
 
-    @Test fun `signed params fingerprint persists across store instances`() {
+    @Test fun `signed params fingerprint persists across store instances`() = runBlocking {
         val prefs = FakeSharedPreferences()
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
         val writer = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))

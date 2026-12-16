@@ -1,5 +1,6 @@
 package com.kantv.app.catalog
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -15,7 +16,7 @@ class AppUpgradeGuardTest {
 
     private class FakeUpgradeStore(override var lastSeenVersionCode: Int = 0) : AppUpgradeStore
 
-    @Test fun `version increase clears hub prefs and payload file`() {
+    @Test fun `version increase clears hub prefs and payload file`() = runBlocking {
         val prefs = FakeSharedPreferences()
         val payloadFile = File(temporaryFolder.root, "hub_subscription_payload.json")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, payloadFile))
@@ -33,7 +34,7 @@ class AppUpgradeGuardTest {
         assertEquals(1, refreshes)
     }
 
-    @Test fun `same version is idempotent and forces the refresh exactly once per upgrade`() {
+    @Test fun `same version is idempotent and forces the refresh exactly once per upgrade`() = runBlocking {
         val persistence = InMemoryHubSubscriptionPersistence()
         val store = HubSubscriptionStore(persistence)
         store.recordSuccess(PAYLOAD, "\"v24\"", seq = 9L, nowMs = 1_000L, applied = true)
@@ -49,7 +50,7 @@ class AppUpgradeGuardTest {
         assertNull(persistence.read())
     }
 
-    @Test fun `downgrade neither clears state nor refreshes and keeps the higher watermark`() {
+    @Test fun `downgrade neither clears state nor refreshes and keeps the higher watermark`() = runBlocking {
         val persistence = InMemoryHubSubscriptionPersistence()
         val store = HubSubscriptionStore(persistence)
         store.recordSuccess(PAYLOAD, "\"v38\"", seq = 10L, nowMs = 1_000L, applied = true)

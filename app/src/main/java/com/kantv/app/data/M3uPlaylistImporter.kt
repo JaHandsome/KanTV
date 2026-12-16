@@ -255,7 +255,7 @@ private object M3uParser {
     }
 
     private val epgUrlSeparator = Regex("[\\s,]+")
-    private val attributePattern = Regex("""([A-Za-z0-9_-]+)=(?:\"((?:\\.|[^\"])*)\"|'((?:\\.|[^'])*)'|([^\\s,]+))""")
+    private val attributePattern = Regex("""([A-Za-z0-9_-]+)=(?:\"((?:\\.|[^\"])*)\"|'((?:\\.|[^'])*)'|([^\s,]+))""")
 
     private fun parseAttributes(text: String): Map<String, String> {
         val result = linkedMapOf<String, String>()

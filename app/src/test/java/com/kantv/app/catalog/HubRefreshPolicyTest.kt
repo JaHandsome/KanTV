@@ -2,7 +2,10 @@ package com.kantv.app.catalog
 
 import androidx.core.content.edit
 import com.kantv.app.data.ImportSummary
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -11,6 +14,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 契约 §6 的刷新语义，以及枢纽通道的端到端决策链。
@@ -177,12 +182,16 @@ class HubRefreshPolicyTest {
         assertEquals(HubSubscriptionStatus.NETWORK_TIMEOUT, state.status)
     }
 
-    @Test fun `a stale response cannot overwrite a newer result`() {
+    @Test fun `a stale response cannot overwrite a newer result`() = runBlocking {
         val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        store.recordAttempt(5_000L)
-        store.recordSuccess(PAYLOAD, "\"etag-new\"", seq = 10L, nowMs = 5_000L, applied = true)
-        // 过期响应：时间更旧，必须被忽略
-        store.recordSuccess("{\"hub_schema\":1,\"seq\":9}", "\"etag-old\"", seq = 9L, nowMs = 4_000L, applied = true)
+        val old = store.recordAttempt(4_000L)
+        val current = store.recordAttempt(5_000L)
+        store.complete(current) {
+            store.recordSuccess(PAYLOAD, "\"etag-new\"", seq = 10L, nowMs = 5_000L, applied = true)
+        }
+        assertNull(store.complete(old) {
+            store.recordSuccess("{\"hub_schema\":1,\"seq\":9}", "\"etag-old\"", seq = 9L, nowMs = 4_000L, applied = true)
+        })
         assertEquals(10L, store.state().seq)
         assertEquals("\"etag-new\"", store.state().etag)
     }
@@ -530,17 +539,30 @@ class HubRefreshPolicyTest {
 
     @Test fun `older in-flight refresh cannot replace a newer catalog`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val slow = FakeTransport(
             HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+            onRequest = {
+                entered.complete(Unit)
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            },
+        )
+        val fast = FakeTransport(
+            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
         )
         val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val coordinator = coordinator(transport, sink, store)
-
-        assertTrue(coordinator.refresh(force = true, nowMs = 5_000L) is HubRefreshOutcome.Applied)
-        // 后发出的请求先落地。先发出的响应不能把目录改回旧正文，否则 ETag 仍是新的，304 会把旧目录冻住。
-        val stale = coordinator.refresh(force = true, nowMs = 1_000L)
+        val store = HubSubscriptionStore()
+        val first = async { coordinator(slow, sink, store).refresh(force = true, nowMs = 5_000L) }
+        try {
+            withTimeout(5_000L) { entered.await() }
+            // 后发的请求遇到时钟回拨，仍必须胜出。
+            assertTrue(coordinator(fast, sink, store).refresh(nowMs = 1_000L) is HubRefreshOutcome.Applied)
+        } finally {
+            release.countDown()
+        }
+        val stale = first.await()
+        assertEquals(1_000L, store.state().lastAttemptAtMs)
         assertEquals(HubRefreshOutcome.Skipped("STALE"), stale)
         assertEquals(1, sink.applied.size)
         assertEquals(
@@ -611,6 +633,7 @@ class HubRefreshPolicyTest {
         assertEquals(42L, registry.subscription()?.seq)
         assertEquals(v2, store.state().pendingPayload)
 
+        val stale = store.recordAttempt(3_500L)
         store.recordAttempt(4_000L)
         assertTrue(coordinator.applyDeferredIfAny(nowMs = 3_000L) is HubRefreshOutcome.Applied)
         assertEquals(listOf(43L), sink.applied.map { it.seq })
@@ -623,7 +646,10 @@ class HubRefreshPolicyTest {
         assertEquals(4_000L, promoted.lastAttemptAtMs)
         assertEquals(2_000L, promoted.lastSuccessAtMs)
         assertNull(coordinator.applyDeferredIfAny(nowMs = 4_100L))
-        assertEquals(promoted, store.recordSuccess(PAYLOAD, "\"v1\"", 42L, 3_500L, applied = true))
+        assertNull(store.complete(stale) {
+            store.recordSuccess(PAYLOAD, "\"v1\"", 42L, 3_500L, applied = true)
+        })
+        assertEquals(promoted, store.state())
     }
 
     @Test fun `deferred apply does not restart the payload freshness clock`() = runBlocking {
@@ -704,7 +730,9 @@ class HubRefreshPolicyTest {
         override suspend fun applyHubSubscription(
             subscription: HubSubscription,
             startedAtMs: Long,
+            publish: () -> Unit,
         ): CatalogImportResult {
+            publish()
             applied += subscription
             return CatalogImportResult.Imported(
                 summary = ImportSummary(subscription.channels.size, 0, emptySet()),

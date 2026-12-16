@@ -12,9 +12,57 @@ import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
+
+/** 网络请求前分配序号，比较和登记均在 Room 写事务内进行，跨 Repository 实例共享。 */
+internal class PlaylistAttempt(val startedAtMs: Long = System.currentTimeMillis()) {
+    private val token = sequence.incrementAndGet()
+    private var previous: PlaylistSubscriptionEntity? = null
+
+    fun claim(id: String): Boolean {
+        if ((latest[id] ?: 0L) > token) return false
+        latest[id] = token
+        return true
+    }
+
+    fun begin(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? {
+        if (!claim(row.id)) return null
+        previous = row
+        return row.copy(lastAttemptAtMs = startedAtMs, status = UPDATING)
+    }
+
+    fun rollback(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? =
+        previous?.takeIf { it.id == row.id && latest[row.id] == token && row.status == UPDATING }
+
+    private companion object {
+        const val UPDATING = "UPDATING"
+        val sequence = AtomicLong()
+        val latest = mutableMapOf<String, Long>()
+    }
+}
+
+/** 偏好迁移失败时 Room 已提交，不能再恢复旧路由。 */
+internal class CatalogPostCommitException(cause: Exception) : Exception(cause)
+
+/** Worker 和前台使用不同 Repository，Room 通知须等提交后的偏好迁移完成。 */
+internal object CatalogPublication {
+    private val mutex = Mutex()
+
+    suspend fun <T> update(block: suspend () -> T): T = mutex.withLock { block() }
+
+    fun observe(rows: Flow<List<ChannelEntity>>): Flow<List<ChannelEntity>> =
+        rows.onEach { mutex.withLock { Unit } }
+}
 
 class CatalogRepository(
     private val database: CatalogDatabase,
@@ -30,7 +78,7 @@ class CatalogRepository(
 
     suspend fun hasChannels(): Boolean = dao.hasChannels()
 
-    fun observeChannels(): Flow<List<ChannelEntity>> = dao.observeChannels()
+    fun observeChannels(): Flow<List<ChannelEntity>> = CatalogPublication.observe(dao.observeChannels())
 
     /**
      * Keep official webpage channels available without replacing the user's M3U channels.
@@ -81,25 +129,23 @@ class CatalogRepository(
 
     suspend fun refreshUrl(id: String): String? = dao.subscription(id)?.let { secretBox.decrypt(it.encryptedUrl) }
 
-    suspend fun recordSubscriptionAttempt(id: String, nowMs: Long = System.currentTimeMillis()) {
+    internal suspend fun recordSubscriptionAttempt(id: String, attempt: PlaylistAttempt) {
         database.withTransaction {
-            dao.subscription(id)?.let { previous ->
-                if (nowMs >= previous.lastAttemptAtMs) {
-                    dao.saveSubscription(previous.copy(lastAttemptAtMs = nowMs, status = SUBSCRIPTION_REFRESHING))
-                }
-            }
+            dao.subscription(id)?.let(attempt::begin)?.let { dao.saveSubscription(it) }
         }
     }
 
-    suspend fun recordSubscriptionFailure(
-        id: String,
-        status: String,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
+    internal suspend fun rollbackSubscriptionAttempt(id: String, attempt: PlaylistAttempt) {
+        database.withTransaction {
+            dao.subscription(id)?.let(attempt::rollback)?.let { dao.saveSubscription(it) }
+        }
+    }
+
+    internal suspend fun recordSubscriptionFailure(id: String, status: String, attempt: PlaylistAttempt) {
         database.withTransaction {
             dao.subscription(id)?.let { previous ->
-                if (nowMs >= previous.lastAttemptAtMs) {
-                    dao.saveSubscription(previous.copy(lastAttemptAtMs = nowMs, status = safeStatus(status)))
+                if (attempt.claim(id)) {
+                    dao.saveSubscription(previous.copy(lastAttemptAtMs = attempt.startedAtMs, status = safeStatus(status)))
                 }
             }
         }
@@ -167,8 +213,9 @@ class CatalogRepository(
     override suspend fun applyHubSubscription(
         subscription: HubSubscription,
         startedAtMs: Long,
+        publish: () -> Unit,
     ): CatalogImportResult {
-        return updateCatalog {
+        return updateCatalog(beforeCommit = publish) {
             val (changes, result) = snapshot().applyHubSubscription(subscription)
             save(changes)
             val previousPlaylist = dao.playlist()
@@ -186,10 +233,10 @@ class CatalogRepository(
         }
     }
 
-    suspend fun import(
+    internal suspend fun import(
         sourceText: String,
         origin: String,
-        refreshStartedAtMs: Long = System.currentTimeMillis(),
+        attempt: PlaylistAttempt = PlaylistAttempt(),
         userInitiated: Boolean = true,
     ): CatalogImportResult {
         val preparation = importer.prepare(sourceText)
@@ -202,7 +249,7 @@ class CatalogRepository(
             return database.withTransaction {
                 val previous = subscriptionId?.let { dao.subscription(it) }
                 // A response which began before a later refresh cannot change metadata either.
-                if (previous != null && refreshStartedAtMs < previous.lastAttemptAtMs) {
+                if (previous != null && !attempt.claim(previous.id)) {
                     CatalogImportResult.Preserved(preparation.summary)
                 } else if (previous != null) {
                     val preserved = previous.lastSuccessAtMs != null
@@ -210,7 +257,7 @@ class CatalogRepository(
                         id = previous.id,
                         origin = origin,
                         previous = previous,
-                        attemptedAtMs = refreshStartedAtMs,
+                        attemptedAtMs = attempt.startedAtMs,
                         status = if (preserved) SUBSCRIPTION_PRESERVED else SUBSCRIPTION_REJECTED,
                         successAtMs = previous.lastSuccessAtMs,
                         channelCount = previous.channelCount,
@@ -226,7 +273,7 @@ class CatalogRepository(
             if (!userInitiated && subscriptionId != null && previousSubscription == null) {
                 return@updateCatalog null
             }
-            if (previousSubscription != null && refreshStartedAtMs < previousSubscription.lastAttemptAtMs) {
+            if (subscriptionId != null && !attempt.claim(subscriptionId)) {
                 return@updateCatalog null
             }
             val previousPlaylist = dao.playlist()
@@ -252,9 +299,9 @@ class CatalogRepository(
                     id = subscriptionId,
                     origin = origin,
                     previous = previousSubscription,
-                    attemptedAtMs = refreshStartedAtMs,
+                    attemptedAtMs = attempt.startedAtMs,
                     status = SUBSCRIPTION_OK,
-                    successAtMs = refreshStartedAtMs,
+                    successAtMs = attempt.startedAtMs,
                     channelCount = importableChannels.size,
                 )
             }
@@ -334,11 +381,36 @@ class CatalogRepository(
     private suspend fun snapshot() = CatalogSnapshot(dao.allChannels(), secretBox::decrypt, secretBox::encrypt)
 
     // SharedPreferences is outside Room. Publish id replacements only after a successful commit.
-    private suspend fun <T> updateCatalog(block: suspend CatalogUpdate.() -> T): T {
+    private suspend fun <T> updateCatalog(
+        beforeCommit: (() -> Unit)? = null,
+        block: suspend CatalogUpdate.() -> T,
+    ): T = CatalogPublication.update {
         val update = CatalogUpdate()
-        val result = database.withTransaction { update.block() }
-        if (update.hubReplacements.isNotEmpty()) preferences?.replaceHubChannelIds(update.hubReplacements)
-        return result
+        val result = if (beforeCommit == null) {
+            database.withTransaction { update.block() }
+        } else {
+            // Room 可能先通知观察者再返回。发布前仍响应取消，发布后须等到明确的提交/回滚结果，
+            // 避免已提交但调用方被取消时把路由误恢复成旧正文。
+            val caller = currentCoroutineContext()
+            withContext(NonCancellable) {
+                database.withTransaction {
+                    caller.ensureActive()
+                    val result = update.block()
+                    caller.ensureActive()
+                    beforeCommit()
+                    result
+                }
+            }
+        }
+        if (update.hubReplacements.isNotEmpty()) {
+            try {
+                withContext(NonCancellable) { preferences?.replaceHubChannelIds(update.hubReplacements) }
+            } catch (failure: Exception) {
+                if (beforeCommit == null) throw failure
+                throw CatalogPostCommitException(failure)
+            }
+        }
+        result
     }
 
     private inner class CatalogUpdate {
@@ -415,7 +487,6 @@ class CatalogRepository(
 
     private companion object {
         const val SUBSCRIPTION_OK = "SUCCESS"
-        const val SUBSCRIPTION_REFRESHING = "UPDATING"
         const val SUBSCRIPTION_REJECTED = "REJECTED_SNAPSHOT"
         const val SUBSCRIPTION_PRESERVED = "PRESERVED_SNAPSHOT"
         const val SUBSCRIPTION_FAILED = "FAILED"
@@ -445,12 +516,11 @@ internal fun CatalogSnapshot.applyHubSubscription(
     val cursor = MergeCursor(retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)))
     var sourceCount = 0
     importable.forEach { hubChannel ->
-        val incoming = hubChannel.routes
-            .filter { HubRouteSelector.supports(it.route, HubCaps.declared) }
+        val incoming = HubRouteSelector.plans(hubChannel)
             .filter { it.route != HubRouteType.WEB_EMBED }
             .map { route ->
                 CatalogSource(
-                    route.url,
+                    route.uri,
                     emptyMap(),
                     official = false,
                     owners = setOf(HUB_SUBSCRIPTION_OWNER),
@@ -476,7 +546,7 @@ internal fun CatalogSnapshot.applyHubSubscription(
     // 它是用户可见的频道条目，播放时由「服务端 fallback / 本地官网内嵌目录」兜底。
     val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
     val current = cursor.populated(hubPlaceholderIds)
-    // The shared alias cache is published only after the transaction succeeds.
+    // Use the incoming aliases while preparing the transaction, before publishing the shared cache.
     return changes(current, subscription.aliasTable()) to CatalogImportResult.Imported(
         summary = ImportSummary(importable.size, 0, emptySet()),
         channelCount = current.size,

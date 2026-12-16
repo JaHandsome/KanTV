@@ -9,6 +9,21 @@ import org.junit.Test
 class M3uPlaylistImporterTest {
     private val importer = M3uPlaylistImporter()
 
+    @Test fun unquotedAttributesEndAtWhitespaceAndKeepTheLetterS() {
+        val playlist = importer.prepare(
+            """
+            #EXTM3U url-tvg=https://epg.invalid/news.xml
+            #EXTINF:-1 tvg-id=cctv1 group-title=News tvg-name=Sports,CCTV-1
+            https://stream.invalid/live
+            """.trimIndent(),
+        ) as ReadyPlaylistImport
+        assertEquals(listOf("https://epg.invalid/news.xml"), playlist.snapshot.epgUrls)
+        val channel = playlist.snapshot.channels.single()
+        assertEquals("cctv1", channel.tvgId)
+        assertEquals("News", channel.groupTitle)
+        assertEquals("Sports", channel.tvgName)
+    }
+
     @Test fun parsesChineseCommasQuotedAttributesEpgAndHeaders() {
         val prepared = importer.prepare(
             """#EXTM3U x-tvg-url="https://epg.example/a.xml https://epg.example/b.xml" url-tvg="https://epg.example/a.xml"
