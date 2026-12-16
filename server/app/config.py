@@ -279,6 +279,7 @@ class Config(object):
         self.config_dir = os.path.join(self.root, 'config')
         # 多次读取配置的请求与热加载发布共用此锁；不在读者手中的字典上 clear/update。
         self.lock = threading.RLock()
+        self._generation = 0
         self.settings = {}
         self.channels = {}
         self.rules = {}
@@ -286,22 +287,36 @@ class Config(object):
         self.url_lists = {}
         self.load()
 
+    @property
+    def generation(self):
+        """单调递增配置代际号：首次加载、热重载发生变更或签名语义重算时递增。"""
+        with self.lock:
+            return self._generation
+
+    def bump_generation(self):
+        """显式推进配置代际号（供 signed_params 同步重建/回滚时保证单调递增）。"""
+        with self.lock:
+            self._generation += 1
+            return self._generation
+
     # ---------- 加载 ----------
     def load(self):
-        """首次加载：读 4 个配置文件并与默认值深合并。"""
-        self.settings = _merge_settings(_load_json(os.path.join(self.config_dir, 'settings.json'), {}))
-        self.channels = _deep_merge(
-            DEFAULT_CHANNELS,
-            _load_json(os.path.join(self.config_dir, 'channels.json'), {}))
-        self.rules = _deep_merge(
-            DEFAULT_RULES,
-            _load_json(os.path.join(self.config_dir, 'rules.json'), {}))
-        self.repos = _deep_merge(
-            DEFAULT_REPOS,
-            _load_json(os.path.join(self.config_dir, 'repos.json'), {}))
-        self.url_lists = _deep_merge(
-            DEFAULT_URL_LISTS,
-            _load_json(os.path.join(self.config_dir, 'url_lists.json'), {}))
+        """首次加载：读 5 个配置文件并与默认值深合并。"""
+        with self.lock:
+            self.settings = _merge_settings(_load_json(os.path.join(self.config_dir, 'settings.json'), {}))
+            self.channels = _deep_merge(
+                DEFAULT_CHANNELS,
+                _load_json(os.path.join(self.config_dir, 'channels.json'), {}))
+            self.rules = _deep_merge(
+                DEFAULT_RULES,
+                _load_json(os.path.join(self.config_dir, 'rules.json'), {}))
+            self.repos = _deep_merge(
+                DEFAULT_REPOS,
+                _load_json(os.path.join(self.config_dir, 'repos.json'), {}))
+            self.url_lists = _deep_merge(
+                DEFAULT_URL_LISTS,
+                _load_json(os.path.join(self.config_dir, 'url_lists.json'), {}))
+            self._generation += 1
 
     def reload(self):
         """热重载（P1-B 配置容错）：
@@ -327,13 +342,17 @@ class Config(object):
                 merged = _deep_merge(default, data)
             updates.append((attr, fname, merged))
         with self.lock:
+            any_changed = False
             for attr, fname, merged in updates:
                 cur = getattr(self, attr)
                 changed = sorted(k for k in set(merged) | set(cur)
                                  if merged.get(k) != cur.get(k))
                 if changed:
+                    any_changed = True
                     log.info('配置热加载: %s 变更键 [%s]', fname, ','.join(changed))
-                setattr(self, attr, merged)
+                    setattr(self, attr, merged)
+            if any_changed:
+                self._generation += 1
 
     # ---------- 路径 ----------
     def path(self, rel):

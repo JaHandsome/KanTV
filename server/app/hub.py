@@ -111,7 +111,7 @@ class Hub(object):
         self._on_reverify = on_reverify
         self._t2s_cache = None
         self._subscriptions = OrderedDict()
-        self._subscription_config = (None, None)
+        self._subscription_config = (None, None, None)
         self._sub_lock = threading.Lock()
         self._local = threading.local()
         self._cached_raw_token = None
@@ -481,100 +481,136 @@ class Hub(object):
         fn = getattr(self.db, 'deliverable_token', None)
         return fn() if callable(fn) else self.db.change_token()
 
+    def _cfg_generation(self):
+        return getattr(self.cfg, 'generation', 0)
+
     def subscription_response(self, caps=None, client='', schema=None, app='',
                               device='', if_none_match=None):
         """-> (http_code, headers, body_bytes)。304 时 body 为空（契约 §6）。
 
-        先在 cfg.lock 下原子快照 (settings, channels, output_dir)，随后立即释放 cfg.lock，
-        全部 DB 查询、JSON 编码与 ETag 计算均在锁外执行；缓存键按可投递修订指纹隔离，
+        先在 cfg.lock 下原子快照 (settings, channels, output_dir, generation)，随后立即释放
+        cfg.lock，全部 DB 查询、JSON 编码与 ETag 计算均在锁外执行；返回或写入缓存前复核
+        config generation 未变更（防并发 reload + rebuild_url_keys 导致旧 signed_params
+        配对新 routes[].url_key），若中途变更则有限重试；缓存键按可投递修订指纹隔离，
         不受 playback_reports / health_checks / req_schema 抖动影响。
         """
-        with self.cfg.lock:
-            caps_set, _req_schema = self._subscription_args(caps, schema, client, app)
-            # 保留当前配置的强引用，防止热加载后旧对象释放、id 被复用。
-            settings, channels = self.cfg.settings, self.cfg.channels
-            output_dir = self.cfg.output_dir
-
+        max_retries = 3
         prev_snap = getattr(self._local, 'snapshot', None)
-        self._local.snapshot = (settings, channels)
+        body = etag = seq = None
         try:
-            raw_token = self._deliverable_token()
-            if raw_token is None:
-                # 存在未提交事务：直出实时结果，不读不写缓存（防回滚污染）。
-                seq, generated = self._seq_and_generated_at(output_dir=output_dir)
-                body = self._subscription_snapshot(caps_set, seq, generated)
-                if body is None:
-                    return self._migration_response()
-                etag = self.etag_of(body)
-            else:
-                with self._sub_lock:
-                    previous = self._subscription_config
-                    if settings is not previous[0] or channels is not previous[1]:
-                        self._subscriptions.clear()
-                        self._subscription_config = (settings, channels)
-                    if (self._cached_raw_token == raw_token
-                            and self._cached_deliv_sig is not None):
-                        deliv_sig = self._cached_deliv_sig
-                        deliv_rev = self._deliverable_rev
-                    else:
-                        deliv_sig = None
-                        deliv_rev = None
+            for attempt in range(max_retries + 1):
+                with self.cfg.lock:
+                    caps_set, _req_schema = self._subscription_args(caps, schema, client, app)
+                    # 保留当前配置的强引用，防止热加载后旧对象释放、id 被复用。
+                    settings, channels = self.cfg.settings, self.cfg.channels
+                    output_dir = self.cfg.output_dir
+                    snap_gen = self._cfg_generation()
 
-                if deliv_sig is None:
-                    deliv_sig = self._deliverable_signature()
-                    with self._sub_lock:
-                        if self._deliverable_token() == raw_token:
-                            if deliv_sig != self._cached_deliv_sig:
-                                self._deliverable_rev += 1
-                                self._subscriptions.clear()
-                                self._cached_deliv_sig = deliv_sig
-                            self._cached_raw_token = raw_token
-                            deliv_rev = self._deliverable_rev
-
-                seq, generated = self._seq_and_generated_at(output_dir=output_dir)
-                if deliv_rev is None:
-                    # 计算指纹期间发生并发提交：直出最新结果，不读写缓存。
+                self._local.snapshot = (settings, channels)
+                raw_token = self._deliverable_token()
+                cache_entry = None
+                if raw_token is None:
+                    # 存在未提交事务：直出实时结果，不读不写缓存（防回滚污染）。
+                    seq, generated = self._seq_and_generated_at(output_dir=output_dir)
                     body = self._subscription_snapshot(caps_set, seq, generated)
-                    if body is None:
-                        return self._migration_response()
-                    etag = self.etag_of(body)
+                    etag = None if body is None else self.etag_of(body)
                 else:
-                    key = (seq, id(settings), id(channels), caps_set, deliv_rev)
                     with self._sub_lock:
-                        cached = self._subscriptions.get(key)
-                        if cached is not None:
-                            self._subscriptions.move_to_end(key)
+                        previous = self._subscription_config
+                        if (settings is not previous[0] or channels is not previous[1]
+                                or snap_gen != previous[2]):
+                            self._subscriptions.clear()
+                            self._subscription_config = (settings, channels, snap_gen)
+                        if (self._cached_raw_token == raw_token
+                                and self._cached_deliv_sig is not None):
+                            deliv_sig = self._cached_deliv_sig
+                            deliv_rev = self._deliverable_rev
+                        else:
+                            deliv_sig = None
+                            deliv_rev = None
 
-                    if cached is not None:
-                        body, etag = cached
+                    if deliv_sig is None:
+                        deliv_sig = self._deliverable_signature()
+                        with self._sub_lock:
+                            if self._deliverable_token() == raw_token:
+                                if deliv_sig != self._cached_deliv_sig:
+                                    self._deliverable_rev += 1
+                                    self._subscriptions.clear()
+                                    self._cached_deliv_sig = deliv_sig
+                                self._cached_raw_token = raw_token
+                                deliv_rev = self._deliverable_rev
+
+                    seq, generated = self._seq_and_generated_at(output_dir=output_dir)
+                    if deliv_rev is None:
+                        # 计算指纹期间发生并发提交：直出最新结果，不读写缓存。
+                        body = self._subscription_snapshot(caps_set, seq, generated)
+                        etag = None if body is None else self.etag_of(body)
                     else:
+                        key = (seq, snap_gen, id(settings), id(channels), caps_set, deliv_rev)
+                        with self._sub_lock:
+                            cached = self._subscriptions.get(key)
+                            if cached is not None:
+                                self._subscriptions.move_to_end(key)
+
+                        if cached is not None:
+                            body, etag = cached
+                        else:
+                            body = self._subscription_snapshot(caps_set, seq, generated)
+                            etag = None if body is None else self.etag_of(body)
+                            if body is not None:
+                                after_token = self._deliverable_token()
+                                stale = False
+                                if after_token != raw_token:
+                                    if (after_token is None
+                                            or self._deliverable_signature() != deliv_sig):
+                                        stale = True
+                                if stale:
+                                    # 组装期间可投递状态发生提交，丢弃旧结果并按最新状态直出，不污染缓存。
+                                    seq, generated = self._seq_and_generated_at(
+                                        output_dir=output_dir)
+                                    body = self._subscription_snapshot(caps_set, seq, generated)
+                                    etag = None if body is None else self.etag_of(body)
+                                else:
+                                    cache_entry = (key, deliv_rev, after_token, body, etag)
+
+                with self.cfg.lock:
+                    cfg_stable = (self._cfg_generation() == snap_gen
+                                  and self.cfg.settings is settings
+                                  and self.cfg.channels is channels)
+                if not cfg_stable:
+                    if attempt < max_retries:
+                        continue
+                    # 有限重试仍遇持续热重载：在 cfg.lock 下原子装配一次（不写缓存），保证语义一致。
+                    with self.cfg.lock:
+                        caps_set, _req_schema = self._subscription_args(
+                            caps, schema, client, app)
+                        settings, channels = self.cfg.settings, self.cfg.channels
+                        output_dir = self.cfg.output_dir
+                        self._local.snapshot = (settings, channels)
+                        seq, generated = self._seq_and_generated_at(output_dir=output_dir)
                         body = self._subscription_snapshot(caps_set, seq, generated)
                         if body is None:
                             return self._migration_response()
                         etag = self.etag_of(body)
-                        after_token = self._deliverable_token()
-                        stale = False
-                        if after_token != raw_token:
-                            if after_token is None or self._deliverable_signature() != deliv_sig:
-                                stale = True
-                        if stale:
-                            # 组装期间可投递状态发生提交，丢弃旧结果并按最新状态直出，不污染缓存。
-                            seq, generated = self._seq_and_generated_at(output_dir=output_dir)
-                            body = self._subscription_snapshot(caps_set, seq, generated)
-                            if body is None:
-                                return self._migration_response()
-                            etag = self.etag_of(body)
-                        else:
-                            with self._sub_lock:
-                                cur_cfg = self._subscription_config
-                                if (settings is cur_cfg[0] and channels is cur_cfg[1]
-                                        and self._deliverable_rev == deliv_rev
-                                        and self._deliverable_token() == after_token):
-                                    self._cached_raw_token = after_token
-                                    self._subscriptions[key] = (body, etag)
-                                    self._subscriptions.move_to_end(key)
-                                    if len(self._subscriptions) > 16:
-                                        self._subscriptions.popitem(last=False)
+                    break
+
+                if body is None:
+                    return self._migration_response()
+
+                if cache_entry is not None:
+                    c_key, c_rev, c_after, c_body, c_etag = cache_entry
+                    with self._sub_lock:
+                        cur_cfg = self._subscription_config
+                        if (settings is cur_cfg[0] and channels is cur_cfg[1]
+                                and snap_gen == cur_cfg[2]
+                                and self._deliverable_rev == c_rev
+                                and self._deliverable_token() == c_after):
+                            self._cached_raw_token = c_after
+                            self._subscriptions[c_key] = (c_body, c_etag)
+                            self._subscriptions.move_to_end(c_key)
+                            if len(self._subscriptions) > 16:
+                                self._subscriptions.popitem(last=False)
+                break
         finally:
             self._local.snapshot = prev_snap
 
@@ -811,8 +847,8 @@ class Hub(object):
         known = self._known_url_keys(incoming)
         unknown_url_key = sum(key not in known for key in incoming)
         flagged = reverify & known
+        deliverable_changed = False
         with self.db.transaction() as conn:
-            self.db.mark_non_deliverable()
             if rows:
                 conn.executemany(
                     'INSERT INTO playback_reports(reported_at, client, app,'
@@ -824,8 +860,13 @@ class Hub(object):
                     ' freeze_long_segments, freeze_contract_ok, raw_json) '
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
                 if flagged:
-                    conn.executemany('UPDATE sources SET media_verified_at=NULL WHERE url_key=?',
-                                     [(uk,) for uk in flagged])
+                    before_clear = conn.total_changes
+                    conn.executemany(
+                        'UPDATE sources SET media_verified_at=NULL '
+                        'WHERE url_key=? AND media_verified_at IS NOT NULL',
+                        [(uk,) for uk in flagged])
+                    if conn.total_changes > before_clear:
+                        deliverable_changed = True
             if notice_rows:
                 conn.executemany(
                     'INSERT INTO hub_notices(reported_at, client, app, session,'
@@ -835,6 +876,8 @@ class Hub(object):
                 conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '{}')",
                              (HUB_SCHEMA_COUNTS_META,))
             self._count_feedback_hub_schema(conn, payload)
+            if not deliverable_changed:
+                self.db.mark_non_deliverable()
         if flagged and self._on_reverify is not None:
             try:
                 self._on_reverify()

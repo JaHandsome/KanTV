@@ -1,4 +1,5 @@
 """Candidate and in-service media verification with bounded sampling."""
+import datetime
 import hashlib
 import json
 import re
@@ -33,6 +34,35 @@ MEDIA_PROBE_SECONDS = 45
 MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS = 2.0
 RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
 RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
+# 在役复验首次失败的按源二次确认冷却（秒）：避免其他频道 8s 回流唤醒把本源提前判二击降级。
+DEFAULT_REVERIFY_CONFIRM_S = 180.0
+REVERIFY_AFTER_META_PREFIX = 'reverify_after:'
+
+
+def _now_utc():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _utc_iso(dt=None):
+    if dt is None:
+        dt = _now_utc()
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _utc_iso_after(seconds):
+    dt = _now_utc() + datetime.timedelta(seconds=seconds)
+    # 向上取整到整秒，避免截断微秒导致唤醒时刻早于 reverify_after:<sid>
+    if dt.microsecond:
+        dt = dt.replace(microsecond=0) + datetime.timedelta(seconds=1)
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _parse_utc_iso(value):
+    try:
+        return datetime.datetime.strptime(str(value), '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
 
 # 探测结果 type -> container（record() 在探针未显式给 container 时的兜底推断）
 _CONTAINER_BY_TYPE = {'HLS': 'hls', 'FLV': 'flv', 'DASH': 'dash', 'unsupported': ''}
@@ -1347,6 +1377,7 @@ class Verifier(object):
 
         sid = source['id']
         retry_key = f'verify_fail_streak:{sid}'
+        retry_after_key = f'{REVERIFY_AFTER_META_PREFIX}{sid}'
         slow_key = f'slow_retry:{sid}'
         if verdict == 'ok' or verdict_reason not in RETRYABLE_MEDIA_REASONS:
             conn.execute('DELETE FROM meta WHERE key=?', (slow_key,))
@@ -1360,9 +1391,21 @@ class Verifier(object):
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1
                 if streak < 2:
-                    conn.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
+                    before_clear = conn.total_changes
+                    conn.execute(
+                        'UPDATE sources SET media_verified_at=NULL '
+                        'WHERE id=? AND media_verified_at IS NOT NULL', (sid,))
+                    if conn.total_changes > before_clear and self._record_flags is not None:
+                        self._record_flags['media_cleared'] = True
                     conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
                                  (retry_key, str(streak)))
+                    confirm_s = self._reverify_confirm_seconds()
+                    if confirm_s > 0:
+                        not_before = _utc_iso_after(confirm_s)
+                        conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
+                                     (retry_after_key, not_before))
+                    else:
+                        conn.execute('DELETE FROM meta WHERE key=?', (retry_after_key,))
                     if self._record_flags is not None:
                         self._record_flags['reverify_retry'] = True
                     return verdict
@@ -1370,7 +1413,7 @@ class Verifier(object):
             conn.execute('DELETE FROM lineups WHERE source_id=?', (sid,))
             if self._record_flags is not None:
                 self._record_flags['demoted'] = True
-        conn.execute('DELETE FROM meta WHERE key=?', (retry_key,))
+        conn.execute('DELETE FROM meta WHERE key IN (?, ?)', (retry_key, retry_after_key))
         if verdict == 'abnormal' and verdict_reason in RETRYABLE_MEDIA_REASONS:
             # 只记录连续判定。分辨率和音轨是否允许提前复验由选批时的配置决定。
             # 旧库首次写入时看上次判定；已有 pending 或 exhausted 均不能重新领一次。
@@ -1524,6 +1567,36 @@ class Verifier(object):
         targets = self.cfg.channels.get('channels') or ()
         return tuple(dict.fromkeys(k for k in targets if k))
 
+    def _reverify_confirm_seconds(self):
+        try:
+            raw = float(self.cfg.settings.get('reverify_confirm_seconds',
+                                              DEFAULT_REVERIFY_CONFIRM_S))
+            return max(0.0, raw)
+        except (TypeError, ValueError):
+            return DEFAULT_REVERIFY_CONFIRM_S
+
+    def next_reverify_retry_delay(self):
+        """距最早一条等待二次确认的活跃源到达 reverify_after:<sid> 的剩余秒数；无则返回 None。"""
+        channels = self._target_channels()
+        if not channels:
+            return None
+        marks = ','.join('?' * len(channels))
+        row = self.db.query_one(
+            f"SELECT MIN(rv.value) AS earliest "
+            f"FROM meta rv JOIN sources s ON rv.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id "
+            f"WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks}) "
+            f"AND s.media_verified_at IS NULL",
+            channels)
+        earliest = row['earliest'] if row else None
+        if not earliest:
+            return None
+        target_dt = _parse_utc_iso(earliest)
+        if target_dt is None:
+            return 0.0
+        remaining = (target_dt - _now_utc()).total_seconds()
+        cap = self._reverify_confirm_seconds() + 1.0
+        return max(0.0, min(remaining, cap))
+
     def _active_reverify(self):
         settings = self.cfg.settings
         channels = self._target_channels()
@@ -1531,6 +1604,7 @@ class Verifier(object):
             return []
         marks = ','.join('?' * len(channels))
         cutoff = iso_plus_hours(-int(settings.get('active_reverify_hours', 12)))
+        now_iso = _utc_iso()
         quota = max(0, int(settings.get('active_reverify_per_round', 30)))
         pending = pending_channels(self.db, channels)
         if pending:
@@ -1545,14 +1619,19 @@ class Verifier(object):
                     PARTITION BY s.channel_key, l.rank
                     ORDER BY (s.media_verified_at IS NOT NULL), s.media_verified_at,
                              s.score DESC, s.id) AS turn
-                FROM sources s LEFT JOIN lineups l
+                FROM sources s
+                LEFT JOIN lineups l
                   ON s.id=l.source_id AND l.channel_key=s.channel_key
+                LEFT JOIN meta rv_after
+                  ON rv_after.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id
                 WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
                   AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
+                  AND (rv_after.value IS NULL OR rv_after.value <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
             ORDER BY (due.rank IS NULL), (s.media_verified_at IS NOT NULL), due.rank, due.turn,
-                     s.media_verified_at, s.score DESC, s.id LIMIT ?""", channels + (cutoff, quota))
+                     s.media_verified_at, s.score DESC, s.id LIMIT ?""",
+            channels + (cutoff, now_iso, quota))
 
     def _select_batch(self, batch_size):
         """选取本轮待验证候选。
@@ -1820,6 +1899,7 @@ class Verifier(object):
         # 非熔断：探测已结束。整批 verifications + sources 一次提交。
         # 单条 SAVEPOINT 失败不回滚其他源，也不中断本批。
         if results:
+            media_cleared = False
             with self.db.transaction() as conn:
                 for row, result, dur in results:
                     try:
@@ -1834,8 +1914,10 @@ class Verifier(object):
                         stats['reverify_retry_pending'] += 1
                     if flags.get('demoted'):
                         stats['demoted'] += 1
+                    if flags.get('media_cleared'):
+                        media_cleared = True
                 stats['changed'] = bool(stats['ok'] or stats['demoted'])
-                if not stats['changed']:
+                if not stats['changed'] and not media_cleared:
                     self.db.mark_non_deliverable()
         log.info('验证轮完成: %s', stats)
         return stats

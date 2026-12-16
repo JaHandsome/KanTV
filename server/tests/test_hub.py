@@ -37,7 +37,7 @@ if ROOT not in sys.path:
 
 from offline_fixtures import KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON  # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
-from app import urlkey  # noqa: E402
+from app import schema, urlkey  # noqa: E402
 from app.config import Config                                    # noqa: E402
 from app.db import Database, utcnow  # noqa: E402
 from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V6, DDL_V7, DDL_V8, SCHEMA_VERSION)  # noqa: E402
@@ -1479,6 +1479,124 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
             self.assertEqual(
                 self.hub.subscription_response('hls-ts', if_none_match=etag)[0], 304)
             self.assertEqual(read.call_count, 1)
+
+    def test_feedback_clearing_media_verified_at_invalidates_cache_coherently(self):
+        """P2-4 回归：失败回流把公开列 media_verified_at 由非空清为 NULL 时必须推进 deliverable_token，
+        确保缓存 304 永不与新构建 200 分叉；而 ok 回流或已为 NULL 的重复回流保持零失效。"""
+        verified_ts = '2026-10-01T00:00:00Z'
+        self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?',
+                        (verified_ts, self.sid))
+        with patch.object(self.hub, '_line_rows', wraps=self.hub._line_rows) as read:
+            code1, hdr1, body1 = self.hub.subscription_response('hls-ts')
+            self.assertEqual(code1, 200)
+            self.assertEqual(read.call_count, 1)
+            payload1 = json.loads(body1.decode('utf-8'))
+            route1 = [c for c in payload1['channels'] if c['channel_id'] == 'TVB翡翠台'][0]['routes'][0]
+            self.assertEqual(route1['media']['verified_at'], verified_ts)
+
+            # ok 回流不改 media_verified_at -> 零失效、命中 304
+            self.hub.record_feedback({'results': [
+                {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'ok'}]})
+            self.assertEqual(
+                self.hub.subscription_response('hls-ts', if_none_match=hdr1['ETag'])[0], 304)
+            self.assertEqual(read.call_count, 1)
+
+            # fail 回流把 media_verified_at 由非空清为 NULL -> 缓存失效，不得返回过期 304
+            self.hub.record_feedback({'results': [
+                {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'fail'}]})
+            code2, hdr2, body2 = self.hub.subscription_response(
+                'hls-ts', if_none_match=hdr1['ETag'])
+            self.assertEqual(code2, 200)
+            self.assertNotEqual(hdr2['ETag'], hdr1['ETag'])
+            self.assertEqual(read.call_count, 2)
+            payload2 = json.loads(body2.decode('utf-8'))
+            route2 = [c for c in payload2['channels'] if c['channel_id'] == 'TVB翡翠台'][0]['routes'][0]
+            self.assertIsNone(route2.get('media'))
+
+            # 与全新无缓存 Hub 的实时响应逐字节一致
+            fresh_code, fresh_hdr, fresh_body = Hub(self.cfg, self.db).subscription_response('hls-ts')
+            self.assertEqual(fresh_code, 200)
+            self.assertEqual(hdr2['ETag'], fresh_hdr['ETag'])
+            self.assertEqual(body2, fresh_body)
+
+            # 再次 fail 回流时 media_verified_at 已为 NULL -> 更新 0 行 -> 零失效、稳态 304
+            self.hub.record_feedback({'results': [
+                {'channel_id': 'TVB翡翠台', 'url_key': self.uk, 'outcome': 'fail'}]})
+            self.assertEqual(
+                self.hub.subscription_response('hls-ts', if_none_match=hdr2['ETag'])[0], 304)
+            self.assertEqual(read.call_count, 2)
+
+    def test_subscription_never_pairs_stale_signed_params_with_rebuilt_url_keys(self):
+        """P2-3 回归：subscription_response 释放 cfg.lock 后并发发生 reload + rebuild_url_keys 时，
+        必须检测到 config generation 变化并重拍重试，绝不将旧 signed_params 指纹与新 url_key 混配。"""
+        signed_url = 'http://198.51.100.41:9901/live/ch.m3u8?custom_sig=abc123'
+        self.db.execute('DELETE FROM sources')
+        add_source(self.db, signed_url, 'TVB翡翠台', settings=self.cfg.settings)
+        schema.ensure_url_keys_fresh(self.db, self.cfg.settings)
+        old_fp = urlkey.signed_params_fingerprint(self.cfg.settings)
+        old_key = urlkey.url_key(signed_url, urlkey.resolve_signed_params(signed_url, self.cfg.settings))
+
+        # 准备新配置：把 custom_sig 加入 signed_url_params
+        settings_path = os.path.join(self.root, 'config', 'settings.json')
+        with open(settings_path, encoding='utf-8') as f:
+            new_st = json.load(f)
+        new_st['signed_url_params'] = list(self.cfg.settings['signed_url_params']) + ['custom_sig']
+        with open(settings_path, 'w', encoding='utf-8') as f:
+            json.dump(new_st, f, ensure_ascii=False, indent=2)
+
+        orig_rows = self.hub._line_rows
+        interleaved = [False]
+        gen_before = self.cfg.generation
+
+        def interleaved_rows():
+            if not interleaved[0]:
+                interleaved[0] = True
+                # 模拟 Scheduler.tick 在读者释放 cfg.lock 后、读 SQLite 前完成热重载与 url_key 全表重建
+                with self.cfg.lock:
+                    self.cfg.reload()
+                    schema.ensure_url_keys_fresh(self.db, self.cfg.settings)
+                    self.cfg.bump_generation()
+            return orig_rows()
+
+        with patch.object(self.hub, '_line_rows', interleaved_rows):
+            code, hdr, body = self.hub.subscription_response('hls-ts')
+
+        self.assertEqual(code, 200)
+        self.assertGreater(self.cfg.generation, gen_before)
+        payload = json.loads(body.decode('utf-8'))
+        new_fp = urlkey.signed_params_fingerprint(self.cfg.settings)
+        new_key = urlkey.url_key(signed_url, urlkey.resolve_signed_params(signed_url, self.cfg.settings))
+        self.assertNotEqual(old_fp, new_fp)
+        self.assertNotEqual(old_key, new_key)
+        # 响应中的 signed_params 与 routes[].url_key 必须同属新代际
+        self.assertEqual(payload['signed_params']['fingerprint'], new_fp)
+        self.assertIn('custom_sig', payload['signed_params']['global'])
+        route = [c for c in payload['channels'] if c['channel_id'] == 'TVB翡翠台'][0]['routes'][0]
+        self.assertEqual(route['url_key'], new_key)
+        # 缓存未被混代际结果污染：304 与全新 Hub 200 一致
+        self.assertEqual(
+            self.hub.subscription_response('hls-ts', if_none_match=hdr['ETag'])[0], 304)
+        _, fresh_hdr, fresh_body = Hub(self.cfg, self.db).subscription_response('hls-ts')
+        self.assertEqual(hdr['ETag'], fresh_hdr['ETag'])
+        self.assertEqual(body, fresh_body)
+
+        # 有限重试上限兜底：持续并发代际变化时仍收敛返回一致响应（不死循环）
+        calls = [0]
+
+        def always_bump():
+            calls[0] += 1
+            if calls[0] <= 4:
+                self.cfg.bump_generation()
+            return orig_rows()
+
+        with patch.object(self.hub, '_line_rows', always_bump):
+            c_fb, _h_fb, b_fb = self.hub.subscription_response('hls-ts')
+        self.assertEqual(c_fb, 200)
+        p_fb = json.loads(b_fb.decode('utf-8'))
+        self.assertEqual(p_fb['signed_params']['fingerprint'], new_fp)
+        self.assertEqual(
+            [c for c in p_fb['channels'] if c['channel_id'] == 'TVB翡翠台'][0]['routes'][0]['url_key'],
+            new_key)
 
     def test_record_feedback_invokes_on_reverify_only_for_known_faulty_events(self):
         self.hub.record_feedback({'results': [

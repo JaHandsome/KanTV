@@ -114,7 +114,11 @@ class Scheduler(threading.Thread):
         self.history = []
         # 正式入口与 HTTP/Hub/状态页共享配置；独立工具仍可只传 root。
         self.cfg = cfg if cfg is not None else Config(root)
-        self._last_client_caps = copy.deepcopy(self.cfg.settings.get('client_caps'))
+        # 独立构建待办标志：输出相关配置热变更或任意任务变更投递产物时置 True，仅 build() 成功后清零。
+        self.pending_rebuild = False
+        with self.cfg.lock:
+            self._last_client_caps = copy.deepcopy(self.cfg.settings.get('client_caps'))
+            self._last_output_cfg = self._output_config_snapshot(self.cfg)
         self.db = Database(self.cfg.db_path)
         self.db.migrate(self.cfg.settings)   # 传 settings：v5 回填需 host 作用域签名参数
         self.net = NetClient(self.cfg)
@@ -143,6 +147,36 @@ class Scheduler(threading.Thread):
                 self._reverify_due_at = target
         self._wake_event.set()
 
+    @staticmethod
+    def _output_config_snapshot(cfg):
+        """提取影响产物/Hub 输出的配置快照，用于热加载后触发独立 rebuild。"""
+        ch = cfg.channels if isinstance(cfg.channels, dict) else {}
+        st = cfg.settings if isinstance(cfg.settings, dict) else {}
+        limits = st.get('limits') if isinstance(st.get('limits'), dict) else {}
+        paths = st.get('paths') if isinstance(st.get('paths'), dict) else {}
+        return copy.deepcopy({
+            'channels': {
+                'channels': ch.get('channels'),
+                'order': ch.get('order'),
+                'channel_groups': ch.get('channel_groups'),
+                'groups': ch.get('groups'),
+                'group_index': ch.get('group_index'),
+                'aliases': ch.get('aliases'),
+                't2s_map': ch.get('t2s_map'),
+                'epg_names': ch.get('epg_names'),
+                'epg_xmltv': ch.get('epg_xmltv'),
+                'epg_template': ch.get('epg_template'),
+                'logo_template': ch.get('logo_template'),
+            },
+            'max_lines_per_channel': limits.get('max_lines_per_channel'),
+            'output_dir': paths.get('output_dir'),
+            'client_caps': st.get('client_caps'),
+            'quality': st.get('quality'),
+            'hub': st.get('hub'),
+            'signed_url_params': st.get('signed_url_params'),
+            'signed_url_params_by_host': st.get('signed_url_params_by_host'),
+        })
+
     def _reverify_confirm_seconds(self):
         try:
             with self.cfg.lock:
@@ -151,6 +185,36 @@ class Scheduler(threading.Thread):
                 return max(1.0, raw)
         except (TypeError, ValueError):
             return DEFAULT_REVERIFY_CONFIRM_S
+
+    def _next_reverify_retry_delay(self):
+        next_delay_fn = getattr(self.verifier, 'next_reverify_retry_delay', None)
+        if not callable(next_delay_fn):
+            return None
+        delay = next_delay_fn()
+        if isinstance(delay, (int, float)) and not isinstance(delay, bool):
+            return float(delay)
+        return None
+
+    def _has_pending_reverify(self, res=None):
+        if self._next_reverify_retry_delay() is not None:
+            return True
+        return bool(isinstance(res, dict) and res.get('reverify_retry_pending'))
+
+    def _schedule_pending_reverify(self, res=None, just_ran=False):
+        """按最早一条待二次确认源的 reverify_after:<sid> 安排唤醒；兼容不含该方法的测试桩。"""
+        if isinstance(res, dict) and res.get('circuit_open'):
+            if self._has_pending_reverify(res):
+                self.request_reverify(delay_s=self._reverify_confirm_seconds())
+            return
+        delay = self._next_reverify_retry_delay()
+        if delay is not None:
+            if just_ran and delay <= 0.0:
+                batch = res.get('batch', 0) if isinstance(res, dict) else 0
+                delay = (DEFAULT_REVERIFY_DEBOUNCE_S if batch > 0
+                         else self._reverify_confirm_seconds())
+            self.request_reverify(delay_s=delay)
+        elif isinstance(res, dict) and res.get('reverify_retry_pending'):
+            self.request_reverify(delay_s=self._reverify_confirm_seconds())
 
     # ---------- 周期 ----------
     def _period(self, task):
@@ -252,8 +316,12 @@ class Scheduler(threading.Thread):
         return res is not None
 
     def _run_rebuild(self, fns):
+        self.pending_rebuild = True
         if not self.running.get('rebuild'):
-            self._run_task('rebuild', fns['rebuild'])
+            if self._run_task('rebuild', fns['rebuild']):
+                self.pending_rebuild = False
+                return True
+        return False
 
     def tick(self):
         """一次调度判定：重读配置 -> 找到期任务 -> 按优先级串行执行并及时发布产物。"""
@@ -274,13 +342,23 @@ class Scheduler(threading.Thread):
                 rebuilt = schema.ensure_url_keys_fresh(self.db, self.cfg.settings)
                 if rebuilt is not None:
                     log.info('签名名单指纹变化, 已全表重算 url_key: %s', rebuilt)
+                    if hasattr(self.cfg, 'bump_generation'):
+                        self.cfg.bump_generation()
             except Exception as e:  # noqa: BLE001 - 失败由下一轮 tick 重试，不杀调度
                 # DB 仍持旧签名语义时，不向 Hub 暴露新名单；其他配置域照常热更新。
                 self.cfg.settings = previous_settings
+                if hasattr(self.cfg, 'bump_generation'):
+                    self.cfg.bump_generation()
                 log.error('url_key 指纹守卫异常(下一轮重试): %s', redact_exc(e))
             current_caps = copy.deepcopy(self.cfg.settings.get('client_caps'))
+            current_output_cfg = self._output_config_snapshot(self.cfg)
+
+        if current_output_cfg != self._last_output_cfg:
+            self._last_output_cfg = current_output_cfg
+            self.pending_rebuild = True
 
         fns = self._tick_fns()
+        rebuild_failed_this_tick = False
         # 配置热加载修改 client_caps 时自动重判 drm 池（只读库内能力需求，零网络）
         if current_caps != self._last_client_caps:
             self._last_client_caps = current_caps
@@ -291,7 +369,8 @@ class Scheduler(threading.Thread):
                     res = self._last_result.get('drm_reeval')
                     if isinstance(res, dict) and (res.get('promoted', 0) > 0 or res.get('demoted', 0) > 0):
                         self._rebuild_lineups_safe()
-                        self._run_rebuild(fns)
+                        if not self._run_rebuild(fns):
+                            rebuild_failed_this_tick = True
 
         now = time.monotonic()
         due = [t for t in TASK_ORDER if self._is_due(t, now)]
@@ -320,10 +399,12 @@ class Scheduler(threading.Thread):
             if self._run_task('reverify', rev_fn):
                 res = self._last_result.get('reverify')
                 lineups_changed = self._rebuild_lineups_safe()
-                if isinstance(res, dict) and res.get('reverify_retry_pending'):
-                    self.request_reverify(delay_s=self._reverify_confirm_seconds())
+                self._schedule_pending_reverify(res, just_ran=True)
                 if self._should_rebuild_after('verify', res, lineups_changed):
-                    self._run_rebuild(fns)
+                    if not self._run_rebuild(fns):
+                        rebuild_failed_this_tick = True
+            elif self._has_pending_reverify():
+                self.request_reverify(delay_s=self._reverify_confirm_seconds())
 
         for task in due:
             self._last_result.pop(task, None)
@@ -332,16 +413,20 @@ class Scheduler(threading.Thread):
                 if task == 'verify':
                     # P0 修复：verify 激活/降级的源立即进 lineups 并立即构建发布，不等待后续 discovery
                     lineups_changed = self._rebuild_lineups_safe()
-                    if isinstance(res, dict) and res.get('reverify_retry_pending'):
-                        self.request_reverify(delay_s=self._reverify_confirm_seconds())
+                    self._schedule_pending_reverify(res, just_ran=True)
                     if self._should_rebuild_after('verify', res, lineups_changed):
-                        self._run_rebuild(fns)
+                        if not self._run_rebuild(fns):
+                            rebuild_failed_this_tick = True
                 elif task == 'probe':
                     if self._should_rebuild_after('probe', res, False):
-                        self._run_rebuild(fns)
+                        if not self._run_rebuild(fns):
+                            rebuild_failed_this_tick = True
                 elif task == 'discovery':
                     if self._should_rebuild_after('discovery', res, False):
-                        self._run_rebuild(fns)
+                        if not self._run_rebuild(fns):
+                            rebuild_failed_this_tick = True
+            elif task == 'verify' and self._has_pending_reverify():
+                self.request_reverify(delay_s=self._reverify_confirm_seconds())
 
         # 独立尊重 UrlListProvider.refresh_minutes（无需等待 6h discovery_hours）
         if 'discovery' not in due:
@@ -352,7 +437,18 @@ class Scheduler(threading.Thread):
                 if self._run_task('url_lists', run_ul):
                     res = self._last_result.get('url_lists')
                     if self._should_rebuild_after('discovery', res, False):
-                        self._run_rebuild(fns)
+                        if not self._run_rebuild(fns):
+                            rebuild_failed_this_tick = True
+
+        # 重启恢复 / 异常兜底：若库中仍有未排期的待二次确认源，自动补挂最早唤醒时间。
+        with self._reverify_lock:
+            has_due_at = self._reverify_due_at is not None
+        if not has_due_at:
+            self._schedule_pending_reverify(just_ran=False)
+
+        # 输出配置变更或上一轮 rebuild 失败留下的待办：在常规任务后独立刷新产物。
+        if self.pending_rebuild and not rebuild_failed_this_tick:
+            self._run_rebuild(fns)
 
         # 数据清理（低频：每天最多一次）。水位写在 meta 里，必须用墙上时钟：
         # 单调钟在重启后归零，写进去会让清理永远等到开机满一天。

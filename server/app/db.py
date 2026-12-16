@@ -99,6 +99,12 @@ def iso_plus_hours(hours):
     return t.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def iso_plus_seconds(seconds):
+    """当前时间 + seconds 的 ISO 8601 UTC 字符串。"""
+    t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+    return t.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 
 class Database(object):
     """sqlite 连接管理：WAL、busy_timeout、线程锁串行化写、版本迁移。"""
@@ -338,6 +344,7 @@ class Database(object):
             if c4 or c5:
                 conn.execute("""DELETE FROM meta
                     WHERE (key GLOB 'landing:*' OR key GLOB 'verify_fail_streak:*'
+                           OR key GLOB 'reverify_after:*'
                            OR key GLOB 'slow_retry:*') AND NOT EXISTS (
                         SELECT 1 FROM sources WHERE id=CAST(substr(meta.key,instr(meta.key,':')+1) AS INTEGER))""")
             # v7/v8：客户端回流记录与协议级事件（旧库无该表 -> 跳过，不打断其余裁剪）

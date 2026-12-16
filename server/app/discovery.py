@@ -62,6 +62,10 @@ def derive_profile(encryption, drm, explicit=None):
 
 # 进程内刷新记账（§7.1）：UrlListProvider 每轮新建实例，门控置于模块级以跨轮生效。
 _URL_LIST_LAST_FETCH = {}
+# 失败退避记账：key -> (连续失败次数, 下次允许重试单调钟时刻)；避免拉取失败时调度每秒空转。
+_URL_LIST_FAILURES = {}
+_URL_LIST_BACKOFF_BASE_S = 300.0
+_URL_LIST_BACKOFF_MAX_S = 3600.0
 
 # RepoMiner：README 中可提取为"仓库播放清单"的直链形态
 #   raw.githubusercontent.com/{user}/{repo}/{branch}/{path}.(m3u|m3u8|txt)
@@ -508,18 +512,36 @@ class UrlListProvider(object):
             out.append(rec)
         return out
 
-    def collect(self):
+    @staticmethod
+    def _list_key(item):
+        return item.get('id') or item.get('url')
+
+    @staticmethod
+    def _refresh_interval(item):
+        refresh = item.get('refresh_minutes')
+        if refresh is None:
+            return None
+        try:
+            interval = float(refresh) * 60.0
+        except (TypeError, ValueError):
+            return None
+        return interval if interval > 0 else None
+
+    def collect(self, scheduled_only=False):
         out = []
         for item in self._lists():
             if not item.get('enabled', False):
                 continue        # ★ enabled=false -> 零网络调用（探针就绪前不入库）
+            if scheduled_only and self._refresh_interval(item) is None:
+                continue
             if self._refresh_blocked(item):
                 continue
             text = self._fetch_list(item)
             if text is None:
+                self._note_failed(item)
                 continue
-            # 只有拿到正文才开始计周期。失败不记账，否则一次网络错误
-            # 会把这条清单冻住整个 refresh_minutes。
+            # 只有拿到正文才开始计周期；失败走独立有界指数退避，既不冻住整个 refresh_minutes
+            # 也不导致调度器每秒空转。
             self._note_fetched(item)
             entries = self._entries(item, text)
             if entries:
@@ -528,50 +550,61 @@ class UrlListProvider(object):
         return out
 
     def _refresh_blocked(self, item):
-        """refresh_minutes 门控（进程内记账）：未到重拉周期则本轮跳过（首次不拦）。
+        """refresh_minutes 与失败退避门控（进程内记账）：未到期或在退避窗口内则跳过。
 
-        只读上次成功拉取的时刻，不在这里写入。
+        只读上次成功拉取与失败退避时刻，不在这里写入。
         """
-        refresh = item.get('refresh_minutes')
-        if refresh is None:
-            return False
-        key = item.get('id') or item.get('url')
-        last = _URL_LIST_LAST_FETCH.get(key)
+        key = self._list_key(item)
         now = time.monotonic()
-        if last is not None and (now - last) < float(refresh) * 60:
-            log.info('URL 清单 %s: 距上次拉取未满 %s 分钟，跳过', item.get('id'), refresh)
+        fail = _URL_LIST_FAILURES.get(key)
+        if fail is not None and now < fail[1]:
+            log.info('URL 清单 %s: 拉取失败退避中(剩余 %.0fs)，跳过',
+                     item.get('id'), fail[1] - now)
+            return True
+        interval = self._refresh_interval(item)
+        if interval is None:
+            return False
+        last = _URL_LIST_LAST_FETCH.get(key)
+        if last is not None and (now - last) < interval:
+            log.info('URL 清单 %s: 距上次拉取未满 %s 分钟，跳过',
+                     item.get('id'), item.get('refresh_minutes'))
             return True
         return False
 
     def _note_fetched(self, item):
-        """成功拿到清单正文后才记下刷新时刻。"""
-        if item.get('refresh_minutes') is None:
+        """成功拿到清单正文后才记下刷新时刻并清除失败退避。"""
+        key = self._list_key(item)
+        _URL_LIST_FAILURES.pop(key, None)
+        if self._refresh_interval(item) is None:
             return
-        key = item.get('id') or item.get('url')
         _URL_LIST_LAST_FETCH[key] = time.monotonic()
+
+    def _note_failed(self, item):
+        """拉取失败后记录按条目隔离的有界指数退避（300s -> 600s -> ... -> 3600s）。"""
+        key = self._list_key(item)
+        if not key:
+            return
+        prev_fails = _URL_LIST_FAILURES.get(key, (0, 0.0))[0]
+        fails = prev_fails + 1
+        delay = min(_URL_LIST_BACKOFF_BASE_S * (2 ** (fails - 1)), _URL_LIST_BACKOFF_MAX_S)
+        _URL_LIST_FAILURES[key] = (fails, time.monotonic() + delay)
 
     def next_due_seconds(self):
         """距最早一条配置了 refresh_minutes 的启用清单到期的秒数；无则返回 None。"""
         now = time.monotonic()
         waits = []
         for item in self._lists():
-            if not item.get('enabled', False):
+            if not item.get('enabled', False) or not item.get('url'):
                 continue
-            refresh = item.get('refresh_minutes')
-            if refresh is None:
+            interval = self._refresh_interval(item)
+            if interval is None:
                 continue
-            try:
-                interval = float(refresh) * 60.0
-            except (TypeError, ValueError):
-                continue
-            if interval <= 0:
-                continue
-            key = item.get('id') or item.get('url')
+            key = self._list_key(item)
             last = _URL_LIST_LAST_FETCH.get(key)
-            if last is None:
-                waits.append(0.0)
-            else:
-                waits.append(max(0.0, interval - (now - last)))
+            refresh_wait = 0.0 if last is None else max(0.0, interval - (now - last))
+            fail = _URL_LIST_FAILURES.get(key)
+            backoff_wait = max(0.0, fail[1] - now) if fail is not None else 0.0
+            waits.append(max(refresh_wait, backoff_wait))
         return min(waits) if waits else None
 
     def has_due_lists(self):
@@ -866,8 +899,9 @@ class SourceDiscovery(object):
                     "verdict_reason=CASE WHEN verdict_reason='expired' THEN NULL ELSE verdict_reason END "
                     'WHERE id=?', [(sid,) for sid in to_unfreeze_reverify])
                 conn.executemany(
-                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ?",
-                    [(sid, sid) for sid in to_unfreeze_reverify])
+                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
+                    "OR key='reverify_after:' || ?",
+                    [(sid, sid, sid) for sid in to_unfreeze_reverify])
             if to_invalidate:
                 conn.executemany(
                     "UPDATE sources SET status=CASE WHEN status='blacklisted' THEN status "
@@ -878,8 +912,10 @@ class SourceDiscovery(object):
                     [(sid,) for sid in to_invalidate])
                 conn.executemany('DELETE FROM lineups WHERE source_id=?',
                                 [(sid,) for sid in to_invalidate])
-                conn.executemany("DELETE FROM meta WHERE key='slow_retry:' || ?",
-                                [(sid,) for sid in to_invalidate])
+                conn.executemany(
+                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
+                    "OR key='reverify_after:' || ?",
+                    [(sid, sid, sid) for sid in to_invalidate])
             conn.executemany("""
                 INSERT INTO source_origins(source_id,origin,first_seen,last_seen)
                 SELECT id,?,?,? FROM sources WHERE url_key=?
@@ -917,10 +953,10 @@ class SourceDiscovery(object):
         """距下一次 URL 清单刷新到期的秒数（无配置返回 None）。"""
         return UrlListProvider(self.cfg, self.net, self.parser).next_due_seconds()
 
-    def run_url_lists(self):
-        """仅执行任意 URL 清单通道（响应 UrlListProvider.refresh_minutes 独立周期）。"""
+    def _ingest_url_lists(self, scheduled_only):
         stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
-        for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect():
+        for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect(
+                scheduled_only=scheduled_only):
             try:
                 n, d, b = self.ingest(entries, origin)
                 stats['discovered'] += len(entries)
@@ -933,6 +969,10 @@ class SourceDiscovery(object):
             except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
                 log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
         return stats
+
+    def run_url_lists(self):
+        """仅执行配置了 refresh_minutes 且当前已到期的 URL 清单（独立周期，不碰普通清单）。"""
+        return self._ingest_url_lists(scheduled_only=True)
 
     # ---------- 主流程 ----------
     def run(self):
@@ -971,7 +1011,7 @@ class SourceDiscovery(object):
 
         # 任意 URL 清单通道（HK MPD 路线；enabled 默认 false -> 零网络调用）
         try:
-            ul_stats = self.run_url_lists()
+            ul_stats = self._ingest_url_lists(scheduled_only=False)
             for k in ('discovered', 'new', 'dup', 'blocked'):
                 stats[k] += ul_stats[k]
             if ul_stats['changed']:

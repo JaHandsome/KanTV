@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -147,10 +148,12 @@ class TestUrlListProvider(unittest.TestCase):
         self.cfg = Config(self.tmp)
         from app import discovery
         discovery._URL_LIST_LAST_FETCH.clear()
+        discovery._URL_LIST_FAILURES.clear()
 
     def tearDown(self):
         from app import discovery
         discovery._URL_LIST_LAST_FETCH.clear()
+        discovery._URL_LIST_FAILURES.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _lists(self, lst):
@@ -185,14 +188,27 @@ class TestUrlListProvider(unittest.TestCase):
             self.assertNotIn(k, bad)                         # 坏 JSON -> 不带 DRM 字段
 
     def test_failed_fetch_does_not_start_refresh_window(self):
-        """一次拉取失败不能占掉 refresh_minutes，下一轮还要再拉。"""
+        """一次拉取失败走短退避（300s），不占掉 360m refresh_minutes，退避到期后即重试成功。"""
         net = _FlakyNet(FAKE_M3U.encode())
         self._lists([{'id': 'x', 'url': 'http://list/x.m3u', 'enabled': True,
                       'refresh_minutes': 360}])
-        self.assertEqual(UrlListProvider(self.cfg, net).collect(), [])
-        out = UrlListProvider(self.cfg, net).collect()
-        self.assertEqual(len(net.calls), 2)
-        self.assertEqual(len(out), 1)
+        mono = [1000.0]
+        with mock.patch('app.discovery.time.monotonic', side_effect=lambda: mono[0]):
+            prov = UrlListProvider(self.cfg, net)
+            self.assertEqual(prov.collect(), [])
+            # 失败后进入 300s 退避：不再每秒空转，也不会占掉 360m 刷新窗口
+            self.assertEqual(prov.next_due_seconds(), 300.0)
+            self.assertFalse(prov.has_due_lists())
+            mono[0] = 1001.0
+            self.assertEqual(prov.collect(), [])
+            self.assertEqual(len(net.calls), 1)
+            # 300s 退避到期（远早于 360 分钟）立即重试成功，随后进入正常 360m 窗口
+            mono[0] = 1300.0
+            self.assertTrue(prov.has_due_lists())
+            out = prov.collect()
+            self.assertEqual(len(net.calls), 2)
+            self.assertEqual(len(out), 1)
+            self.assertEqual(prov.next_due_seconds(), 360.0 * 60.0)
 
     def test_successful_fetch_still_honors_refresh_window(self):
         net = _StubNet(FAKE_M3U.encode())
@@ -202,6 +218,55 @@ class TestUrlListProvider(unittest.TestCase):
         self.assertEqual(UrlListProvider(self.cfg, net).collect(), [])
         self.assertEqual(len(net.calls), 1)
 
+    def test_failed_list_exponential_backoff_and_run_url_lists_due_only_filtering(self):
+        """P2-1 回归：失败清单按条目指数退避（封顶 3600s），且 run_url_lists 仅拉配置了 refresh_minutes 的到期清单。"""
+        class _SelectiveNet(_StubNet):
+            def fetch_retry(self, url, ua=None, limit=None, timeout=None, retries=None, backoff=None):
+                self.calls.append(('fetch_retry', url))
+                if 'bad.m3u' in url:
+                    raise OSError('upstream timeout')
+                return self.body
+
+        net = _SelectiveNet(FAKE_M3U.encode())
+        db = Database(self.cfg.db_path)
+        db.migrate(self.cfg.settings)
+        self.addCleanup(db.close)
+        self._lists([
+            {'id': 'bad', 'url': 'http://list/bad.m3u', 'enabled': True, 'refresh_minutes': 10},
+            {'id': 'fresh', 'url': 'http://list/fresh.m3u', 'enabled': True, 'refresh_minutes': 720},
+            {'id': 'plain', 'url': 'http://list/plain.m3u', 'enabled': True},
+        ])
+        from app import discovery
+        mono = [2000.0]
+        # 预置 fresh 刚刚拉取过（未到期）
+        discovery._URL_LIST_LAST_FETCH['fresh'] = mono[0]
+        disc = SourceDiscovery(self.cfg, db, net)
+        with mock.patch('app.discovery.time.monotonic', side_effect=lambda: mono[0]):
+            expected_delays = [300.0, 600.0, 1200.0, 2400.0, 3600.0, 3600.0]
+            for idx, expected in enumerate(expected_delays, 1):
+                self.assertTrue(disc.has_due_url_lists())
+                disc.run_url_lists()
+                # 只拉了 bad，未碰无 refresh_minutes 的 plain，也未碰未到期的 fresh
+                fetched_urls = [u for _, u in net.calls]
+                self.assertEqual(fetched_urls, ['http://list/bad.m3u'] * idx)
+                self.assertFalse(disc.has_due_url_lists())
+                self.assertEqual(disc.next_url_list_wait(), expected)
+                # 退避期内再次调用不发起任何网络请求
+                mono[0] += expected - 1.0
+                self.assertFalse(disc.has_due_url_lists())
+                disc.run_url_lists()
+                self.assertEqual(len(net.calls), idx)
+                # 推进到退避窗口结束
+                mono[0] += 1.0
+            # 退避期内跑完整 discovery._ingest_url_lists(scheduled_only=False) 仍会拉取普通 plain 清单，但不碰退避中的 bad
+            disc.run_url_lists()  # 再记一次失败（进入 3600s 退避）
+            before_full = len(net.calls)
+            mono[0] += 10.0
+            disc._ingest_url_lists(scheduled_only=False)
+            new_urls = [u for _, u in net.calls[before_full:]]
+            self.assertIn('http://list/plain.m3u', new_urls)
+            self.assertNotIn('http://list/bad.m3u', new_urls)
+
 
 # --------------------------- ingest 透传 + 签名轮换刷新 ---------------------------
 class TestIngestDrmPassthrough(unittest.TestCase):
@@ -209,6 +274,9 @@ class TestIngestDrmPassthrough(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='iptv-urllist-db-')
         _copy_config(self.tmp)
         self.cfg = Config(self.tmp)
+        from app import discovery
+        discovery._URL_LIST_LAST_FETCH.clear()
+        discovery._URL_LIST_FAILURES.clear()
         self.db = Database(self.cfg.db_path)
         self.db.migrate(self.cfg.settings)
         self.net = _StubNet(FAKE_M3U.encode())
@@ -217,6 +285,9 @@ class TestIngestDrmPassthrough(unittest.TestCase):
                                         'enabled': True}]
 
     def tearDown(self):
+        from app import discovery
+        discovery._URL_LIST_LAST_FETCH.clear()
+        discovery._URL_LIST_FAILURES.clear()
         self.db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
