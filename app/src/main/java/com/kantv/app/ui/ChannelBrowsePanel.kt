@@ -59,13 +59,13 @@ class ChannelBrowsePanel(
         fun dismissBrowse()
 
         /** 最近观看频道 ID（按最近播放倒序，最多 10 条）。 */
-        fun recentChannelIds(): List<String> = emptyList()
+        fun recentChannelIds(): List<String>
 
         /** 已收藏频道 ID（保持收藏顺序）。 */
-        fun favoriteChannelIds(): List<String> = emptyList()
+        fun favoriteChannelIds(): List<String>
 
         /** 返回分类页（例如当前收藏分类变空时）。 */
-        fun showChannelGroups() = dismissBrowse()
+        fun showChannelGroups()
     }
 
     /** 分组行的焦点标记（GROUPS 页"确认进入该组"的判定依据）。 */

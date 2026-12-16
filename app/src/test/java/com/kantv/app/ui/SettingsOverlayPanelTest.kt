@@ -2,6 +2,7 @@ package com.kantv.app.ui
 
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
+import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,21 +40,71 @@ class SettingsOverlayPanelTest {
     }
 
     @Test fun channelListRefreshWorksEvenWhenCustomSubscriptionsEmpty() {
+        val noCustom = PlaylistRefreshSummary()
+        val customOk = PlaylistRefreshSummary(total = 2, succeeded = 2, failed = 0)
         val texts = listOf(
-            channelListRefreshResultText(HubRefreshOutcome.Applied(12L, 90, 200), hasCustomSubscriptions = false, channelCount = 90),
-            channelListRefreshResultText(HubRefreshOutcome.Unchanged, hasCustomSubscriptions = false, channelCount = 90),
-            channelListRefreshResultText(HubRefreshOutcome.Failed(HubSubscriptionStatus.NETWORK_TIMEOUT), hasCustomSubscriptions = false, channelCount = 90),
-            channelListRefreshResultText(HubRefreshOutcome.SchemaUnsupported(3), hasCustomSubscriptions = false, channelCount = 90),
-            channelListRefreshResultText(null, hasCustomSubscriptions = false, channelCount = 42),
-            channelListRefreshResultText(null, hasCustomSubscriptions = true, channelCount = 55),
+            channelListRefreshResultText(HubRefreshOutcome.Applied(12L, 90, 200), customRefresh = noCustom, channelCount = 90),
+            channelListRefreshResultText(HubRefreshOutcome.Unchanged, customRefresh = noCustom, channelCount = 90),
+            channelListRefreshResultText(HubRefreshOutcome.Failed(HubSubscriptionStatus.NETWORK_TIMEOUT), customRefresh = noCustom, channelCount = 90),
+            channelListRefreshResultText(HubRefreshOutcome.SchemaUnsupported(3), customRefresh = noCustom, channelCount = 90),
+            channelListRefreshResultText(null, customRefresh = noCustom, channelCount = 42),
+            channelListRefreshResultText(null, customRefresh = customOk, channelCount = 55),
         )
         assertTrue(texts[0].contains("已更新") && texts[0].contains("90"))
         assertTrue(texts[1].contains("已是最新"))
         assertTrue(texts[2].contains("暂时无法连接") && texts[2].contains("保留"))
         assertTrue(texts[3].contains("软件更新"))
         assertTrue(texts[4].contains("内置频道列表"))
-        assertTrue(texts[5].contains("已刷新"))
+        assertTrue(texts[5].contains("已刷新") && texts[5].contains("2 个成功"))
         texts.forEach { text ->
+            forbiddenPrimaryJargon.forEach { jargon ->
+                assertFalse("refresh result leaked '$jargon': $text", text.contains(jargon))
+            }
+        }
+    }
+
+    @Test fun channelListRefreshReportsActualCustomSubscriptionFailuresAndPartialUpdates() {
+        val customOk = PlaylistRefreshSummary(total = 2, succeeded = 2, failed = 0)
+        val customPartial = PlaylistRefreshSummary(total = 3, succeeded = 2, failed = 1)
+        val customFailed = PlaylistRefreshSummary(total = 2, succeeded = 0, failed = 2)
+
+        // Offline non-Hub: must report failure, NEVER falsely claim "已刷新"
+        val offlineCustomOnly = channelListRefreshResultText(null, customFailed, channelCount = 40)
+        assertTrue(offlineCustomOnly.contains("失败") && offlineCustomOnly.contains("2 个") && offlineCustomOnly.contains("保留"))
+        assertFalse(offlineCustomOnly.contains("已刷新"))
+
+        // Partial non-Hub failure: report exact succeeded/failed counts
+        val partialCustomOnly = channelListRefreshResultText(null, customPartial, channelCount = 45)
+        assertTrue(partialCustomOnly.contains("部分") && partialCustomOnly.contains("2 个成功") && partialCustomOnly.contains("1 个失败"))
+
+        // Hub 304 (Unchanged) + custom failed: must NOT misreport custom list success
+        val hub304CustomFailed = channelListRefreshResultText(HubRefreshOutcome.Unchanged, customFailed, channelCount = 90)
+        assertTrue(hub304CustomFailed.contains("已是最新") && hub304CustomFailed.contains("失败"))
+        assertFalse(hub304CustomFailed.contains("已刷新自定义列表"))
+
+        // Hub 304 (Unchanged) + custom succeeded
+        val hub304CustomOk = channelListRefreshResultText(HubRefreshOutcome.Unchanged, customOk, channelCount = 90)
+        assertTrue(hub304CustomOk.contains("已是最新") && hub304CustomOk.contains("已刷新自定义列表"))
+
+        // Hub Applied + custom partial failure
+        val hubAppliedCustomPartial = channelListRefreshResultText(HubRefreshOutcome.Applied(5L, 90, 200), customPartial, channelCount = 90)
+        assertTrue(hubAppliedCustomPartial.contains("已更新") && hubAppliedCustomPartial.contains("2 个成功") && hubAppliedCustomPartial.contains("1 个失败"))
+
+        // Hub Failed + custom succeeded vs both failed
+        val hubFailedCustomOk = channelListRefreshResultText(HubRefreshOutcome.Failed(HubSubscriptionStatus.NETWORK_IO), customOk, channelCount = 50)
+        assertTrue(hubFailedCustomOk.contains("暂时无法连接") && hubFailedCustomOk.contains("已刷新"))
+        val bothFailed = channelListRefreshResultText(HubRefreshOutcome.Failed(HubSubscriptionStatus.NETWORK_IO), customFailed, channelCount = 50)
+        assertTrue(bothFailed.contains("均未更新") && bothFailed.contains("保留"))
+
+        listOf(
+            offlineCustomOnly,
+            partialCustomOnly,
+            hub304CustomFailed,
+            hub304CustomOk,
+            hubAppliedCustomPartial,
+            hubFailedCustomOk,
+            bothFailed,
+        ).forEach { text ->
             forbiddenPrimaryJargon.forEach { jargon ->
                 assertFalse("refresh result leaked '$jargon': $text", text.contains(jargon))
             }

@@ -226,9 +226,32 @@ object HubProtocolNotes {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST, null)
 }
 
+/** Aggregate outcome of a custom-subscription refresh batch (never includes URLs or exception text). */
+internal data class PlaylistRefreshSummary(
+    val total: Int = 0,
+    val succeeded: Int = 0,
+    val failed: Int = 0,
+    val skipped: Int = 0,
+) {
+    val hasSubscriptions: Boolean get() = total > 0
+}
+
+internal interface PlaylistRefreshTarget {
+    suspend fun subscriptions(): List<PlaylistSubscriptionEntity>
+    suspend fun recordSubscriptionAttempt(subscriptionId: String, attemptedAtMs: Long)
+    suspend fun refreshUrl(subscriptionId: String): String?
+    suspend fun import(
+        playlist: String,
+        origin: String,
+        refreshedAtMs: Long,
+        userInitiated: Boolean,
+    ): CatalogImportResult
+    suspend fun recordSubscriptionFailure(subscriptionId: String, status: String, attemptedAtMs: Long)
+}
+
 /**
- * Refresh core kept independent of WorkManager so debug probes can run the same batch behavior
- * against an isolated catalog with a synthetic loader.
+ * Refresh core kept independent of WorkManager so debug probes and unit tests can run the same
+ * batch behavior against an isolated catalog with a synthetic loader.
  */
 internal object PlaylistRefreshRunner {
     private val refreshMutex = Mutex()
@@ -239,69 +262,123 @@ internal object PlaylistRefreshRunner {
         playbackActive: Boolean = false,
         loader: (String) -> String = { PlaylistLoader().fromUrl(it) },
         nowMs: () -> Long = System::currentTimeMillis,
-    ) {
+    ): PlaylistRefreshSummary = refresh(
+        target = object : PlaylistRefreshTarget {
+            override suspend fun subscriptions() = repository.subscriptions()
+            override suspend fun recordSubscriptionAttempt(subscriptionId: String, attemptedAtMs: Long) =
+                repository.recordSubscriptionAttempt(subscriptionId, attemptedAtMs)
+            override suspend fun refreshUrl(subscriptionId: String) = repository.refreshUrl(subscriptionId)
+            override suspend fun import(
+                playlist: String,
+                origin: String,
+                refreshedAtMs: Long,
+                userInitiated: Boolean,
+            ) = repository.import(playlist, origin, refreshedAtMs, userInitiated)
+            override suspend fun recordSubscriptionFailure(
+                subscriptionId: String,
+                status: String,
+                attemptedAtMs: Long,
+            ) = repository.recordSubscriptionFailure(subscriptionId, status, attemptedAtMs)
+        },
+        force = force,
+        playbackActive = playbackActive,
+        loader = loader,
+        nowMs = nowMs,
+    )
+
+    internal suspend fun refresh(
+        target: PlaylistRefreshTarget,
+        force: Boolean,
+        playbackActive: Boolean = false,
+        loader: (String) -> String = { PlaylistLoader().fromUrl(it) },
+        nowMs: () -> Long = System::currentTimeMillis,
+    ): PlaylistRefreshSummary {
         // 播放中不刷新用户订阅：避免与直播抢带宽，也避免列表在观看时被改写。
-        if (playbackActive && !force) return
-        refreshMutex.withLock {
+        if (playbackActive && !force) return PlaylistRefreshSummary()
+        return refreshMutex.withLock {
             // Read after acquiring the process-wide lock: a periodic work item that was waiting
             // behind a manual refresh sees the new attempt timestamp and skips it.
-            repository.subscriptions().forEach { subscription ->
+            val subscriptions = target.subscriptions()
+            var succeeded = 0
+            var failed = 0
+            var skipped = 0
+            subscriptions.forEach { subscription ->
                 val startedAtMs = nowMs()
-                if (!force && !PlaylistRefreshPolicy.shouldRefresh(subscription, startedAtMs)) return@forEach
-                refreshOne(repository, subscription.id, startedAtMs, loader)
+                if (!force && !PlaylistRefreshPolicy.shouldRefresh(subscription, startedAtMs)) {
+                    skipped++
+                    return@forEach
+                }
+                if (refreshOne(target, subscription.id, startedAtMs, loader)) {
+                    succeeded++
+                } else {
+                    failed++
+                }
             }
+            PlaylistRefreshSummary(
+                total = subscriptions.size,
+                succeeded = succeeded,
+                failed = failed,
+                skipped = skipped,
+            )
         }
     }
 
     private suspend fun refreshOne(
-        repository: CatalogRepository,
+        target: PlaylistRefreshTarget,
         subscriptionId: String,
         startedAtMs: Long,
         loader: (String) -> String,
-    ) {
-        try {
+    ): Boolean {
+        return try {
             // An attempt write failure is isolated to this subscription like a network failure.
-            repository.recordSubscriptionAttempt(subscriptionId, startedAtMs)
+            target.recordSubscriptionAttempt(subscriptionId, startedAtMs)
             // The repository decrypts only for this request. Do not log, return, or persist this URL.
-            val refreshUrl = repository.refreshUrl(subscriptionId)
+            val refreshUrl = target.refreshUrl(subscriptionId)
             if (refreshUrl == null) {
-                recordFailure(repository, subscriptionId, PlaylistRefreshStatus.SUBSCRIPTION_MISSING, startedAtMs)
-                return
+                recordFailure(target, subscriptionId, PlaylistRefreshStatus.SUBSCRIPTION_MISSING, startedAtMs)
+                return false
             }
             val playlist = loader(refreshUrl)
             currentCoroutineContext().ensureActive()
-            when (repository.import(playlist, refreshUrl, startedAtMs, userInitiated = false)) {
-                is CatalogImportResult.Imported -> Unit
-                is CatalogImportResult.Rejected -> recordFailure(
-                    repository,
-                    subscriptionId,
-                    PlaylistRefreshStatus.IMPORT_REJECTED,
-                    startedAtMs,
-                )
-                is CatalogImportResult.Preserved -> recordFailure(
-                    repository,
-                    subscriptionId,
-                    PlaylistRefreshStatus.IMPORT_PRESERVED,
-                    startedAtMs,
-                )
+            when (target.import(playlist, refreshUrl, startedAtMs, userInitiated = false)) {
+                is CatalogImportResult.Imported -> true
+                is CatalogImportResult.Rejected -> {
+                    recordFailure(
+                        target,
+                        subscriptionId,
+                        PlaylistRefreshStatus.IMPORT_REJECTED,
+                        startedAtMs,
+                    )
+                    false
+                }
+                is CatalogImportResult.Preserved -> {
+                    recordFailure(
+                        target,
+                        subscriptionId,
+                        PlaylistRefreshStatus.IMPORT_PRESERVED,
+                        startedAtMs,
+                    )
+                    false
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            recordFailure(repository, subscriptionId, PlaylistRefreshStatus.from(failure), startedAtMs)
+            recordFailure(target, subscriptionId, PlaylistRefreshStatus.from(failure), startedAtMs)
+            false
         }
     }
 
     private suspend fun recordFailure(
-        repository: CatalogRepository,
+        target: PlaylistRefreshTarget,
         subscriptionId: String,
         status: String,
         startedAtMs: Long,
     ) {
         try {
             currentCoroutineContext().ensureActive()
-            repository.recordSubscriptionFailure(subscriptionId, status, startedAtMs)
+            target.recordSubscriptionFailure(subscriptionId, status, startedAtMs)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

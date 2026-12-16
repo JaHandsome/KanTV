@@ -19,6 +19,7 @@ import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
 import com.kantv.app.catalog.OfficialWebsiteCatalog
+import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
 import com.kantv.app.diagnostics.DiagnosticSettingsActivity
 import com.kantv.app.playback.SupportedWebLivePage
@@ -322,21 +323,45 @@ internal fun softwareUpdateActionLabel(availableVersionName: String?): String =
 
 internal fun channelListRefreshResultText(
     hubOutcome: HubRefreshOutcome?,
-    hasCustomSubscriptions: Boolean,
+    customRefresh: PlaylistRefreshSummary,
     channelCount: Int,
-): String = when (hubOutcome) {
-    is HubRefreshOutcome.Applied -> "频道列表已更新，当前共 $channelCount 台"
-    HubRefreshOutcome.Unchanged -> if (hasCustomSubscriptions) {
-        "已刷新自定义列表，当前共 $channelCount 台"
-    } else {
-        "频道列表已是最新，当前共 $channelCount 台"
-    }
-    is HubRefreshOutcome.Failed -> "暂时无法连接，已保留当前 $channelCount 个频道"
-    is HubRefreshOutcome.SchemaUnsupported -> "当前应用版本较旧，请先在「软件更新」升级"
-    is HubRefreshOutcome.Skipped, null -> if (hasCustomSubscriptions) {
-        "已刷新频道列表，当前共 $channelCount 台"
-    } else {
-        "当前使用内置频道列表，共 $channelCount 台"
+): String {
+    val hasCustom = customRefresh.hasSubscriptions
+    val allCustomSucceeded = hasCustom && customRefresh.succeeded > 0 && customRefresh.failed == 0
+    val partialCustomFailure = hasCustom && customRefresh.succeeded > 0 && customRefresh.failed > 0
+    val allCustomFailed = hasCustom && customRefresh.succeeded == 0 && customRefresh.failed > 0
+    return when (hubOutcome) {
+        is HubRefreshOutcome.Applied -> when {
+            allCustomSucceeded -> "频道列表与自定义列表均已更新，当前共 $channelCount 台"
+            partialCustomFailure -> "频道列表已更新；自定义列表部分失败（${customRefresh.succeeded} 个成功，${customRefresh.failed} 个失败），当前共 $channelCount 台"
+            allCustomFailed -> "频道列表已更新；自定义列表刷新失败（${customRefresh.failed} 个未连上），当前共 $channelCount 台"
+            else -> "频道列表已更新，当前共 $channelCount 台"
+        }
+        HubRefreshOutcome.Unchanged -> when {
+            allCustomSucceeded -> "频道列表已是最新，已刷新自定义列表（${customRefresh.succeeded} 个成功），当前共 $channelCount 台"
+            partialCustomFailure -> "频道列表已是最新；自定义列表部分失败（${customRefresh.succeeded} 个成功，${customRefresh.failed} 个失败），当前共 $channelCount 台"
+            allCustomFailed -> "频道列表已是最新；自定义列表刷新失败（${customRefresh.failed} 个未连上），已保留原频道，当前共 $channelCount 台"
+            else -> "频道列表已是最新，当前共 $channelCount 台"
+        }
+        is HubRefreshOutcome.Failed -> when {
+            allCustomSucceeded -> "自动同步暂时无法连接；自定义列表已刷新（${customRefresh.succeeded} 个成功），当前共 $channelCount 台"
+            partialCustomFailure -> "自动同步暂时无法连接；自定义列表部分更新（${customRefresh.succeeded} 个成功，${customRefresh.failed} 个失败），当前共 $channelCount 台"
+            allCustomFailed -> "暂时无法连接，自动同步与自定义列表均未更新，已保留当前 $channelCount 个频道"
+            else -> "暂时无法连接，已保留当前 $channelCount 个频道"
+        }
+        is HubRefreshOutcome.SchemaUnsupported -> when {
+            allCustomSucceeded -> "当前应用版本较旧，请先在「软件更新」升级；自定义列表已刷新（${customRefresh.succeeded} 个成功）"
+            partialCustomFailure -> "当前应用版本较旧，请先在「软件更新」升级；自定义列表部分失败（${customRefresh.succeeded} 个成功，${customRefresh.failed} 个失败）"
+            allCustomFailed -> "当前应用版本较旧，请先在「软件更新」升级；自定义列表刷新失败（${customRefresh.failed} 个未连上）"
+            else -> "当前应用版本较旧，请先在「软件更新」升级"
+        }
+        is HubRefreshOutcome.Skipped, null -> when {
+            allCustomSucceeded -> "已刷新自定义列表（${customRefresh.succeeded} 个成功），当前共 $channelCount 台"
+            partialCustomFailure -> "自定义列表部分更新（${customRefresh.succeeded} 个成功，${customRefresh.failed} 个失败），已保留原有频道，当前共 $channelCount 台"
+            allCustomFailed -> "自定义列表刷新失败（${customRefresh.failed} 个未连上），已保留当前 $channelCount 个频道"
+            hasCustom -> "自定义列表暂未需要刷新，当前共 $channelCount 台"
+            else -> "当前使用内置频道列表，共 $channelCount 台"
+        }
     }
 }
 

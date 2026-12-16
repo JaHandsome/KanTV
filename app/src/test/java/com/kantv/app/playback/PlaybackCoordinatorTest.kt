@@ -1,6 +1,8 @@
 package com.kantv.app.playback
 
+import com.kantv.app.CatalogSourceSelectionResult
 import com.kantv.app.selectCatalogSource
+import com.kantv.app.ui.ManualSourceSelection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -85,19 +87,43 @@ class PlaybackCoordinatorTest {
         assertEquals(1, launches)
     }
 
-    @Test fun staleManualIndexFallsBackToTheWholeCurrentList() {
+    @Test fun manualSourceSelectionResolvesByIdentityAndReportsMissingRouteInsteadOfFallingBack() {
         val engine = FakeEngine()
         val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())
-        val requests = listOf(request("one"), request("one", "backup"))
-        fun select(index: Int, sources: List<PlaybackRequest> = requests) =
-            coordinator.selectCatalogSource(coordinator.beginSelection("one"), sources, index)!!.route
+        val first = PlaybackRequest("one", "https://example.invalid/1.m3u8?sig=a", hubRoute = "hls", hubUrlKey = "key-1")
+        val second = PlaybackRequest("one", "https://example.invalid/2.m3u8?sig=b", hubRoute = "flv", hubUrlKey = "key-2")
+        val requests = listOf(first, second)
+        fun select(manual: ManualSourceSelection?, sources: List<PlaybackRequest> = requests) =
+            coordinator.selectCatalogSource(coordinator.beginSelection("one"), sources, manual)
 
-        assertEquals(requests, (select(requests.size) as PlaybackRoute.Native).requests)
-        assertEquals(requests, (select(-1) as PlaybackRoute.Native).requests)
-        assertEquals(listOf(requests.last()), (select(1) as PlaybackRoute.Native).requests)
+        // Null manual source selects the full catalog lineup
+        val auto = select(null) as CatalogSourceSelectionResult.Selected
+        assertEquals(requests, (auto.session.route as PlaybackRoute.Native).requests)
+        assertEquals(requests, auto.attemptedRequests)
+
+        // Selecting second survives list reordering (index changed from 1 to 0)
+        val pickedSecond = ManualSourceSelection.from(second)
+        val reordered = select(pickedSecond, listOf(second, first)) as CatalogSourceSelectionResult.Selected
+        assertEquals(listOf(second), (reordered.session.route as PlaybackRoute.Native).requests)
+        assertEquals(listOf(second), reordered.attemptedRequests)
+
+        // Signed token rotation resolves by stable hubUrlKey
+        val rotatedFirst = first.copy(uri = "https://example.invalid/1.m3u8?sig=fresh")
+        val rotated = select(ManualSourceSelection.from(first), listOf(second, rotatedFirst)) as CatalogSourceSelectionResult.Selected
+        assertEquals(listOf(rotatedFirst), (rotated.session.route as PlaybackRoute.Native).requests)
+
+        // Missing route returns ManualSourceUnavailable without starting another route
+        val playedBeforeMissing = engine.playedRequests.size
+        assertEquals(
+            CatalogSourceSelectionResult.ManualSourceUnavailable,
+            select(pickedSecond, listOf(first)),
+        )
+        assertEquals(playedBeforeMissing, engine.playedRequests.size)
+
+        // Auto selection on official web & empty list still works as expected
         val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        assertTrue(select(1, listOf(page)) is PlaybackRoute.OfficialWeb)
-        assertTrue(select(0, emptyList()) is PlaybackRoute.Blocked)
+        assertTrue((select(null, listOf(page)) as CatalogSourceSelectionResult.Selected).session.route is PlaybackRoute.OfficialWeb)
+        assertTrue((select(null, emptyList()) as CatalogSourceSelectionResult.Selected).session.route is PlaybackRoute.Blocked)
     }
 
     @Test fun refreshingOnlyTheOfficialFallbackKeepsNativePlaybackAndUsesTheNewPage() {

@@ -41,9 +41,11 @@ import com.kantv.app.ui.hubBadgeLabel
 import com.kantv.app.catalog.ChannelAliasStore
 import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.ui.ChannelSourceLabels
+import com.kantv.app.ui.ManualSourceSelection
 import com.kantv.app.ui.PlaybackMenuAction
 import com.kantv.app.ui.PlaybackMenuOverlay
 import com.kantv.app.ui.PlaybackMenuPlacement
+import com.kantv.app.ui.PlaybackUxPolicy
 import com.kantv.app.ui.ScreenUi
 import com.kantv.app.ui.TvDirectionalKeyGate
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +65,51 @@ import org.mozilla.geckoview.WebExtension
 
 internal fun normalPresentationRestartFlags(existingFlags: Int): Int =
     (existingFlags or Intent.FLAG_ACTIVITY_FORWARD_RESULT) and Intent.FLAG_ACTIVITY_NEW_TASK.inv()
+
+/** 严格拒绝官网页宿主向当前频道 ID 或等价身份回退，阻断自回退死循环。 */
+internal fun canFallbackToPreviousChannel(
+    previousChannelId: String?,
+    currentChannelId: String?,
+    currentChannelTvgId: String?,
+    currentPage: SupportedWebLivePage,
+): Boolean {
+    if (previousChannelId.isNullOrBlank()) return false
+    if (previousChannelId == currentChannelId) return false
+    if (!currentChannelTvgId.isNullOrBlank() && previousChannelId == currentChannelTvgId) return false
+    if (previousChannelId == currentPage.tvgId) return false
+    val previousOfficial = com.kantv.app.playback.OfficialWebChannelCatalog.pageForStoredChannelId(previousChannelId)
+    if (previousOfficial != null &&
+        (previousOfficial.url == currentPage.url || previousOfficial.tvgId == currentPage.tvgId)
+    ) {
+        return false
+    }
+    val currentKnownKey = com.kantv.app.catalog.ChannelIdentity.knownKey(
+        currentChannelTvgId ?: currentPage.tvgId,
+        currentPage.name,
+    )
+    val previousKnownKey = previousOfficial?.let {
+        com.kantv.app.catalog.ChannelIdentity.knownKey(it.tvgId, it.name)
+    } ?: com.kantv.app.catalog.ChannelIdentity.knownKey(previousChannelId, previousChannelId)
+    if (currentKnownKey != null && previousKnownKey != null && currentKnownKey == previousKnownKey) {
+        return false
+    }
+    return true
+}
+
+internal fun geckoChannelActionLabels(isFavorite: Boolean): List<String> = listOf(
+    "看这个频道",
+    PlaybackUxPolicy.favoriteActionLabel(isFavorite),
+    "查看节目单",
+    "切换线路",
+)
+
+internal fun geckoControlsActionLabels(hasChannelId: Boolean, isFavorite: Boolean): List<String> = buildList {
+    if (hasChannelId) add(PlaybackUxPolicy.favoriteActionLabel(isFavorite))
+    add("重新连接")
+    add("频道与节目表")
+    add("设置")
+    add("继续看电视")
+}
 
 /**
  * 央视系镜像模式的 GeckoView 解密宿主（2026-09-13，替代 TCL 系统 WebView 83）。
@@ -297,6 +344,10 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     /** 作废跨轮次的异步频道加载：再次打开/关闭时旧结果不得落屏。 */
     private var browseLoadGeneration = 0L
     private val browseRepository by lazy { HubWiring.repository(this) }
+    private val preferences by lazy { AppPreferences(this) }
+    private var browseRecentChannelIds: List<String> = emptyList()
+    private var browseFavoriteChannelIds: List<String> = emptyList()
+    private var fallbackRequested = false
     private val browseShowing: Boolean get() = browseScreen != null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -335,6 +386,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         container.addView(browseRoot, FrameLayout.LayoutParams(-1, -1))
         browsePanel = ChannelBrowsePanel(this, browseRoot, ui, browseHost)
         searchPanel = ChannelSearchPanel(this, browseRoot, ui, searchHost)
+        lifecycleScope.launch { refreshRecentsAndFavoritesCache() }
         beginDiagnosticSession()
         if (playbackStrategy.usesMseMirror) {
             startMirrorPlayback()
@@ -1511,9 +1563,31 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     private fun markSavedChannel() {
         if (savedChannel) return
         savedChannel = true
-        intent.getStringExtra("channelId")?.let { id ->
+        intent.getStringExtra("channelId")?.takeIf { it.isNotBlank() }?.let { id ->
             getSharedPreferences("opened_channels", MODE_PRIVATE).edit { putBoolean(id, true) }
-            lifecycleScope.launch { AppPreferences(this@GeckoMirrorLiveActivity).saveLastChannelId(id) }
+            lifecycleScope.launch {
+                val resolvedChannel = browseCurrent?.takeIf { it.id == id }
+                    ?: browseChannels.firstOrNull { it.id == id }
+                    ?: withContext(Dispatchers.IO) {
+                        runCatching {
+                            browseRepository.observeChannels().first().firstOrNull { it.id == id }
+                        }.getOrNull()
+                    }
+                    ?: ChannelEntity(
+                        id = id,
+                        position = 0,
+                        tvgId = intent.getStringExtra("channelTvgId") ?: page.tvgId,
+                        name = page.name,
+                        groupTitle = page.groupTitle,
+                        logoUrl = null,
+                        encryptedRequest = "",
+                        identityKey = com.kantv.app.catalog.ChannelIdentity.knownKey(
+                            intent.getStringExtra("channelTvgId") ?: page.tvgId,
+                            page.name,
+                        ),
+                    )
+                browseRecentChannelIds = PlaybackUxPolicy.persistSuccessfulChannelPlayback(preferences, resolvedChannel)
+            }
         }
     }
 
@@ -1685,10 +1759,20 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
      * 无感标准——宁可回到上一个频道，也不要把用户留在黑屏或频道列表。
      */
     private fun requestPreviousChannelFallback(): Boolean {
+        if (fallbackRequested) return false
         val previous = intent.getStringExtra(
             com.kantv.app.playback.PlaybackFallbackContract.EXTRA_PREVIOUS_CHANNEL_ID,
         ) ?: return false
-        if (previous.isBlank()) return false
+        if (!canFallbackToPreviousChannel(
+                previousChannelId = previous,
+                currentChannelId = intent.getStringExtra("channelId"),
+                currentChannelTvgId = intent.getStringExtra("channelTvgId"),
+                currentPage = page,
+            )
+        ) {
+            return false
+        }
+        fallbackRequested = true
         finalizeDiagnosticSession(com.kantv.app.diagnostics.DiagnosticEntryKind.SWITCH)
         setResult(Activity.RESULT_OK, routeResultIntent()
             .putExtra("selectedChannelId", previous)
@@ -1705,19 +1789,27 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun selectBrowsedChannel(channelId: String, sourceIndex: Int?) {
+    private fun selectBrowsedChannel(channelId: String, manualSource: ManualSourceSelection?) {
         finalizeDiagnosticSession(com.kantv.app.diagnostics.DiagnosticEntryKind.SWITCH)
         setResult(RESULT_OK, routeResultIntent().putExtra("selectedChannelId", channelId).apply {
-            if (sourceIndex != null) putExtra("sourceIndex", sourceIndex)
+            if (manualSource != null) ManualSourceIntentExtras.write(this, manualSource)
         })
         finish()
+    }
+
+    private suspend fun refreshRecentsAndFavoritesCache() {
+        val (recents, favorites) = withContext(Dispatchers.IO) {
+            preferences.recentChannelIds() to preferences.favoriteChannelIds()
+        }
+        browseRecentChannelIds = recents
+        browseFavoriteChannelIds = favorites
     }
 
     private fun showChannelBrowser() {
         menu?.dismiss()
         val generation = ++browseLoadGeneration
         lifecycleScope.launch {
-            val (ordered, anchor) = withContext(Dispatchers.IO) {
+            val (ordered, anchor, recents, favorites) = withContext(Dispatchers.IO) {
                 val ordered = ChannelDirectory.ordered(browseRepository.observeChannels().first())
                 val anchor = ChannelBrowseAnchor.resolve(
                     channels = ordered,
@@ -1727,12 +1819,19 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                     tvgIdOf = { it.tvgId },
                     sourceUrisOf = { channel -> browseRepository.playbackRequests(channel.id).map { it.uri } },
                 )
-                ordered to anchor
+                BrowseLoadSnapshot(
+                    channels = ordered,
+                    anchor = anchor,
+                    recents = preferences.recentChannelIds(),
+                    favorites = preferences.favoriteChannelIds(),
+                )
             }
             // 加载期间又打开/关闭了浏览：旧结果作废，绝不让过期列表落屏。
             if (destroyed || isFinishing || stopped || generation != browseLoadGeneration) return@launch
             browseChannels = ordered
             browseCurrent = anchor
+            browseRecentChannelIds = recents
+            browseFavoriteChannelIds = favorites
             when (val landing = ChannelBrowseNav.landing(
                 anchor?.let { ChannelBrowseNav.CurrentChannel(ChannelDirectory.category(it)) },
             )) {
@@ -1742,13 +1841,20 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         }
     }
 
+    private data class BrowseLoadSnapshot(
+        val channels: List<ChannelEntity>,
+        val anchor: ChannelEntity?,
+        val recents: List<String>,
+        val favorites: List<String>,
+    )
+
     // ===== 频道浏览浮层（与 MainActivity 共用 ChannelBrowsePanel，客户端重构 2-4）=====
 
     /** 浏览渲染层宿主回调：只经此通信，换台/设置/离开等语义留在本 Activity。 */
     private val browseHost = object : ChannelBrowsePanel.Host {
         override fun channels(): List<ChannelEntity> = browseChannels
         override fun currentChannel(): ChannelEntity? = browseCurrent
-        override fun play(channel: ChannelEntity, sourceIndex: Int?) = browsePlay(channel, sourceIndex)
+        override fun play(channel: ChannelEntity, sourceIndex: Int?) = browsePlay(channel, null)
         override fun showChannelSources(channel: ChannelEntity) =
             this@GeckoMirrorLiveActivity.showChannelSources(channel)
         override fun showGroupChannels(groupTitle: String?) = showBrowseChannels(groupTitle)
@@ -1763,13 +1869,16 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             DefaultEpgRepository.shared(this@GeckoMirrorLiveActivity).load(refs)
         override fun dismissBrowse() = dismissChannelBrowse()
         override fun showSearch() = showBrowseSearch(fromGroups = true)
+        override fun recentChannelIds(): List<String> = browseRecentChannelIds
+        override fun favoriteChannelIds(): List<String> = browseFavoriteChannelIds
+        override fun showChannelGroups() = showBrowseGroups()
     }
 
     /** 搜索面板宿主：播放走既有 browsePlay 契约回传 MainActivity，不触碰网页播放流程。 */
     private val searchHost = object : ChannelSearchPanel.Host {
         override fun channels(): List<ChannelEntity> = browseChannels
         override fun currentChannel(): ChannelEntity? = browseCurrent
-        override fun play(channel: ChannelEntity, sourceIndex: Int?) = browsePlay(channel, sourceIndex)
+        override fun play(channel: ChannelEntity, sourceIndex: Int?) = browsePlay(channel, null)
         override fun showChannelActions(channel: ChannelEntity) =
             this@GeckoMirrorLiveActivity.showChannelActions(channel)
         override fun dismissSearch() = dismissChannelSearch()
@@ -1818,7 +1927,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         menu?.dismiss()
         val generation = ++browseLoadGeneration
         lifecycleScope.launch {
-            val (ordered, anchor) = withContext(Dispatchers.IO) {
+            val (ordered, anchor, recents, favorites) = withContext(Dispatchers.IO) {
                 val ordered = ChannelDirectory.ordered(browseRepository.observeChannels().first())
                 val anchor = ChannelBrowseAnchor.resolve(
                     channels = ordered,
@@ -1828,11 +1937,18 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                     tvgIdOf = { it.tvgId },
                     sourceUrisOf = { channel -> browseRepository.playbackRequests(channel.id).map { it.uri } },
                 )
-                ordered to anchor
+                BrowseLoadSnapshot(
+                    channels = ordered,
+                    anchor = anchor,
+                    recents = preferences.recentChannelIds(),
+                    favorites = preferences.favoriteChannelIds(),
+                )
             }
             if (destroyed || isFinishing || stopped || generation != browseLoadGeneration) return@launch
             browseChannels = ordered
             browseCurrent = anchor
+            browseRecentChannelIds = recents
+            browseFavoriteChannelIds = favorites
             showBrowseSearch(fromGroups = false)
         }
     }
@@ -1968,29 +2084,58 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
      * 浏览层播放语义（与原网页宿主浮层 onPlay 同口径）：
      * 选回正在播的同一频道且不指定来源 = 只关浮层回网页画面；其余走换台契约回传宿主。
      */
-    private fun browsePlay(channel: ChannelEntity, sourceIndex: Int?) {
-        if (channel.id == intent.getStringExtra("channelId") && sourceIndex == null) {
+    private fun browsePlay(channel: ChannelEntity, manualSource: ManualSourceSelection?) {
+        if (channel.id == intent.getStringExtra("channelId") && manualSource == null) {
             dismissChannelBrowse()
         } else {
-            selectBrowsedChannel(channel.id, sourceIndex)
+            selectBrowsedChannel(channel.id, manualSource)
         }
     }
 
-    /** 操作面板：B 套独立 ACTIONS 页并入 A 套 PlaybackMenuOverlay，与 MainActivity 一致。 */
+    private fun toggleFavoriteChannelId(channelId: String): Boolean {
+        val nowFavorite = channelId !in browseFavoriteChannelIds
+        browseFavoriteChannelIds = if (nowFavorite) {
+            browseFavoriteChannelIds + channelId
+        } else {
+            browseFavoriteChannelIds.filterNot { it == channelId }
+        }
+        lifecycleScope.launch {
+            browseFavoriteChannelIds = preferences.setFavoriteChannel(channelId, nowFavorite)
+            if (destroyed || isFinishing) return@launch
+            when (browseScreen) {
+                ChannelBrowseNav.Page.GROUPS -> browsePanel.updateGroupsInPlace()
+                ChannelBrowseNav.Page.CHANNELS -> {
+                    if (!browsePanel.updateChannelsInPlace(restoreFocusIfLost = menu?.isShowing != true)) {
+                        showBrowseChannels(browsePanel.currentGroupTitle)
+                    }
+                }
+                ChannelBrowseNav.Page.SEARCH -> if (menu?.isShowing != true) {
+                    searchPanel.focusResult(channelId)
+                }
+                else -> Unit
+            }
+        }
+        Toast.makeText(this, if (nowFavorite) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+        return nowFavorite
+    }
+
+    /** 操作面板：与 MainActivity 保持一致（观看 / 收藏 / 节目单 / 切换线路）。 */
     private fun showChannelActions(channel: ChannelEntity) {
+        val labels = geckoChannelActionLabels(channel.id in browseFavoriteChannelIds)
         menu?.show(
             channel.name,
-            "确定看这个频道吗？也可以查看节目单或选择播放来源。",
+            "按确认选择操作",
             listOf(
-                PlaybackMenuAction("看这个频道") { browsePlay(channel, null) },
-                PlaybackMenuAction("查看节目单") { showBrowseGuide(channel) },
-                PlaybackMenuAction("选择播放来源", opensSubmenu = true) { showChannelSources(channel) },
+                PlaybackMenuAction(labels[0]) { browsePlay(channel, null) },
+                PlaybackMenuAction(labels[1]) { toggleFavoriteChannelId(channel.id) },
+                PlaybackMenuAction(labels[2]) { showBrowseGuide(channel) },
+                PlaybackMenuAction(labels[3], opensSubmenu = true) { showChannelSources(channel) },
             ),
         )
     }
 
-    /** 来源选择：B 套独立 SOURCES 页并入 A 套底部菜单浮层，与 MainActivity 同一份标签口径。 */
-    private fun showChannelSources(channel: ChannelEntity) {
+    /** 来源选择：按稳定线路身份绑定，失效时刷新菜单并提示而非静默错播。 */
+    private fun showChannelSources(channel: ChannelEntity, subtitle: String? = null) {
         val generation = browseLoadGeneration
         val menuGeneration = menu?.generation
         val origin = browseScreen
@@ -2000,14 +2145,52 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
             if (destroyed || isFinishing || stopped || !browseShowing || requests.isEmpty() ||
                 generation != browseLoadGeneration || origin != browseScreen
             ) return@launch
-            val activeUri = page.url.takeIf { channel.id == browseCurrent?.id }
-            menu?.show(
-                "${channel.name} · 选择播放来源",
-                "确认立即切换 · 当前使用的来源已标 ✓",
-                ChannelSourceLabels.labelsForRequests(requests, activeUri).mapIndexed { index, label ->
-                    PlaybackMenuAction(label) { browsePlay(channel, index) }
-                },
-            )
+            displayChannelSourcesMenu(channel, requests, subtitle)
+        }
+    }
+
+    private fun displayChannelSourcesMenu(
+        channel: ChannelEntity,
+        requests: List<com.kantv.app.playback.PlaybackRequest>,
+        subtitle: String? = null,
+    ) {
+        val activeUri = page.url.takeIf { channel.id == browseCurrent?.id }
+        menu?.show(
+            "${channel.name} · 切换线路",
+            subtitle ?: "确认立即切换 · 当前使用的线路已标 ✓",
+            ChannelSourceLabels.labelsForRequests(requests, activeUri).mapIndexed { index, label ->
+                val target = ManualSourceSelection.from(requests[index])
+                PlaybackMenuAction(label, opensSubmenu = true) {
+                    selectManualChannelSource(channel, target)
+                }
+            },
+        )
+    }
+
+    private fun selectManualChannelSource(channel: ChannelEntity, target: ManualSourceSelection) {
+        val generation = browseLoadGeneration
+        val menuGeneration = menu?.generation
+        val origin = browseScreen
+        lifecycleScope.launch {
+            val latestRequests = withContext(Dispatchers.IO) { browseRepository.playbackRequests(channel.id) }
+            if (menuGeneration != menu?.generation || destroyed || isFinishing || stopped ||
+                !browseShowing || generation != browseLoadGeneration || origin != browseScreen
+            ) return@launch
+            if (target.resolveIn(latestRequests) == null) {
+                if (latestRequests.isNotEmpty()) {
+                    displayChannelSourcesMenu(
+                        channel = channel,
+                        requests = latestRequests,
+                        subtitle = "所选线路已更新或失效，请从最新线路中重新选择",
+                    )
+                } else {
+                    menu?.dismiss()
+                    Toast.makeText(this@GeckoMirrorLiveActivity, "该频道暂无可用线路", Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+            menu?.dismiss()
+            browsePlay(channel, target)
         }
     }
 
@@ -2029,18 +2212,28 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
 
     private fun showControls() {
         val quality = if (probeValues.height > 0) "正在观看 · ${probeValues.height}p" else "正在观看"
+        val currentChannelId = intent.getStringExtra("channelId")?.takeIf { it.isNotBlank() }
+        val labels = geckoControlsActionLabels(
+            hasChannelId = currentChannelId != null,
+            isFavorite = currentChannelId != null && currentChannelId in browseFavoriteChannelIds,
+        )
+        var labelIndex = 0
+        val actions = buildList {
+            if (currentChannelId != null) {
+                add(PlaybackMenuAction(labels[labelIndex++]) { toggleFavoriteChannelId(currentChannelId) })
+            }
+            add(PlaybackMenuAction(labels[labelIndex++], action = ::reload))
+            add(PlaybackMenuAction(labels[labelIndex++], action = ::showChannelBrowser))
+            add(PlaybackMenuAction(labels[labelIndex++]) {
+                setResult(RESULT_OK, routeResultIntent().putExtra("destination", "settings"))
+                finish()
+            })
+            add(PlaybackMenuAction(labels[labelIndex]) {})
+        }
         menu?.show(
             page.name,
             quality,
-            listOf(
-                PlaybackMenuAction("重新连接", action = ::reload),
-                PlaybackMenuAction("频道与节目表", action = ::showChannelBrowser),
-                PlaybackMenuAction("设置") {
-                    setResult(RESULT_OK, routeResultIntent().putExtra("destination", "settings"))
-                    finish()
-                },
-                PlaybackMenuAction("继续看电视") {},
-            ),
+            actions,
             PlaybackMenuPlacement.BOTTOM,
         )
     }
@@ -2063,6 +2256,9 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     // ===== 遥控键 =====
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP) {
+            directionalKeyGate.release(event.keyCode)
+        }
         if (event.keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 dismissChannelBrowse()

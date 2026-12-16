@@ -178,7 +178,13 @@ class DefaultEpgRepository(
         val cached = if (inMemory != null && !forceRefresh) null else cache.read()?.takeIf { it.sourceUrl == sourceUrl }
         if (!forceRefresh && cached != null && nowMs - cached.lastSuccessAtMs in 0..freshForMs) {
             parseFeed(cached.payload)?.let { feed ->
-                parsedSources[sourceUrl] = ParsedSourceCache(feed, cached.lastSuccessAtMs, cached.etag, cached.lastModified)
+                parsedSources[sourceUrl] = ParsedSourceCache(
+                    feed = feed,
+                    lastSuccessAtMs = cached.lastSuccessAtMs,
+                    etag = cached.etag,
+                    lastModified = cached.lastModified,
+                    persistedToDisk = true,
+                )
                 return SourceGuide(feed.match(channels), EpgSourceState.CACHE, cached.lastSuccessAtMs, null)
             }
         }
@@ -186,8 +192,8 @@ class DefaultEpgRepository(
         if (!forceRefresh && failure != null && nowMs >= failure.failedAtMs && nowMs < failure.nextRetryAtMs) {
             return staleSource(sourceUrl, inMemory, cached, channels, failure.code)
         }
-        val validatorEtag = inMemory?.etag ?: cached?.etag
-        val validatorLastModified = inMemory?.lastModified ?: cached?.lastModified
+        val validatorEtag = if (inMemory != null) inMemory.etag else cached?.etag
+        val validatorLastModified = if (inMemory != null) inMemory.lastModified else cached?.lastModified
         val response = runCatching {
             client.fetch(sourceUrl, validatorEtag, validatorLastModified)
         }.getOrElse { EpgHttpResult.Failed(EpgFailureCode.NETWORK) }
@@ -199,8 +205,16 @@ class DefaultEpgRepository(
                     staleSource(sourceUrl, inMemory, cached, channels, EpgFailureCode.INVALID_DATA)
                 } else {
                     sourceFailures.remove(sourceUrl)
-                    parsedSources[sourceUrl] = ParsedSourceCache(feed, nowMs, response.etag, response.lastModified)
-                    runCatching { cache.write(response.payload, nowMs, response.etag, response.lastModified, sourceUrl) }
+                    val persisted = runCatching {
+                        cache.write(response.payload, nowMs, response.etag, response.lastModified, sourceUrl)
+                    }.isSuccess
+                    parsedSources[sourceUrl] = ParsedSourceCache(
+                        feed = feed,
+                        lastSuccessAtMs = nowMs,
+                        etag = response.etag,
+                        lastModified = response.lastModified,
+                        persistedToDisk = persisted,
+                    )
                     SourceGuide(feed.match(channels), EpgSourceState.NETWORK, nowMs, null)
                 }
             }
@@ -212,15 +226,30 @@ class DefaultEpgRepository(
                     SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, code)
                 } else {
                     sourceFailures.remove(sourceUrl)
-                    val resolvedEtag = inMemory?.etag ?: cached?.etag
-                    val resolvedLastModified = inMemory?.lastModified ?: cached?.lastModified
-                    parsedSources[sourceUrl] = ParsedSourceCache(feed, nowMs, resolvedEtag, resolvedLastModified)
-                    // A 304 validates only this source and starts its own freshness window.
-                    (cached ?: cache.read()?.takeIf { it.sourceUrl == sourceUrl })?.let { entry ->
+                    // A 304 validates only the requested validator; never refresh a stale disk entry
+                    // whose persisted body/validators do not match what the server just validated.
+                    val diskEntry = cached ?: cache.read()?.takeIf { it.sourceUrl == sourceUrl }
+                    val canRefreshDisk = diskEntry != null &&
+                        (inMemory == null || inMemory.persistedToDisk) &&
+                        diskEntryMatchesValidators(
+                            entry = diskEntry,
+                            expectedEtag = validatorEtag,
+                            expectedLastModified = validatorLastModified,
+                        )
+                    val persisted = if (canRefreshDisk) {
                         runCatching {
-                            cache.write(entry.payload, nowMs, entry.etag, entry.lastModified, sourceUrl)
-                        }
+                            cache.write(diskEntry.payload, nowMs, diskEntry.etag, diskEntry.lastModified, sourceUrl)
+                        }.isSuccess
+                    } else {
+                        false
                     }
+                    parsedSources[sourceUrl] = ParsedSourceCache(
+                        feed = feed,
+                        lastSuccessAtMs = nowMs,
+                        etag = validatorEtag,
+                        lastModified = validatorLastModified,
+                        persistedToDisk = persisted,
+                    )
                     SourceGuide(feed.match(channels), EpgSourceState.CACHE, nowMs, null)
                 }
             }
@@ -259,11 +288,26 @@ class DefaultEpgRepository(
         val entry = cached ?: cacheFor(sourceUrl).read()?.takeIf { it.sourceUrl == sourceUrl }
         val feed = entry?.let { parseFeed(it.payload) }
         return if (entry != null && feed != null) {
-            parsedSources[sourceUrl] = ParsedSourceCache(feed, entry.lastSuccessAtMs, entry.etag, entry.lastModified)
+            parsedSources[sourceUrl] = ParsedSourceCache(
+                feed = feed,
+                lastSuccessAtMs = entry.lastSuccessAtMs,
+                etag = entry.etag,
+                lastModified = entry.lastModified,
+                persistedToDisk = true,
+            )
             SourceGuide(feed.match(channels), EpgSourceState.STALE_CACHE, entry.lastSuccessAtMs, failure)
         } else {
             SourceGuide(emptyMap(), EpgSourceState.UNAVAILABLE, null, failure)
         }
+    }
+
+    private fun diskEntryMatchesValidators(
+        entry: EpgCacheEntry,
+        expectedEtag: String?,
+        expectedLastModified: String?,
+    ): Boolean {
+        if (expectedEtag == null && expectedLastModified == null) return false
+        return entry.etag == expectedEtag && entry.lastModified == expectedLastModified
     }
 
     private fun parseFeed(payload: ByteArray): XmlTvFeed? = runCatching {
@@ -361,6 +405,7 @@ private data class ParsedSourceCache(
     val lastSuccessAtMs: Long,
     val etag: String?,
     val lastModified: String?,
+    val persistedToDisk: Boolean = true,
 )
 
 private data class SourceFailureState(
