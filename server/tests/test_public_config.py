@@ -13,6 +13,34 @@ from tools.init_config import initialize
 
 
 class PublicConfigTests(unittest.TestCase):
+    def test_channel_directory_matches_approved_lineup(self):
+        cfg = json.loads((SERVER / 'config/channels.json').read_text(encoding='utf-8'))
+        groups = {
+            '央视': ['CCTV1', 'CCTV2', 'CCTV3', 'CCTV4', 'CCTV5', 'CCTV5+', 'CCTV6',
+                   'CCTV7', 'CCTV8', 'CCTV9', 'CCTV10', 'CCTV11', 'CCTV12', 'CCTV13',
+                   'CCTV14', 'CCTV15', 'CCTV16', 'CCTV17', 'CCTV4K', 'CCTV8K'],
+            '卫视': ['湖南卫视', '东方卫视', '浙江卫视', '江苏卫视', '广东卫视', '深圳卫视',
+                   '大湾区卫视', '第一财经', '北京卫视', '天津卫视', '山东卫视', '安徽卫视',
+                   '东南卫视', '湖北卫视', '河南卫视', '四川卫视'],
+            '广东': ['广东珠江', '广东体育', '广东民生', '广东新闻'],
+            '港澳台': ['TVB翡翠台', 'TVB明珠台', 'TVB Plus', 'HOY TV', 'HOY资讯台', '港台电视31',
+                    '港台电视32', '星河频道', '凤凰中文台', '凤凰资讯台', '凤凰香港台', 'TVBS',
+                    '东森超视', '纬来体育', '香港卫视', '纬来育乐', 'Viutv', '三立台湾', '无线新闻',
+                    'Now新闻台', '有线新闻台', '三立新闻', '东森综合', '东森电影', '靖天资讯',
+                    '中天新闻', '天映频道', '公视', '民视', '台视'],
+        }
+        expected = {name: group for group, names in groups.items() for name in names}
+        self.assertEqual(len(expected), 70)
+        self.assertEqual(cfg['channels'], list(expected))
+        self.assertEqual(cfg['order'], list(expected))
+        self.assertEqual(cfg['channel_groups'], expected)
+        self.assertEqual(cfg['group_index'], {group: i for i, group in enumerate(groups)})
+        self.assertEqual(cfg['groups'], {'央视': '📺央视CCTV', '卫视': '📶省级卫视',
+                                         '广东': '☘️广东频道', '港澳台': '🌊港澳台'})
+        self.assertEqual(cfg['weishi'], [name for name in groups['卫视'] if name != '第一财经'])
+        self.assertFalse(set(cfg['aliases'].values()) - expected.keys())
+        self.assertFalse(cfg['epg_names'].keys() - expected.keys())
+
     def test_documented_playlist_formats_match_client(self):
         for path in ('README.md', 'docs/CONFIGURATION.md', 'server/deploy/README.md'):
             with self.subTest(path=path):

@@ -94,6 +94,11 @@ class TestNormalizeChannel(unittest.TestCase):
         self.assertEqual(self.p.normalize_channel('湖南卫视超清'), '湖南卫视')   # len 容差 +3
         self.assertEqual(self.p.normalize_channel('湖南卫视超清高清双语'), '')  # 超出容差
 
+    def test_removed_channels_and_aliases_are_not_claimed(self):
+        for name in ('北京文艺HD[1920*1080][1920*1080]', 'BTV文艺', '东方财经频道', '旅游卫视',
+                     '广州综合频道', '星影台', 'AstroAOD', '河北卫视高清'):
+            self.assertEqual(self.p.normalize_channel(name), '', name)
+
     def test_unmatched(self):
         self.assertEqual(self.p.normalize_channel('NewTV军事评论'), '')
         self.assertEqual(self.p.normalize_channel(''), '')
@@ -129,8 +134,8 @@ class TestQualitySuffixCleaning(unittest.TestCase):
         self.assertEqual(self.p.normalize_channel('第一财经HD'), '第一财经')
 
     def test_multi_suffix_stacking(self):
-        self.assertEqual(self.p.normalize_channel('北京文艺HD[1920*1080][1920*1080]'),
-                         '北京文艺')
+        self.assertEqual(self.p.normalize_channel('广东民生HD[1920*1080][1920*1080]'),
+                         '广东民生')
         self.assertEqual(self.p.normalize_channel('广东珠江[1920*1080][1920*1080]'),
                          '广东珠江')
 

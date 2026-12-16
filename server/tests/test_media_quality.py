@@ -1445,7 +1445,7 @@ class TestQuality(unittest.TestCase):
         for name in ('ViuTVsix', 'ViuTV 6', 'Viu TV Six HD', 'ViuTV-6', 'HOY 76',
                      'HOY IBC', 'HOY TV 76', 'HOY TV IBC', 'xViuTV'):
             self.assertEqual(parser.normalize_channel(name), '', name)
-        for name, key in [('天映(字幕)', '天映频道'), ('星影(WebVTT字幕)', '星影台'),
+        for name, key in [('天映(字幕)', '天映频道'), ('星影(WebVTT字幕)', ''),
                           ('无线新闻Channel（字幕）', '无线新闻'), ('HOY77', 'HOY TV'),
                           ('ViuTV 60FPS', 'Viutv'), ('ViuTV 99 (WebVTT字幕)', 'Viutv')]:
             self.assertEqual(parser.normalize_channel(name), key)

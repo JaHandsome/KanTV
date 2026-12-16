@@ -44,7 +44,7 @@ class TestAliasExpansion(unittest.TestCase):
 
     def test_new_aliases(self):
         cases = {
-            '旅游卫视': '海南卫视',
+            '第一财经频道': '第一财经',
             'TVBS欢乐台': 'TVBS',
             'TVBS新闻台': 'TVBS',
             'TVB新闻': '无线新闻',
@@ -98,7 +98,7 @@ class TestRenormalize(unittest.TestCase):
              None, 10.0, '2026-09-08T00:00:00Z', '2026-09-08T00:00:00Z'))
 
     def test_claim_and_skip(self):
-        self._insert('旅游卫视', 'http://a.example/1.m3u8')
+        self._insert('第一财经频道', 'http://a.example/1.m3u8')
         self._insert('TVBS欢乐台', 'http://a.example/2.m3u8')
         self._insert('猫和老鼠', 'http://a.example/3.m3u8')
         scanned, n, _ = renormalize(self.db, self.parser)
@@ -106,12 +106,12 @@ class TestRenormalize(unittest.TestCase):
         self.assertEqual(n, 2)
         rows = {r['channel_name']: r['channel_key'] for r in self.db.query(
             'SELECT channel_name, channel_key FROM sources')}
-        self.assertEqual(rows['旅游卫视'], '海南卫视')
+        self.assertEqual(rows['第一财经频道'], '第一财经')
         self.assertEqual(rows['TVBS欢乐台'], 'TVBS')
         self.assertEqual(rows['猫和老鼠'], '')
 
     def test_idempotent_and_dry_run(self):
-        self._insert('旅游卫视', 'http://a.example/1.m3u8')
+        self._insert('第一财经频道', 'http://a.example/1.m3u8')
         renormalize(self.db, self.parser)
         _scanned, n2, _ = renormalize(self.db, self.parser)
         self.assertEqual(n2, 0)          # 第二次无可认领（幂等）

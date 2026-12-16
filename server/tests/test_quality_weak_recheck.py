@@ -217,11 +217,11 @@ class TestBlacklistRecheck(_Base):
 
     def test_quota_and_order(self):
         old = iso_plus_hours(-24 * 30)
-        insert_source(self.db, self.STALE, key='K1', status='blacklisted',
+        insert_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
                       score=10, last_verified=old)
-        insert_source(self.db, self.STALE2, key='K2', status='blacklisted',
+        insert_source(self.db, self.STALE2, key='CCTV2', status='blacklisted',
                       score=70, last_verified=old)
-        insert_source(self.db, 'http://203.0.113.12/z.m3u8', key='K3',
+        insert_source(self.db, 'http://203.0.113.12/z.m3u8', key='CCTV3',
                       status='blacklisted', score=50, last_verified=old)
         calls = []
         real = self.db.query
@@ -242,12 +242,12 @@ class TestBlacklistRecheck(_Base):
         self.assertIn('drm_key', picked[0])
 
     def test_fresh_last_verified_skipped(self):
-        insert_source(self.db, self.STALE, key='K1', status='blacklisted',
+        insert_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
                       score=70, last_verified=utcnow())   # 7 天缓存未到期
         self.assertEqual(self.v._select_blacklist_recheck(5), [])
 
     def test_fail_keeps_blacklisted_with_backoff(self):
-        insert_source(self.db, self.STALE, key='K1', status='blacklisted',
+        insert_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
                       score=70, last_verified=iso_plus_hours(-24 * 30))
         row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
         verdict = self.v.record(row, {'alive': False, 'why': 'timeout'}, 1000)
@@ -260,7 +260,7 @@ class TestBlacklistRecheck(_Base):
         self.assertIsNotNone(cur['last_verified'])        # 计入 7 天复核缓存
 
     def test_ok_revives_to_active(self):
-        insert_source(self.db, self.STALE, key='K1', status='blacklisted',
+        insert_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
                       score=70, last_verified=iso_plus_hours(-24 * 30))
         row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
         verdict = self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
@@ -297,7 +297,7 @@ class TestRecheckIntegration(_Base):
 
     def test_run_appends_recheck_and_probes(self):
         old = iso_plus_hours(-24 * 30)
-        insert_source(self.db, TestBlacklistRecheck.STALE, key='K1',
+        insert_source(self.db, TestBlacklistRecheck.STALE, key='CCTV1',
                       status='blacklisted', score=70, last_verified=old)
         net = ProbeNet()
         self.v.net = net
@@ -311,7 +311,7 @@ class TestRecheckIntegration(_Base):
 
     def test_run_skips_recheck_when_disabled(self):
         old = iso_plus_hours(-24 * 30)
-        insert_source(self.db, TestBlacklistRecheck.STALE, key='K1',
+        insert_source(self.db, TestBlacklistRecheck.STALE, key='CCTV1',
                       status='blacklisted', score=70, last_verified=old)
         self.cfg.settings['blacklist_recheck_enabled'] = False
         net = ProbeNet()

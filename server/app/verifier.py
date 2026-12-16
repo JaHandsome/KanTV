@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlparse, urlsplit
 from app import bitstream, urlkey
 from app.bitstream import parse_ts, quality_label_for
 from app.manifests import best_variant, dash_track, parse_media_playlist
-from app.delivery import active_routes, parse_clearkey, pending_channels
+from app.delivery import active_routes, channel_scope, parse_clearkey, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, utcnow
@@ -1576,13 +1576,14 @@ class Verifier(object):
     def reevaluate_drm_pool(self):
         """客户端能力版本变更后的只读重判（FR-4 行为 4）。
 
-        仅扫 status='drm' 的源；输入是库内已存 caps_required；**不发起任何网络请求**、
+        仅扫目标频道 status='drm' 的源；输入是库内已存 caps_required；**不发起任何网络请求**、
         **不写 verifications**、原子提交。密钥缺口（verdict_reason 标记）不受能力变更
         影响，保持 need_key；但库内已有有效内联密钥时不存在缺口，按能力重判。
         投递画像统一由唯一叶子 ``db.delivery_profile`` 派生。返回 {'scanned':n,'promoted':m}。
         """
         caps = self._client_caps()
-        rows = self.db.query("SELECT * FROM sources WHERE status='drm'")
+        scope, params = channel_scope(self._target_channels())
+        rows = self.db.query(f"SELECT * FROM sources WHERE status='drm' AND {scope}", params)
         scanned = promoted = 0
         with self.db.transaction() as conn:
             for r in rows:
@@ -1616,7 +1617,7 @@ class Verifier(object):
 
     def _line_counts(self):
         counts = {}
-        for row in active_routes(self.db):
+        for row in active_routes(self.db, self._target_channels() or None):
             if row['quality_tier'] not in ('pending', 'slow', 'rejected'):
                 key = row['channel_key']
                 counts[key] = counts.get(key, 0) + 1
@@ -1731,8 +1732,8 @@ class Verifier(object):
         cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
         slow_hours = int(settings.get('slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours']))
         retry_cutoff = max(iso_plus_hours(-slow_hours), cache_cutoff)
-        channels = self._target_channels()
-        scope = 'AND channel_key IN (' + ','.join('?' * len(channels)) + ')' if channels else ''
+        # 候选选批沿用空清单时接受全部有名频道的规则。
+        scope, channels = channel_scope(self._target_channels() or None)
         minimum = quality['min_deliverable_height']
         labels = RESOLUTION_LABELS.get(minimum, ())
         label_marks = ','.join('?' * len(labels)) or 'NULL'
@@ -1746,7 +1747,7 @@ class Verifier(object):
                                   AND COALESCE(retry.value, 'pending') = 'pending'
                             THEN 1 ELSE 0 END AS fast_retry
                 FROM sources s LEFT JOIN meta retry ON retry.key = 'slow_retry:' || s.id
-                WHERE status='candidate' AND channel_key != '' {scope}
+                WHERE status='candidate' AND {scope}
                   AND (backoff_until IS NULL OR backoff_until < ?)
             )
             WHERE last_verified IS NULL
@@ -1828,13 +1829,14 @@ class Verifier(object):
         cutoff = iso_plus_hours(-hours)
         # 先只取 id/url 扫规则。命中现行规则的行占绝大多数，不必把 drm_key
         # 等整行读出来；配额内的少数再按原顺序取整行（record/probe 需要）。
+        scope, params = channel_scope(self._target_channels())
         rows = self.db.query(
-            "SELECT id, url FROM sources WHERE status='blacklisted' AND channel_key != '' "
+            f"SELECT id, url FROM sources WHERE status='blacklisted' AND {scope} "
             "AND COALESCE(verdict_reason, '') NOT LIKE 'manual-offline:%' "
             'AND (last_verified IS NULL OR last_verified < ?) '
             'AND (backoff_until IS NULL OR backoff_until < ?) '
             'ORDER BY score DESC, last_verified ASC',
-            (cutoff, utcnow()))
+            (*params, cutoff, utcnow()))
         picked = []
         for r in rows:
             if not self._rule_blocked(r['url']):

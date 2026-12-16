@@ -8,7 +8,7 @@ from urllib.parse import urljoin
 
 from app.config import DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
-from app.delivery import active_routes, media3_deliverable_route, pending_channels
+from app.delivery import active_routes, channel_scope, media3_deliverable_route, pending_channels
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.urlkey import host
 from app.logutil import get_logger, redact_exc
@@ -510,14 +510,15 @@ class HealthMonitor(object):
     # 探活只读这些列。整行里的 drm_key / 媒体快照不参与存活判定，
     # 每轮带上只会把内联密钥放进并发任务。
     def _probe_targets(self, statuses, rnd):
+        scope, params = channel_scope(self.cfg.channels.get('channels') or [])
         marks = ','.join('?' * len(statuses))
         rows = self.db.query(f"""
             SELECT id,url,status,fail_streak,ok_streak,channel_key,dead_backoff_until,
                    container,encryption,drm,av,profile,
                    EXISTS(SELECT 1 FROM lineups WHERE channel_key=s.channel_key
                           AND source_id=s.id) AS main
-            FROM sources s WHERE status IN ({marks}) AND channel_key!=''
-            ORDER BY channel_key,score DESC,id ASC""", tuple(statuses))
+            FROM sources s WHERE status IN ({marks}) AND {scope}
+            ORDER BY channel_key,score DESC,id ASC""", tuple(statuses) + params)
         now = utcnow()
         counts, targets = {}, []
         for row in rows:
@@ -546,8 +547,6 @@ class HealthMonitor(object):
         include_dead = (rnd % every == 0)
 
         if include_dead:
-            # P0 修复：channel_key != '' 与 verifier 对齐——非目标频道的源
-            # 永远进不了 lineups（builder 只按 channels 清单取），探活它们纯浪费预算
             targets = self._probe_targets(('active', 'flaky', 'dead'), rnd)
         else:
             targets = self._probe_targets(('active', 'flaky'), rnd)

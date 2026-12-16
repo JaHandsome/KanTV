@@ -208,7 +208,8 @@ class TestHealth(unittest.TestCase):
         self.assertNotIn('*', sql)
         self.assertNotIn('drm_key', sql)
         self.assertIn('fail_streak', sql)
-        self.assertEqual(params, ('active', 'flaky', 'dead'))
+        self.assertIn('channel_key IN', sql)
+        self.assertEqual(params, ('active', 'flaky', 'dead', *self.cfg.channels['channels']))
         self.assertEqual(self._status(sid)['ok_streak'], 1)
 
     def test_probe_round_meta_increments(self):

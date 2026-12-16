@@ -20,7 +20,7 @@ from collections import Counter
 from app import __version__
 from app.config import schedule_seconds
 from app.db import iso_plus_hours, utcnow
-from app.delivery import active_routes, migration_waiting
+from app.delivery import active_routes, channel_scope, migration_waiting
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
 from app.throughput import THROUGHPUT_REALTIME_RATIO, effective_window_ratio, is_slow_ratio
@@ -215,7 +215,7 @@ class StatusProvider(object):
     def _data_invariant(self):
         """数据不变量告警（P0 R3 + DRM 派生漂移修复）。
 
-        统计两个稳定命名字段：
+        仅检查当前目标频道，历史源不参与投递。统计两个稳定命名字段：
 
         - ``active_video_profile_null``：`active + av=video% + profile IS NULL` 的行数。
           迁移回填缺失时这些行会被 render_txt 的 profile 过滤整体排除，使频道从 live.txt
@@ -226,10 +226,12 @@ class StatusProvider(object):
           live.txt/live.m3u（>0 记一次 ERROR）。SQL 的 NULL/空白/大小写归一与
           ``delivery_profile`` 语义一致（NULL 视为空；strip + lower 后比较）。
         """
+        with self.cfg.lock:
+            scope, params = channel_scope(self.cfg.channels.get('channels') or [])
         n_null = 0
         row = self.db.query_one(
             "SELECT COUNT(*) AS c FROM sources "
-            "WHERE status='active' AND av LIKE 'video%' AND profile IS NULL")
+            f"WHERE {scope} AND status='active' AND av LIKE 'video%' AND profile IS NULL", params)
         if row:
             n_null = int(row['c'])
         if n_null > 0 and not getattr(self, '_invariant_warned', False):
@@ -240,11 +242,11 @@ class StatusProvider(object):
         n_direct = 0
         row = self.db.query_one(
             "SELECT COUNT(*) AS c FROM sources "
-            "WHERE status='active' AND av LIKE 'video%' "
+            f"WHERE {scope} AND status='active' AND av LIKE 'video%' "
             "AND profile IS NOT NULL AND trim(lower(profile))='direct' "
             "AND ((drm IS NOT NULL AND trim(lower(drm)) <> '') "
             "     OR (encryption IS NOT NULL "
-            "         AND trim(lower(encryption)) NOT IN ('', 'aes128')))")
+            "         AND trim(lower(encryption)) NOT IN ('', 'aes128')))", params)
         if row:
             n_direct = int(row['c'])
         if n_direct > 0 and not getattr(self, '_invariant_direct_warned', False):

@@ -13,6 +13,7 @@ from app.delivery import active_routes, collect_deliverable_lines, migration_wai
 from app.health import HealthMonitor
 from app.hub import Hub
 from app.scheduler import Scheduler
+from app.status import StatusProvider
 from app.verifier import Verifier
 from offline_fixtures import HD_MEDIA, make_config
 
@@ -180,6 +181,41 @@ class TestMigrationWindow(unittest.TestCase):
         self.assertEqual(pending_channels(self.db, []), set())
         self.assertEqual(pending_channels(self.db, set()), set())
         self.assertFalse(migration_waiting(self.db, ['']))
+
+    def test_retired_channels_stay_in_history_only(self):
+        self.db.migrate()
+        self.db.execute("UPDATE sources SET quality_tier='qualified'")
+        self.db.execute("UPDATE sources SET channel_key='东方财经' WHERE id BETWEEN 4 AND 6")
+        self.db.execute("UPDATE sources SET channel_key='星影台' WHERE id >= 7")
+        self.db.execute('UPDATE lineups SET channel_key=(SELECT channel_key FROM sources WHERE id=source_id)')
+        history = self.lineups()[3:]
+        self.db.execute("UPDATE sources SET profile=NULL WHERE id=5")
+        self.db.execute("UPDATE sources SET drm='clearkey' WHERE id=6")
+        self.db.execute("UPDATE sources SET status='blacklisted' WHERE id=7")
+        self.db.execute("UPDATE sources SET status='drm' WHERE id=8")
+        self.db.execute("UPDATE sources SET quality_tier='pending' WHERE id=9")
+
+        health = HealthMonitor(self.cfg, self.db, None)
+        health.rebuild_lineups()
+        self.assertEqual(self.lineups()[3:], history)
+        builder = OutputBuilder(self.cfg, self.db)
+        self.assertEqual([i['name'] for i in builder._collect_items()], ['CCTV1'])
+        self.assertEqual([i['key'] for i in builder._collect_media3_items()], ['CCTV1'])
+        code, _, body = Hub(self.cfg, self.db).subscription_response('hls-ts')
+        self.assertEqual(code, 200)
+        channels = json.loads(body)['channels']
+        self.assertEqual([c['channel_id'] for c in channels], self.cfg.channels['channels'])
+        self.assertEqual([c['channel_id'] for c in channels if c['coverage'] != 'missing'], ['CCTV1'])
+        status = StatusProvider(self.cfg, self.db, None)
+        self.assertEqual(status._coverage()['total'], 70)
+        self.assertEqual(status._pending_reverify_count(), 3)
+        self.assertEqual(status._data_invariant(), {
+            'active_video_profile_null': 0, 'active_video_direct_with_drm': 0})
+        self.assertEqual([r['id'] for r in health._probe_targets(('active',), 1)], [1, 2, 3])
+        verifier = Verifier(self.cfg, self.db, None)
+        self.assertEqual(verifier._select_blacklist_recheck(1), [])
+        self.assertEqual(verifier.reevaluate_drm_pool(), {'scanned': 0, 'promoted': 0})
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) AS n FROM sources')['n'], 9)
 
     def test_removed_primaries_do_not_expand_quota_or_reorder_startup_tasks(self):
         self.cfg.channels['channels'] = ['CCTV1']

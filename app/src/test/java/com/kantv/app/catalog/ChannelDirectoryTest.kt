@@ -1,7 +1,9 @@
 package com.kantv.app.catalog
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.io.File
 
 class ChannelDirectoryTest {
     @Test fun outOfRangeCctvNumbersSortLastInOriginalPositionOrder() {
@@ -57,13 +59,13 @@ class ChannelDirectoryTest {
         assertEquals("港澳台", ChannelDirectory.category("无线新闻", "无綫新闻"))
         assertEquals("港澳台", ChannelDirectory.category("無綫新聞台", null))
         assertEquals("港澳台", ChannelDirectory.category("TVB 新闻台", null))
-        assertEquals("新闻频道", ChannelDirectory.category("广东新闻", "广东荔枝网"))
-        assertEquals("体育频道", ChannelDirectory.category("广东体育", "广东荔枝网"))
-        assertEquals("国际", ChannelDirectory.category("CGTN 法语频道", "央视频"))
-        assertEquals("广东地方", ChannelDirectory.category("广东珠江", "导入"))
-        assertEquals("少儿频道", ChannelDirectory.category("卡酷少儿", "导入"))
-        assertEquals("少儿频道", ChannelDirectory.category("嘉佳卡通", "广东荔枝网"))
-        assertEquals("教育", ChannelDirectory.category("中国教育电视台 1 频道", "央视频·卫视"))
+        assertEquals("广东", ChannelDirectory.category("广东新闻", "广东荔枝网"))
+        assertEquals("广东", ChannelDirectory.category("广东体育", "广东荔枝网"))
+        assertEquals("未分类", ChannelDirectory.category("CGTN 法语频道", "央视频"))
+        assertEquals("广东", ChannelDirectory.category("广东珠江", "导入"))
+        assertEquals("未分类", ChannelDirectory.category("卡酷少儿", "导入"))
+        assertEquals("未分类", ChannelDirectory.category("嘉佳卡通", "广东荔枝网"))
+        assertEquals("未分类", ChannelDirectory.category("中国教育电视台 1 频道", "央视频·卫视"))
         assertEquals("未分类", ChannelDirectory.category("未识别频道", null))
     }
 
@@ -77,17 +79,53 @@ class ChannelDirectoryTest {
         )
     }
 
-    @Test fun financeChannelsUseViewerCategoryWithoutPlatformName() {
-        assertEquals("财经", ChannelDirectory.category("第一财经", "财经直播"))
-        assertEquals("财经", ChannelDirectory.category("东方财经", "导入"))
+    @Test fun onlyFirstFinanceBelongsToSatellite() {
+        assertEquals("卫视", ChannelDirectory.category("第一财经", "财经直播"))
+        assertEquals("未分类", ChannelDirectory.category("东方财经", "导入"))
         assertEquals("央视", ChannelDirectory.category("CCTV-2 财经", "央视频·央视"))
         assertEquals("港澳台", ChannelDirectory.category("TVB 財經頻道", "港澳台"))
     }
 
-    @Test fun categoriesExposeViewerFacingFinanceName() {
-        assertEquals(
-            listOf("央视", "卫视", "财经", "体育频道", "少儿频道", "新闻频道", "广东地方", "港澳台", "国际", "教育", "其他地方", "未分类"),
-            ChannelDirectory.categories,
-        )
+    @Test fun categoriesMatchEveryServerChannelAndDisplayName() {
+        val config = JSONObject(File("../server/config/channels.json").readText())
+        val groups = config.getJSONObject("groups")
+        val mapping = config.getJSONObject("channel_groups")
+        val displays = config.getJSONObject("epg_names")
+        val channels = config.getJSONArray("channels")
+        assertEquals(listOf("央视", "卫视", "广东", "港澳台", "未分类"), ChannelDirectory.categories)
+        assertEquals(ChannelDirectory.categories.dropLast(1).toSet(), groups.keys().asSequence().toSet())
+        assertEquals(70, channels.length())
+        val rows = (0 until channels.length()).map { index ->
+            val name = channels.getString(index)
+            val expected = mapping.getString(name)
+            val title = groups.getString(expected)
+            val display = displays.optString(name, name)
+            for (label in setOf(name, display)) {
+                assertEquals(label, expected, ChannelDirectory.category(label, null))
+                assertEquals(label, expected, ChannelDirectory.category(label, title))
+            }
+            ChannelEntity(name, index, null, display, title, null, "")
+        }
+        assertEquals(70, rows.distinctBy { it.id }.size)
+        assertEquals(listOf(20, 16, 4, 30), rows.groupingBy(ChannelDirectory::category).eachCount().values.toList())
+        assertEquals(rows, ChannelDirectory.ordered(rows.reversed()))
+    }
+
+    @Test fun importedNamesAreIndependentOfProviderGroupsAndKeepQualitySuffixTolerance() {
+        assertEquals("港澳台", ChannelDirectory.category("香港衛視", "省级卫视"))
+        assertEquals("港澳台", ChannelDirectory.category("緯來體育", "体育"))
+        assertEquals("港澳台", ChannelDirectory.category("翡翠台HD", "导入"))
+        assertEquals("卫视", ChannelDirectory.category("第一财经频道", "财经"))
+        assertEquals("卫视", ChannelDirectory.category("湖南卫视HD", "导入"))
+        assertEquals("卫视", ChannelDirectory.category("重庆卫视", "导入"))
+        assertEquals("广东", ChannelDirectory.category("广东体育高清", "导入"))
+        // 服务端精确分组标题可承接未来新增频道，而不受第三方 provider 组名误导。
+        assertEquals("港澳台", ChannelDirectory.category("未来新港台频道", "🌊港澳台"))
+        assertEquals("卫视", ChannelDirectory.category("未来新财经频道", "📶省级卫视"))
+        for (name in listOf("CGTN", "中国教育电视台", "未识别频道")) {
+            for (group in listOf(null, "广东荔枝网", "央视频·卫视", "导入")) {
+                assertEquals(name, "未分类", ChannelDirectory.category(name, group))
+            }
+        }
     }
 }

@@ -256,22 +256,20 @@ def deliverable_container(container, url):
     return container or infer_container_from_url(url)
 
 
-def _channel_scope(channels):
+def channel_scope(channels):
     """None covers all named channels. An explicit empty target set covers none."""
     scope = "channel_key IS NOT NULL AND channel_key != ''"
     if channels is None:
         return scope, ()
     params = tuple(dict.fromkeys(k for k in channels if k))
     if not params:
-        return None, ()
+        return '0', ()
     return scope + ' AND channel_key IN (' + ','.join('?' * len(params)) + ')', params
 
 
 def pending_channels(db, channels=None):
     """Only migrated active sources in the reverify scope can block publication."""
-    scope, params = _channel_scope(channels)
-    if scope is None:
-        return set()
+    scope, params = channel_scope(channels)
     return {r['channel_key'] for r in db.query(
         "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND av LIKE 'video%' "
         "AND quality_tier='pending' AND "
@@ -286,9 +284,7 @@ def migration_waiting(db, channels):
 
 def active_routes(db, channels=None, window=0):
     """Narrow rows for ranking. Filter routes before any per-channel limit."""
-    scope, params = _channel_scope(channels)
-    if scope is None:
-        return
+    scope, params = channel_scope(channels)
     samples = ''
     if window:
         samples = """, (SELECT group_concat(value) FROM (
