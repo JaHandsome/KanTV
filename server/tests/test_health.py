@@ -678,6 +678,32 @@ class TestHealth(unittest.TestCase):
             self.assertEqual(self.db.query_one(
                 'SELECT COUNT(*) AS c FROM throughput_checks WHERE source_id=?', (sid,))['c'], 1)
 
+    def test_throughput_round_mid_batch_fk_error_has_no_duplicates(self):
+        """批量写入中途触发外键错误时，先回滚批量 SAVEPOINT 再逐条隔离写入，绝不产生重复行。"""
+        sids = [self._add('http://x/fk%d.m3u8' % i, score=50 - i) for i in range(3)]
+        m = self._monitor(['http://x/fk%d.m3u8' % i for i in range(3)])
+        self.cfg.settings['health']['throughput_concurrency'] = 1
+        txns = self._count_transactions(self.db)
+
+        def probe_and_delete_middle(row):
+            # 模拟探测期间中间那条源被并发删除，从而在批量 INSERT 第 2 条时触发 FK 错误
+            if row['id'] == sids[1]:
+                self.db.execute('DELETE FROM sources WHERE id=?', (sids[1],))
+            return (1, 0.25, 4000, 1000, '')
+
+        with patch.object(m, 'probe_throughput', side_effect=probe_and_delete_middle), \
+                patch.object(m, 'apply_throughput_scores', return_value=0):
+            stats = m._run_throughput_round(1)
+        self.assertEqual(len(txns), 1)
+        self.assertEqual(stats['ok'], 2)
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) AS c FROM throughput_checks')['c'], 2)
+        self.assertEqual(self.db.query_one(
+            'SELECT COUNT(*) AS c FROM throughput_checks WHERE source_id=?', (sids[0],))['c'], 1)
+        self.assertEqual(self.db.query_one(
+            'SELECT COUNT(*) AS c FROM throughput_checks WHERE source_id=?', (sids[1],))['c'], 0)
+        self.assertEqual(self.db.query_one(
+            'SELECT COUNT(*) AS c FROM throughput_checks WHERE source_id=?', (sids[2],))['c'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

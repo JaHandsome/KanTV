@@ -354,7 +354,8 @@ class HealthMonitor(object):
             with self.db.transaction() as conn:
                 self.db.mark_non_deliverable()
                 try:
-                    conn.executemany(
+                    self._guarded(
+                        conn, conn.executemany,
                         'INSERT INTO throughput_checks(source_id, ts, seg_duration_ms, '
                         'download_ms, ratio, ok, reason) VALUES (?,?,?,?,?,?,?)', rows)
                     for _sid, ok, _ratio, _seg_ms, _dl_ms, _reason in results:
@@ -362,7 +363,7 @@ class HealthMonitor(object):
                             ok_count += 1
                         else:
                             fail_count += 1
-                except Exception:  # noqa: BLE001 - 单行外键等异常降级逐条 SAVEPOINT 写入
+                except Exception:  # noqa: BLE001 - 批量异常先回滚至 SAVEPOINT，再逐条隔离写入
                     for sid, ok, ratio, seg_ms, dl_ms, reason in results:
                         try:
                             self._guarded(
