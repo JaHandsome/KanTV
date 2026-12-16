@@ -187,6 +187,9 @@ class ChannelParser(object):
         cur = {}
         for raw in (playlist_text or '').splitlines():
             line = raw.strip()
+            if line.startswith('#EXTINF'):
+                cur = {}
+                continue
             if line.startswith('#KODIPROP'):
                 body = line.split(':', 1)[1] if ':' in line else ''
                 if '=' in body:

@@ -21,10 +21,11 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 from app import urlkey
 from app.db import delivery_profile, utcnow, iso_plus_hours
-from app.net import ipv6_disabled
+from app.net import completed_probes, ipv6_disabled, stopping
 from app.schema import COLLISION_ORPHAN_STATUS
 from app.logutil import get_logger, redact_exc
 from app.parser import ChannelParser
@@ -92,6 +93,7 @@ _MINER_HOME_PATTERN = re.compile(
 
 def parse_playlist(parser, text, path):
     """按内容/扩展名选择解析器（RepoProvider 与 RepoMinerProvider 共用）。"""
+    text = text.removeprefix('\ufeff')
     if text.lstrip().startswith('#EXTM3U') or (path or '').lower().endswith(('.m3u', '.m3u8')):
         return parser.parse_m3u(text)
     return parser.parse_txt(text)
@@ -170,6 +172,8 @@ class RepoProvider(object):
         if row['channel'] == 'jsdelivr':
             urls.append(self.net.ghproxy_url(row['repo'], row['branch'], row['path']))
         for idx, url in enumerate(urls):
+            if stopping(self.net):
+                break
             try:
                 body = self.net.fetch_retry(url, limit=limit)
                 return body.decode('utf-8', 'ignore'), url
@@ -196,16 +200,23 @@ class RepoProvider(object):
             except Exception as e:  # noqa: BLE001 - 单仓异常不杀整轮
                 return (None, None), e
 
-        if workers == 1:
-            fetched = [_fetch_one(row) for row in repos]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = [ex.submit(_fetch_one, row) for row in repos]
-                fetched = [f.result() for f in futs]
+        ex = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futs = {ex.submit(_fetch_one, row): i for i, row in enumerate(repos)
+                    if not stopping(self.net)}
+            fetched = [None] * len(repos)
+            for future in completed_probes(self.net, futs):
+                fetched[futs[future]] = future.result()
+            if stopping(self.net):
+                return out
+        finally:
+            ex.shutdown(wait=not stopping(self.net), cancel_futures=True)
 
         fetch_only = []
         fetch_ok = []
         for row, ((text, _used_url), fetch_err) in zip(repos, fetched):
+            if stopping(self.net):
+                return out
             if fetch_err is not None:
                 log.error('仓库 %s 处理异常: %s', row['repo'], redact_exc(fetch_err))
                 continue
@@ -378,11 +389,13 @@ class RepoMinerProvider(object):
         existing_repos = {repo for repo, _, _ in known}
         cands = []
         for row in rows:
+            if stopping(self.net):
+                return 0
             text = self._fetch_readme(row['repo'], row['branch'])
             cands.extend(self.extract_candidates(text, row['repo'], row['branch'], known))
         added = attempted = expanded = 0
         for repo, branch, path in dict.fromkeys(cands):
-            if attempted >= validate_n or added >= max_add:
+            if stopping(self.net) or attempted >= validate_n or added >= max_add:
                 break
             if not branch:   # 主页候选：已在表则跳过；否则展开为文件候选再校验
                 if repo in existing_repos or repo in cooldown or expanded >= validate_n:
@@ -502,7 +515,7 @@ class UrlListProvider(object):
                 rec['encryption'] = ENC_CENC
                 rec['keyformat'] = CLEARKEY_KEYFORMAT
                 keys = obj.get('keys') or []
-                if keys and isinstance(keys[0], dict):
+                if isinstance(keys, list) and keys and isinstance(keys[0], dict):
                     kid = ChannelParser.kid_hex(keys[0].get('kid'))
                     if kid:
                         rec['kid'] = kid
@@ -530,6 +543,8 @@ class UrlListProvider(object):
     def collect(self, scheduled_only=False):
         out = []
         for item in self._lists():
+            if stopping(self.net):
+                break
             if not item.get('enabled', False):
                 continue        # ★ enabled=false -> 零网络调用（探针就绪前不入库）
             if scheduled_only and self._refresh_interval(item) is None:
@@ -540,10 +555,13 @@ class UrlListProvider(object):
             if text is None:
                 self._note_failed(item)
                 continue
-            # 只有拿到正文才开始计周期；失败走独立有界指数退避，既不冻住整个 refresh_minutes
-            # 也不导致调度器每秒空转。
+            try:
+                entries = self._entries(item, text.removeprefix('\ufeff'))
+            except Exception as exc:  # 单条清单解析失败与抓取失败共用退避
+                self._note_failed(item)
+                log.error('URL 清单解析失败 %s: %s', item.get('id'), redact_exc(exc))
+                continue
             self._note_fetched(item)
-            entries = self._entries(item, text)
             if entries:
                 out.append(('urllist:%s' % (item.get('id') or ''), entries))
                 log.info('URL 清单 %s: 解析 %d 条', item.get('id'), len(entries))
@@ -572,7 +590,7 @@ class UrlListProvider(object):
         return False
 
     def _note_fetched(self, item):
-        """成功拿到清单正文后才记下刷新时刻并清除失败退避。"""
+        """成功解析清单后才记下刷新时刻并清除失败退避。"""
         key = self._list_key(item)
         _URL_LIST_FAILURES.pop(key, None)
         if self._refresh_interval(item) is None:
@@ -594,6 +612,8 @@ class UrlListProvider(object):
         now = time.monotonic()
         waits = []
         for item in self._lists():
+            if stopping(self.net):
+                break
             if not item.get('enabled', False) or not item.get('url'):
                 continue
             interval = self._refresh_interval(item)
@@ -628,16 +648,19 @@ class SourceDiscovery(object):
     # ---------- 规则 ----------
     def apply_rules(self, url):
         """死源规则判定：返回 (blocked, flaky)。"""
-        host = urlkey.host(url).lower()
+        try:
+            host = urlsplit(url).hostname or ''
+        except ValueError:
+            return True, False
         rules = self.cfg.rules
         for pfx in rules.get('blacklist_host_prefixes') or []:
-            if host.startswith(pfx):
+            if host.startswith(pfx.lower()):
                 return True, False
         for dom in rules.get('blacklist_domains') or []:
-            if dom in host:
+            if dom.lower() in host:
                 return True, False
         for dom in rules.get('flaky_domains') or []:
-            if dom in host:
+            if dom.lower() in host:
                 return False, True
         return False, False
 
@@ -994,6 +1017,8 @@ class SourceDiscovery(object):
         stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
         for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect(
                 scheduled_only=scheduled_only):
+            if stopping(self.net):
+                break
             try:
                 n, d, b = self.ingest(entries, origin)
                 stats['discovered'] += len(entries)
@@ -1024,6 +1049,8 @@ class SourceDiscovery(object):
         if seed_stats['changed']:
             stats['changed'] = True
 
+        if stopping(self.net):
+            return stats
         # 挖矿通道（先于仓库拉取：新入库仓库下轮才参与，本轮只扩 repos 表）
         try:
             added = RepoMinerProvider(self.cfg, self.db, self.net, self.parser).collect()
@@ -1032,8 +1059,12 @@ class SourceDiscovery(object):
         except Exception as e:  # noqa: BLE001 - 挖矿异常不影响仓库通道
             log.error('挖矿通道异常: %s', redact_exc(e))
 
+        if stopping(self.net):
+            return stats
         # 仓库通道
         for origin, entries in RepoProvider(self.cfg, self.db, self.net, self.parser).collect():
+            if stopping(self.net):
+                break
             try:
                 n, d, b = self.ingest(entries, origin)
                 stats['discovered'] += len(entries)
@@ -1046,6 +1077,8 @@ class SourceDiscovery(object):
             except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
                 log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
 
+        if stopping(self.net):
+            return stats
         # 任意 URL 清单通道（HK MPD 路线；enabled 默认 false -> 零网络调用）
         try:
             ul_stats = self._ingest_url_lists(scheduled_only=False)

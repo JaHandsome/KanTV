@@ -136,6 +136,43 @@ def _dash_net(mpd=MPD_DYN):
 
 # --------------------------- probe_dash 纯判定 ---------------------------
 class TestProbeDash(unittest.TestCase):
+    def test_protected_audio_requires_matching_kid_and_scheme(self):
+        marker = '<Representation id="audio=128000"'
+        for kid, scheme, ok in ((GOOD_KID_UUID, 'cenc', True), (BAD_KID_HEX, 'cenc', False),
+                                ('', 'cenc', False), (GOOD_KID_UUID, 'cbcs', False)):
+            protection = ('<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" '
+                          f'value="{scheme}" cenc:default_KID="{kid}"/>')
+            with self.subTest(kid=kid, scheme=scheme):
+                net = _dash_net(MPD_DYN.replace(marker, protection + marker))
+                result = probe_dash(net, 'http://x/v.mpd', None, expect_drm='clearkey',
+                                    expect_kid=GOOD_KID_HEX)
+                self.assertEqual(result['alive'], ok)
+                if not ok:
+                    self.assertEqual(net.requested, ['http://x/v.mpd'])
+                    self.assertIn(result['verdict_reason'], ('kid_mismatch', 'no_kid'))
+
+    def test_period_accepts_zero_calendar_components_only(self):
+        from app.manifests import _period_seconds
+        for stamp in ('P0Y0M0DT0H0M1.5S', 'P0MT1.5S', 'P0YT1.5S'):
+            self.assertEqual(_period_seconds(stamp), 1.5)
+        for stamp in ('P1YT1S', 'P1MT1S'):
+            with self.assertRaises(ValueError):
+                _period_seconds(stamp)
+
+    def test_http_exception_on_first_segment_allows_next_adjacent_pair(self):
+        import http.client
+        from unittest.mock import patch
+        sample = V._sample
+
+        def first_incomplete(net, uri, *args):
+            if 'seg-1.' in uri:
+                raise http.client.IncompleteRead(b'')
+            return sample(net, uri, *args)
+
+        with patch.object(V, '_sample', first_incomplete):
+            result = probe_dash(_dash_net(), 'http://x/v.mpd', None, expect_drm='clearkey')
+        self.assertEqual(result['sample_count'], 2)
+
     def test_static_is_abnormal(self):
         r = probe_dash(_dash_net(MPD_STATIC), 'http://x/v.mpd', None)
         self.assertFalse(r['alive'])

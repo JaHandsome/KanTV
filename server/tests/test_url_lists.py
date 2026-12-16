@@ -118,6 +118,12 @@ class TestParseKodiprop(unittest.TestCase):
         # 上一条完好
         self.assertIsNotNone(p[URL_J_1]['license_key_obj'])
 
+    def test_extinf_discards_properties_of_a_missing_or_commented_url(self):
+        for skipped in ('', '#http://h/skipped.mpd'):
+            text = ('#EXTINF:-1,A\n#KODIPROP:inputstream.adaptive.license_key={}\n'
+                    + skipped + '\n#EXTINF:-1,B\nhttp://h/next.mpd')
+            self.assertEqual(ChannelParser.parse_kodiprop(text), {})
+
     def test_bad_json_no_raise(self):
         text = ('#EXTM3U\n#EXTINF:-1,x\n'
                 '#KODIPROP:inputstream.adaptive.license_key={oops\nhttp://h/x.mpd\n')
@@ -165,6 +171,23 @@ class TestUrlListProvider(unittest.TestCase):
         self._lists([{'id': 'x', 'url': 'http://list/x.m3u', 'enabled': False}])
         self.assertEqual(UrlListProvider(self.cfg, net).collect(), [])
         self.assertEqual(net.calls, [])
+
+    def test_invalid_key_collection_does_not_stop_subsequent_entries(self):
+        text = FAKE_M3U.replace(LICENSE_J, '{"keys":{"bad":1}}')
+        entries = UrlListProvider(self.cfg, None)._entries({}, text)
+        by_url = {e['url']: e for e in entries}
+        self.assertNotIn('kid', by_url[URL_J_1])
+        self.assertIn(URL_C, by_url)
+
+    def test_parse_failure_uses_backoff_and_does_not_advance_success_time(self):
+        from app import discovery
+        self._lists([dict(id=k, enabled=True, url='http://list/'+k, refresh_minutes=60)
+                     for k in ('bad', 'good')])
+        provider = UrlListProvider(self.cfg, _StubNet(FAKE_M3U.encode()))
+        with mock.patch.object(provider, '_entries', side_effect=[ValueError(), [{'name': 'ok'}]]):
+            self.assertEqual(provider.collect(), [('urllist:good', [{'name': 'ok'}])])
+        self.assertEqual(set(discovery._URL_LIST_LAST_FETCH), {'good'})
+        self.assertEqual(set(discovery._URL_LIST_FAILURES), {'bad'})
 
     def test_enabled_maps_drm_fields(self):
         net = _StubNet(FAKE_M3U.encode())

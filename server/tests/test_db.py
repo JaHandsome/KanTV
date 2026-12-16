@@ -81,6 +81,36 @@ class TestDb(unittest.TestCase):
             self.assertFalse(db.conn.in_transaction)
             self.assertEqual(reader.get_meta('batch'), None if rollback else 'done')
 
+    def test_partial_legacy_columns_resume_under_one_write_lock(self):
+        from app import schema
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        for statement in [*schema.DDL_V1, schema.DDL_V2[0], schema.DDL_V3[0],
+                          schema.DDL_V3[5], schema.DDL_V6[0]]:
+            db.execute(statement)
+        sql = []
+        db.conn.set_trace_callback(sql.append)
+        db.migrate()
+        self.assertEqual(sql[0], 'BEGIN IMMEDIATE')
+        self.assertEqual(sql.count('COMMIT'), 1)
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
+        self.assertTrue(schema._column_exists(db.conn, 'sources', 'verdict_reason'))
+
+    def test_interrupted_migration_rolls_back_all_versions_and_can_retry(self):
+        from unittest.mock import patch
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        with patch('app.schema._apply_ddl_v9', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                db.migrate()
+        self.assertFalse(db.conn.in_transaction)
+        self.assertFalse(db.query("SELECT name FROM sqlite_master WHERE type='table'"))
+        other = Database(self.path)
+        self.addCleanup(other.close)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda d: d.migrate(), [db, other]))
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
+
     def test_migrate_rejects_future_schema(self):
         db = self._db()
         self.addCleanup(db.close)

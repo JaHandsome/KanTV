@@ -1453,6 +1453,85 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
         self.db.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
+    def test_numeric_boundary_and_legacy_summary_are_strict_json(self):
+        for value in (True, False, 1 << 63, -(1 << 63) - 1, 10**400,
+                      float('inf'), float('-inf'), float('nan'), 'NaN', 'Infinity'):
+            self.assertIsNone(Hub._as_float(value))
+            self.assertIsNone(Hub._as_int(value))
+        self.assertIsNone(Hub._as_float(str(1 << 63)))
+        for value in ((1 << 63) - 1, -(1 << 63)):
+            self.assertEqual(Hub._as_int(value), value)
+        for bad in (b'NaN', b'Infinity', b'-Infinity'):
+            status, _, _ = self.hub.feedback_response('Bearer ' + TOKEN,
+                                                       b'{"results":[{"stalls":' + bad + b'}]}')
+            self.assertEqual(status, 400)
+        self.assertFalse(self.db.query('SELECT id FROM playback_reports'))
+        with self.assertRaises(ValueError):
+            Hub.encode({'invalid': float('inf')})
+        self.hub.record_feedback({'results': [dict(channel_id='TVB翡翠台', url_key=self.uk,
+                                                   stalls=1 << 63, play_seconds=True)]})
+        row = self.db.query_one('SELECT stalls,play_seconds FROM playback_reports')
+        self.assertEqual(row, dict(stalls=None, play_seconds=None))
+        self.db.execute('UPDATE playback_reports SET active_seconds=?,freeze_seconds=?,'
+                        'freeze_longest_seconds=?,freeze_segments=?,freeze_long_segments=?',
+                        (float('inf'),) * 5)
+        summary = self.hub.feedback_summary()
+        self.assertIsNone(summary['channels'][0]['routes'][0]['freeze']['longest_seconds'])
+        self.assertEqual(json.loads(Hub.encode(summary)), summary)
+        self.db.execute("INSERT INTO playback_reports(reported_at,outcome,channel_id,url_key,"
+                        "active_seconds,freeze_seconds,freeze_longest_seconds) VALUES (?,?,?,?,20,7,7)",
+                        (utcnow(), 'ok', 'TVB翡翠台', self.uk))
+        valid = self.hub.feedback_summary()['channels'][0]['routes'][0]['freeze']
+        self.assertEqual((valid['active_seconds'], valid['freeze_seconds'], valid['longest_seconds']),
+                         (20, 7, 7))
+
+    def test_non_string_token_never_authorizes(self):
+        for value in (True, 42):
+            self.cfg.settings['hub']['feedback_token'] = value
+            self.assertEqual(self.hub.token(), '')
+            self.assertFalse(self.hub.feedback_authorized('Bearer ' + str(value)))
+
+    def test_display_then_converted_lookup_and_explicit_alias_priority(self):
+        self.cfg.channels.update(channels=['新闻台', '其他'], t2s_map={'聞': '闻', '臺': '台'},
+                                 epg_names={'新闻台': '新闻频道', '其他': '冲突'},
+                                 aliases={'冲突': '新闻台'})
+        self.assertEqual(self.hub.alias_table()['新闻频道'], '新闻台')
+        for name in ('新闻频道', '新聞臺', '新聞频道', '冲突'):
+            self.assertEqual(self.hub.resolve_channel_id(name), '新闻台')
+        result = self.hub.record_feedback({'results': [{'channel_id': n} for n in
+                                                      ('新闻频道', '新聞臺', '新聞频道', '冲突')]})
+        self.assertEqual(result['unknown_channel'], 0)
+        self.assertEqual(self.hub.feedback_summary()['unknown_channel_ids'], {})
+        self.assertEqual(self.db.query('SELECT DISTINCT channel_id FROM playback_reports'),
+                         [{'channel_id': '新闻台'}])
+
+    def test_inactive_or_older_feedback_cannot_invalidate_recovery(self):
+        verified = '2026-12-16T04:00:00Z'
+        event = dict(channel_id='TVB翡翠台', url_key=self.uk, outcome='fail')
+        for status in ('blacklisted', 'dead', 'candidate', 'flaky', 'active'):
+            self.db.execute('UPDATE sources SET status=?,media_verified_at=?', (status, verified))
+            observed = ('2026-12-16T11:59:59.999+08:00' if status == 'active'
+                        else '2026-12-16T04:00:01Z')
+            result = self.hub.record_feedback({'results': [dict(event, observed_at=observed)]})
+            self.assertEqual(result['unknown_url_key'], 0)
+            self.assertEqual(self.reverify_calls, [])
+            self.assertEqual(self.db.query_one('SELECT media_verified_at FROM sources')
+                             ['media_verified_at'], verified)
+        from app.builder import OutputBuilder
+        builder = OutputBuilder(self.cfg, self.db)
+        builder.build()
+        before = self.hub.subscription_response('hls-ts')[1]
+        self.hub.record_feedback({'results': [
+            dict(event, observed_at='2026-12-16T12:00:00+08:00'),
+            dict(event, observed_at='2026-12-16T03:59:59Z')]})
+        self.assertEqual(self.reverify_calls, [1])
+        self.assertIsNone(self.db.query_one('SELECT media_verified_at FROM sources')['media_verified_at'])
+        code, headers, _ = self.hub.subscription_response('hls-ts', if_none_match=before['ETag'])
+        self.assertEqual(code, 200)
+        self.assertGreater(int(headers['X-Hub-Seq']), int(before['X-Hub-Seq']))
+        self.assertFalse(builder.build()['changed'])
+        self.assertEqual(self.hub.subscription_response('hls-ts', if_none_match=headers['ETag'])[0], 304)
+
     def test_caps_flood_parsed_and_logged_once_outside_lock_even_on_reload(self):
         caps = ('https://media.example.invalid/?token=hidden,\r\nhidden\x00,'
                 + 'x' * 4096 + ',' + 'z,' * 29000 + ',a,b,c,d,e,f,g,h,i,HLS-TS')

@@ -18,6 +18,7 @@ import time
 from collections import Counter
 
 from app import __version__
+from app.config import schedule_seconds
 from app.db import iso_plus_hours, utcnow
 from app.delivery import active_routes, migration_waiting
 from app.logutil import get_logger
@@ -165,18 +166,8 @@ class StatusProvider(object):
 
     def _max_tick_age(self):
         """心跳判活上限：5 x probe 周期（僵尸模式检测阈值，与 analysis #9 一致）。"""
-        if self.scheduler is not None:
-            try:
-                with self.cfg.lock:
-                    return float(self.scheduler._period('probe')) * 5.0
-            except Exception:  # noqa: BLE001 - 周期计算异常回退配置/默认值
-                pass
-        try:
-            with self.cfg.lock:
-                minutes = float(self.cfg.settings['schedule']['probe_minutes'])
-        except (KeyError, TypeError, ValueError):
-            minutes = 60.0
-        return minutes * 60.0 * 5.0
+        with self.cfg.lock:
+            return schedule_seconds(self.cfg.settings, 'probe_minutes', 60.0 * 5)
 
     def _scheduler_view(self):
         age = self._tick_age()

@@ -13,6 +13,41 @@ class PublicTreeTests(unittest.TestCase):
         self.assertIn((1, 'secret-format'), violations('app/config.txt', b'gh' + b'p_' + b'x' * 30))
         self.assertIn((1, 'private-deployment-address'), violations('app/config.txt', b'192.168.77.4'))
 
+    def test_case_insensitive_files_and_cgnat_boundaries(self):
+        for name in ('LOCAL.PROPERTIES', 'dir/Settings.JSON', 'dir/.ENV.Dev', 'app.APK'):
+            self.assertIn((0, 'private-file'), violations(name, b''))
+        for octet in (63, 64, 99, 100, 119, 120, 127, 128):
+            address = f'100.{octet}.12.34'.encode()
+            self.assertEqual(bool(violations('readme', address)), 64 <= octet <= 127)
+        network = b"ipaddress.ip_network('100.64.0.0/10')"
+        self.assertFalse(violations('server/app/net.py', network))
+        self.assertTrue(violations('server/app/net.py', network + b' 100.64.0.1'))
+        self.assertTrue(violations('other.py', network))
+
+    def test_text_with_bad_bytes_is_still_scanned_and_archives_are_identified(self):
+        for data in (b'\x00', b'\xff'):
+            bad = data + b'\n' + b'gh' + b'p_' + b'x'*30
+            self.assertIn((2, 'secret-format'), violations('notes.txt', bad))
+            self.assertIn((2, 'secret-format'), violations('fake.jar', bad))
+            self.assertEqual([], violations('real.jar', b'PK\x03\x04' + bad))
+
+    def test_broken_symlink_is_checked_as_link_text_in_both_modes(self):
+        import contextlib
+        import io
+        from check_public_tree import main
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            (root / 'link').symlink_to('/' + 'Users/example/missing')
+            (root / 'relative').symlink_to('missing/Local.Properties')
+            subprocess.run(['git', 'add', 'link', 'relative'], cwd=root, check=True)
+            for options in ([], ['--staged']):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(1, main(['--root', directory, *options]))
+                self.assertIn('link:1: personal-path', out.getvalue())
+                self.assertIn('relative:0: private-link-target', out.getvalue())
+                self.assertNotIn('missing', out.getvalue())
+
     def test_force_added_ignored_private_file_cannot_bypass_commit_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

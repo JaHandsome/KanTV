@@ -280,6 +280,7 @@ def active_routes(db, channels=None, window=0):
         samples = """, (SELECT group_concat(value) FROM (
             SELECT CASE WHEN ok=0 THEN %f ELSE ratio END AS value
             FROM throughput_checks t WHERE t.source_id=s.id
+              AND (s.media_verified_at IS NULL OR t.ts >= s.media_verified_at)
             ORDER BY ts DESC, id DESC LIMIT %d)) AS samples""" % (THROUGHPUT_FAIL_RATIO, max(1, int(window)))
     rows = db.query("""
         SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,

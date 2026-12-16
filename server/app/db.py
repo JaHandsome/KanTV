@@ -138,7 +138,8 @@ class Database(object):
         """
         if not isinstance(settings, dict):
             settings = DEFAULT_SETTINGS
-        with self._lock:
+        # 跨连接先拿写锁再读版本。transaction 在 BaseException 时统一回滚。
+        with self.transaction():
             self.conn.execute(
                 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             row = self.conn.execute(
@@ -153,8 +154,7 @@ class Database(object):
                        4: schema.DDL_V4, 6: schema.DDL_V6, 7: schema.DDL_V7,
                        8: schema.DDL_V8, 10: schema.DDL_V10, 12: schema.DDL_V12}
             for version in range(current + 1, schema.SCHEMA_VERSION + 1):
-                for stmt in ddl_map.get(version, []):
-                    self.conn.execute(stmt)
+                schema.apply_ddl(self.conn, ddl_map.get(version, ()))
                 if version == 5:
                     schema._apply_ddl_v5(self.conn)   # ADD COLUMN 逐列守卫，防重跑卡死
                 if version == 9:
@@ -169,8 +169,7 @@ class Database(object):
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                     (str(version),))
-                self.conn.commit()
-                log.info('schema 迁移到 v%d', version)
+        log.info('schema 迁移到 v%d', schema.SCHEMA_VERSION)
 
     # ---------- 读写 ----------
     def _rollback_quiet(self):

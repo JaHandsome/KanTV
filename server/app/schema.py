@@ -405,6 +405,16 @@ def _column_exists(conn, table, column):
     return any(r[1] == column for r in conn.execute('PRAGMA table_info(%s)' % table))
 
 
+def apply_ddl(conn, statements):
+    """v2/v3/v6 可能已有部分列。只跳过已存在的列，索引和回填仍执行。"""
+    for stmt in statements:
+        if stmt.startswith('ALTER TABLE sources ADD COLUMN '):
+            column = stmt.split()[5]
+            if _column_exists(conn, 'sources', column):
+                continue
+        conn.execute(stmt)
+
+
 def _apply_ddl_v5(conn):
     """执行 DDL_V5（幂等可重入）：ADD COLUMN 逐列判存在；索引一律 IF NOT EXISTS。"""
     for col, stmt in _V5_ADD_COLUMNS:

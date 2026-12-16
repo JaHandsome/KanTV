@@ -415,6 +415,17 @@ class TestHandlerWithoutSocket(unittest.TestCase):
         handler.close_connection = False
         return handler
 
+    def test_invalid_absolute_target_returns_400_and_is_safe_to_log(self):
+        for method in ('GET', 'HEAD', 'POST'):
+            handler = self.handler()
+            handler.path = 'http://[/foo?token=hidden'
+            handler.address_string = lambda: 'test'
+            getattr(handler, 'do_' + method)()
+            self.assertEqual(handler._send.call_args.args[0], 400)
+            with self.assertLogs('http') as captured:
+                handler.log_message('"%s %s HTTP/1.1"', method, handler.path)
+            self.assertNotIn('hidden', str(captured.output))
+
     def test_get_timeout_closes_without_500(self):
         handler = self.handler()
         handler.path = '/healthz'

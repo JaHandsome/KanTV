@@ -179,6 +179,13 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
                 raise TimeoutError('HTTP handlers did not drain after socket shutdown')
 
 
+def _parse_target(path):
+    try:
+        return urlparse(path or '/')
+    except ValueError:
+        return None
+
+
 def _make_handler(output_dir, status_provider=None, hub_provider=None):
     class Handler(BaseHTTPRequestHandler):
         """只读静态文件 + 状态端点 + 枢纽三端点 handler。"""
@@ -218,7 +225,11 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
         # ---------- 路由 ----------
         def do_GET(self):
             try:
-                parsed = urlparse(self.path or '/')
+                parsed = _parse_target(self.path)
+                if parsed is None:
+                    self.close_connection = True
+                    self._send(400, 'text/plain; charset=utf-8', b'bad request')
+                    return
                 path = parsed.path or '/'
                 if self._hub is not None and path in (HUB_SUBSCRIPTION, HUB_SUMMARY,
                                                       HUB_VECTORS):
@@ -284,7 +295,11 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
         def do_POST(self):
             """唯一的写端点：枢纽回流（契约 §4）。其余路径 404（不引入新写面）。"""
             try:
-                parsed = urlparse(self.path or '/')
+                parsed = _parse_target(self.path)
+                if parsed is None:
+                    self.close_connection = True
+                    self._send(400, 'text/plain; charset=utf-8', b'bad request')
+                    return
                 path = parsed.path or '/'
                 if self._hub is None or path != HUB_FEEDBACK:
                     self._send(404, 'text/plain; charset=utf-8', b'not found')
@@ -435,7 +450,8 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
 
         def log_message(self, fmt, *args):
             msg = redact_access_message(fmt % args)
-            path = urlparse(getattr(self, 'path', '') or '/').path
+            parsed = _parse_target(getattr(self, 'path', ''))
+            path = parsed.path if parsed else ''
             if path == '/healthz' and getattr(self, '_log_status', None) == 200:
                 log.debug('%s - %s', self.address_string(), msg)
             else:

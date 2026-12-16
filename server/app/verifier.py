@@ -1,14 +1,15 @@
 """Candidate and in-service media verification with bounded sampling."""
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 from app import bitstream, urlkey
 from app.bitstream import parse_ts, quality_label_for
@@ -20,7 +21,8 @@ from app.db import delivery_profile, iso_plus_hours, utcnow
 from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             is_transport_reason, throughput_factor, throughput_window_factor)
 from app.logutil import get_logger, redact_exc
-from app.net import NetClient, NetBodyLimitError, ipv6_disabled, retryable_status
+from app.net import (NetClient, NetBodyLimitError, completed_probes, ipv6_disabled,
+                     retryable_status, stopping)
 from app.parser import ChannelParser
 
 log = get_logger('verifier')
@@ -564,6 +566,7 @@ def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
                                     max_bytes=aes.get('max_bytes'))
         except (ValueError, KeyError, TypeError) as e:  # noqa: BLE001
             return 'aes-undecryptable:%s' % (e,)
+    data = data.removeprefix(b'\xef\xbb\xbf')
     if len(data) < 1000:
         if data.startswith(b'#EXTM3U'):
             if depth >= 4:
@@ -710,6 +713,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
         _st, pl, _ct, final = _fetch_ex(net, req_url, ua, limit)
     except Exception as e:  # noqa: BLE001
         return _fail_result(e)
+    pl = pl.removeprefix(b'\xef\xbb\xbf')
     if not pl.startswith(b'#EXTM3U'):
         return {'alive': False, 'why': '非m3u8'}
     # ★ base 必须用【最终 URL】（302 落点）：否则带会话/签名的重定向源分片全部 403。
@@ -736,6 +740,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             _st, pl, _ct, final = _fetch_ex(net, nxt, ua, limit)
         except Exception as e:  # noqa: BLE001
             return _fail_result(e, '变体:')
+        pl = pl.removeprefix(b'\xef\xbb\xbf')
         if not pl.startswith(b'#EXTM3U'):
             return {'alive': False, 'why': '变体非m3u8'}
         # 每级跟随都更新 base 到该级的最终 URL（多级 master 同样可能 302）
@@ -817,6 +822,7 @@ def _strongest_hls_facts(facts):
 
 def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     settings = _settings_from_net(net)
+    pl = pl.removeprefix(b'\xef\xbb\xbf')
     if not pl.startswith(b'#EXTM3U') or b'#EXT-X-STREAM-INF' in pl:
         return {'alive': False, 'why': '非媒体清单'}
     if b'#EXT-X-ENDLIST' in pl:
@@ -981,10 +987,10 @@ def _dash_tracks(root, final, expect_drm, expect_kid):
         return None, None, dict(alive=False, verdict_reason='invalid_mpd')
     if not video:
         return None, None, dict(alive=False, verdict_reason='audio_only', container='dash', type='DASH')
-    return video, audio, _dash_facts(video, expect_drm, expect_kid)
+    return video, audio, _dash_facts(video, expect_drm, expect_kid, audio)
 
 
-def _dash_facts(video, expect_drm, expect_kid):
+def _dash_facts(video, expect_drm, expect_kid, audio=None):
     adapt = video['adapt']
 
     # Only the chosen representation and its adaptation set may supply DRM facts.
@@ -1032,6 +1038,20 @@ def _dash_facts(video, expect_drm, expect_kid):
         else:
             drm, kf = 'cenc-unknown', ''
 
+    if audio:
+        # 明文音轨无需密钥。受保护音轨也必须能用同一份内联密钥解密。
+        protections = (audio['adapt'].findall('{*}ContentProtection')
+                       + audio['rep'].findall('{*}ContentProtection'))
+        if protections:
+            audio_kids = {ChannelParser.kid_hex(raw) for cp in protections
+                          if (raw := _attr_local(cp, 'default_KID'))}
+            audio_enc = {(_attr_local(cp, 'value') or 'cenc').lower() for cp in protections
+                         if 'mp4protection' in (_attr_local(cp, 'schemeIdUri') or '').lower()}
+            if not audio_kids or not kid or audio_kids != {kid} or (audio_enc and audio_enc != {enc_value}):
+                return dict(alive=False, container='dash', type='DASH', encryption=enc_value,
+                            kid=kid, verdict_reason='kid_mismatch' if audio_kids else 'no_kid',
+                            why='音轨保护信息与视频不一致')
+
     return dict(alive=True, container='dash', type='DASH', encryption=enc_value,
                 drm=drm, keyformat=kf, kid=kid, key_present=bool(drm == 'clearkey' and kid),
                 declared_width=video['width'], declared_height=video['height'],
@@ -1065,7 +1085,7 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings):
             for idx, (uri, ms) in enumerate(segments if kind == 'video' else segments[-1:]):
                 try:
                     data, elapsed, first, landed = _sample(net, uri, ua, size, deadline)
-                except (OSError, ValueError):
+                except (OSError, ValueError, http.client.HTTPException):
                     if kind == 'audio':
                         raise
                     continue
@@ -1743,13 +1763,16 @@ class Verifier(object):
 
     def _rule_blocked(self, url):
         """现行死源规则判定（与 discovery.apply_rules 同一语义：host 前缀/域名子串）。"""
-        host = urlkey.host(url).lower()
+        try:
+            host = urlsplit(url).hostname or ''
+        except ValueError:
+            return True
         rules = self.cfg.rules
         for pfx in rules.get('blacklist_host_prefixes') or []:
-            if host.startswith(pfx):
+            if host.startswith(pfx.lower()):
                 return True
         for dom in rules.get('blacklist_domains') or []:
-            if dom in host:
+            if dom.lower() in host:
                 return True
         return False
 
@@ -1814,7 +1837,7 @@ class Verifier(object):
             if result.get('alive'):
                 return False
             reason = result.get('verdict_reason') or result.get('why')
-            if reason == 'init_undetermined' and result.get('code') is None:
+            if reason in ('init_undetermined', 'key_unreachable') and result.get('code') is None:
                 reason = result.get('why')
             if not is_transport_reason(reason):
                 return False
@@ -1875,7 +1898,7 @@ class Verifier(object):
 
         def work(row):
             t0 = time.monotonic()
-            if t0 >= deadline:
+            if stopping(self.net) or t0 >= deadline:
                 return None
             # DRM 期望值取自已入库的清单。worker 只探测，超时后不能自行落库。
             try:
@@ -1898,7 +1921,7 @@ class Verifier(object):
         try:
             futs = [ex.submit(work, row) for row in batch]
             remaining = max(0.0, deadline - time.monotonic())
-            for f in as_completed(futs, timeout=remaining):
+            for f in completed_probes(self.net, futs, timeout=remaining):
                 try:
                     result = f.result()
                     if result is None:
@@ -1914,7 +1937,9 @@ class Verifier(object):
             stats['timeout'] = True
         finally:
             # DNS 等阻塞操作不能强杀。到期取消排队任务，不在调度线程等迟到结果。
-            ex.shutdown(wait=not stats['timeout'], cancel_futures=True)
+            ex.shutdown(wait=not stats['timeout'] and not stopping(self.net), cancel_futures=True)
+        if stopping(self.net):
+            return stats
 
         # 熔断门禁：仅"计划结果全部正常收齐且未超时"才允许判定，避免用超时前的
         # 部分样本错误代表整批；判定为真时本轮零落库。
@@ -1946,8 +1971,8 @@ class Verifier(object):
                         stats['demoted'] += 1
                     if flags.get('media_cleared'):
                         media_cleared = True
-                stats['changed'] = bool(stats['ok'] or stats['demoted'])
-                if not stats['changed'] and not media_cleared:
+                stats['changed'] = bool(stats['ok'] or stats['demoted'] or media_cleared)
+                if not stats['changed']:
                     self.db.mark_non_deliverable()
         log.info('验证轮完成: %s', stats)
         return stats

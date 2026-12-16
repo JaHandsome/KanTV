@@ -74,6 +74,15 @@ class TestRedactUrl(unittest.TestCase):
         self.assertEqual(safe, '"GET /live.m3u HTTP/1.1" 200 -')
         self.assertNotIn(SECRET, safe)
 
+    def test_embedded_quotes_do_not_split_urls_or_queries(self):
+        for quote in ("'", '"'):
+            url = f'https://cdn.example/a{quote}b?x={quote}{SECRET}#tail'
+            self.assertEqual(redact_text('failed ' + url + ' again'),
+                             f'failed https://cdn.example/a{quote}b again')
+            self.assertNotIn(SECRET, redact_exc(ValueError(url)))
+            self.assertNotIn(SECRET, redact_access_message(f'"GET {url} HTTP/1.1" 200 -'))
+            self.assertNotIn(SECRET, redact_access_message(f'Bad syntax ({url!r})'))
+
     def test_quoted_caps_cannot_escape_query_redaction(self):
         for quote in ("'", '"'):
             message = '"GET /api/hub/v1/subscription?caps=x,' + quote + SECRET + ' HTTP/1.1" 200 -'

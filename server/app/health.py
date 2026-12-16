@@ -3,7 +3,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 
 from app.config import DEFAULT_SETTINGS, throughput_max_bytes
@@ -12,7 +12,7 @@ from app.delivery import active_routes, media3_deliverable_route, pending_channe
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.urlkey import host
 from app.logutil import get_logger, redact_exc
-from app.net import NetBodyLimitError, NetClient
+from app.net import NetBodyLimitError, NetClient, completed_probes, stopping
 from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_window,
                             is_transport_reason, throughput_window_factor)
 
@@ -40,6 +40,7 @@ class HealthMonitor(object):
         self.cfg = cfg
         self.db = db
         self.net = net
+        self._throughput_round = 0
 
     # ---------- 探活 ----------
     def probe_alive(self, url, ua=None):
@@ -57,12 +58,12 @@ class HealthMonitor(object):
         t0 = time.monotonic()
         try:
             st, data, ct, cur = _fetch_playlist(self.net, url, ua, limit)
-            if data.startswith(b'#EXTM3U'):
+            if data.removeprefix(b'\xef\xbb\xbf').startswith(b'#EXTM3U'):
                 for depth in range(4):
                     if len(data) >= limit and limit < 393216:
                         st, data, ct, cur = _fetch_playlist(self.net, cur, ua)
                         limit = 393216
-                    text = data.decode('utf-8', 'ignore')
+                    text = data.decode('utf-8-sig', 'ignore')
                     if not text.startswith('#EXTM3U') or '#EXT-X-ENDLIST' in text:
                         return False, int((time.monotonic() - t0) * 1000), '非直播'
                     if '#EXT-X-STREAM-INF' not in text:
@@ -117,9 +118,12 @@ class HealthMonitor(object):
             self._apply_check(conn, source, alive, latency_ms, reason)
 
     def _apply_check(self, conn, source, alive, latency_ms, reason):
-        """在调用方事务内写入单源探活结果。streak 取本轮读到的行，不回读库。"""
+        """在调用方事务内复核手动下线标记，streak 取探活快照。"""
         now = utcnow()
         sid = source['id']
+        if conn.execute("SELECT 1 FROM sources WHERE id=? AND status='blacklisted' "
+                        "AND verdict_reason LIKE 'manual-offline:%'", (sid,)).fetchone():
+            return False
         h = self.cfg.settings['health']
         flaky_at = int(h.get('flaky_fail_streak', 2))
         dead_at = int(h.get('dead_fail_streak', 3))
@@ -250,6 +254,7 @@ class HealthMonitor(object):
                         return 0, None, None, None, 'master无变体'
                     variant = NetClient.enc(urljoin(cur, selected['uri']))
                     _, pl, _, cur = _fetch_playlist(self.net, variant, ua)
+                pl = pl.removeprefix(b'\xef\xbb\xbf')
                 if not pl.startswith(b'#EXTM3U') or b'#EXT-X-ENDLIST' in pl or b'#EXT-X-STREAM-INF' in pl:
                     return 0, None, None, None, '非直播'
                 extinf_ms, target_ms, uris = parse_media_playlist(pl.decode('utf-8', 'ignore'))
@@ -301,7 +306,7 @@ class HealthMonitor(object):
         return 1, download_total / duration_total, duration_total, download_total, ''
 
     def _throughput_targets(self):
-        """Include the actual lineup first, then the highest scoring alternates."""
+        """Keep the lineup, rotating spare slots so penalized routes can recover."""
         h = self.cfg.settings['health']
         extra = int(h.get('throughput_extra_candidates', 2))
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
@@ -315,8 +320,15 @@ class HealthMonitor(object):
         targets = []
         for key in dict.fromkeys(channels):
             rows = grouped.get(key, [])
-            rows.sort(key=lambda r: r['rank'] is None)
-            targets.extend(rows[:limit])
+            main = [r for r in rows if r['rank'] is not None]
+            alternates = [r for r in rows if r['rank'] is None]
+            slots = max(0, limit - len(main))
+            if len(alternates) > slots:
+                start = (self._throughput_round * slots) % len(alternates)
+                alternates = alternates[start:] + alternates[:start]
+            targets.extend(main[:limit])
+            targets.extend(alternates[:slots])
+        self._throughput_round += 1
         return targets
 
     def _run_throughput_round(self, rnd):
@@ -336,9 +348,10 @@ class HealthMonitor(object):
         ok_count = 0
         fail_count = 0
         results = []
-        with ThreadPoolExecutor(max_workers=concurrency) as ex:
-            futs = {ex.submit(self.probe_throughput, row): row for row in targets}
-            for f in as_completed(futs):
+        ex = ThreadPoolExecutor(max_workers=concurrency)
+        try:
+            futs = {ex.submit(self.probe_throughput, row): row for row in targets if not stopping(self.net)}
+            for f in completed_probes(self.net, futs):
                 row = futs[f]
                 try:
                     res = f.result()
@@ -347,6 +360,10 @@ class HealthMonitor(object):
                     fail_count += 1
                     continue
                 results.append((row['id'],) + res)
+        finally:
+            ex.shutdown(wait=not stopping(self.net), cancel_futures=True)
+        if stopping(self.net):
+            return {'probed': 0}
         now = utcnow()
         if results:
             rows = [(sid, now, seg_ms, dl_ms, ratio, ok, reason)
@@ -550,15 +567,19 @@ class HealthMonitor(object):
         # 先收集整轮结果再做熔断判定。future 异常记日志并跳过（旧行为），
         # 不进 results —— 未知异常不参与熔断分母。
         results = []
-        with ThreadPoolExecutor(max_workers=concurrency) as ex:
-            futs = [ex.submit(work, row) for row in targets]
-            for f in as_completed(futs):
+        ex = ThreadPoolExecutor(max_workers=concurrency)
+        try:
+            futs = [ex.submit(work, row) for row in targets if not stopping(self.net)]
+            for f in completed_probes(self.net, futs):
                 try:
                     results.append(f.result())
                 except Exception as e:  # noqa: BLE001 - 单源异常不杀整轮
                     log.error('探活任务异常: %s', redact_exc(e))
                     continue
-
+        finally:
+            ex.shutdown(wait=not stopping(self.net), cancel_futures=True)
+        if stopping(self.net):
+            return stats
         if self._should_circuit_open(results):
             # 整轮网络不可达：只落 health_checks，冻结状态机/事件/线路，避免把
             # "本次整体断网"误判成每个源各自退化为 dead。
@@ -606,6 +627,8 @@ class HealthMonitor(object):
         h = self.cfg.settings['health']
         tp_every = max(1, int(h.get('throughput_every_rounds', 2)))
         tp_updated = 0
+        if stopping(self.net):
+            return stats
         if h.get('throughput_enabled') and rnd % tp_every == 0:
             try:
                 self._last_throughput_updated = 0
@@ -613,6 +636,8 @@ class HealthMonitor(object):
                 tp_updated = int(getattr(self, '_last_throughput_updated', 0))
             except Exception as e:  # noqa: BLE001 - 吞吐失败不影响本轮线路重排
                 log.error('吞吐探测轮 %d 异常: %s', rnd, redact_exc(e))
+        if stopping(self.net):
+            return stats
         lineups_changed = bool(self.rebuild_lineups())
         stats['circuit_open'] = False
         stats['changed'] = bool(transitions or tp_updated or lineups_changed)

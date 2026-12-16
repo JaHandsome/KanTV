@@ -54,6 +54,20 @@ class PublicHistoryTests(unittest.TestCase):
             commit = run_git(root, 'rev-parse', 'HEAD').decode().strip()
             self.assertEqual([('unreviewed-committer-email', commit)], check_history(root))
 
+    def test_all_refs_checks_annotated_tagger_and_only_reports_object_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(root)
+            (root / 'README.md').write_text('fixture')
+            commit_all(root, 'fixture')
+            run_git(root, 'tag', 'light')
+            run_git(root, 'tag', '-a', 'reviewed', '-m', 'public')
+            run_git(root, '-c', 'user.email=private@example.invalid',
+                    'tag', '-a', 'unreviewed', '-m', 'fixture')
+            oid = run_git(root, 'rev-parse', 'unreviewed').decode().strip()
+            self.assertEqual([], check_history(root))
+            self.assertEqual([('unreviewed-tagger-email', oid)], check_history(root, all_refs=True))
+
     def test_clean_repository_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

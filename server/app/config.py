@@ -8,6 +8,7 @@
 import copy
 import ipaddress
 import json
+import math
 import os
 import re
 import threading
@@ -171,6 +172,18 @@ _DOMAINS = (
 )
 
 
+def schedule_seconds(settings, key, unit):
+    schedule = settings.get('schedule')
+    raw = schedule.get(key) if isinstance(schedule, dict) else None
+    try:
+        seconds = float(raw) * unit
+        if not isinstance(raw, bool) and math.isfinite(seconds) and seconds > 0:
+            return seconds
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return DEFAULT_SETTINGS['schedule'][key] * unit
+
+
 def throughput_max_bytes(settings):
     default = DEFAULT_SETTINGS['health']['throughput_max_bytes']
     return int(settings.get('health', {}).get('throughput_max_bytes', default))
@@ -223,6 +236,21 @@ def _deep_merge(base, override):
         else:
             out[k] = v
     return out
+
+
+def _merge_domain(default, data):
+    for key, value in default.items():
+        if isinstance(value, dict) and key in data and not isinstance(data[key], dict):
+            if key == 'network':
+                raise ValueError('network.private_source_origins: network must be an object')
+            raise ValueError('%s must be an object' % key)
+    if default is DEFAULT_CHANNELS:
+        for key, value in data.get('t2s_map', {}).items():
+            if len(key) != 1 or not isinstance(value, str) or len(value) != 1:
+                raise ValueError('t2s_map must map single characters to single characters')
+    if default is DEFAULT_SETTINGS:
+        return _merge_settings(data)
+    return _deep_merge(default, data)
 
 
 def _merge_settings(data):
@@ -303,19 +331,16 @@ class Config(object):
     def load(self):
         """首次加载：读 5 个配置文件并与默认值深合并。"""
         with self.lock:
-            self.settings = _merge_settings(_load_json(os.path.join(self.config_dir, 'settings.json'), {}))
-            self.channels = _deep_merge(
-                DEFAULT_CHANNELS,
-                _load_json(os.path.join(self.config_dir, 'channels.json'), {}))
-            self.rules = _deep_merge(
-                DEFAULT_RULES,
-                _load_json(os.path.join(self.config_dir, 'rules.json'), {}))
-            self.repos = _deep_merge(
-                DEFAULT_REPOS,
-                _load_json(os.path.join(self.config_dir, 'repos.json'), {}))
-            self.url_lists = _deep_merge(
-                DEFAULT_URL_LISTS,
-                _load_json(os.path.join(self.config_dir, 'url_lists.json'), {}))
+            domains = {}
+            for attr, fname, default in _DOMAINS:
+                data = _load_json(os.path.join(self.config_dir, fname), {})
+                # 首次启动沿用坏周期回退默认值的约定，热重载则保留整个旧域。
+                if attr == 'settings' and not isinstance(data.get('schedule', {}), dict):
+                    log.error('schedule 必须是对象，使用默认周期')
+                    data.pop('schedule')
+                domains[attr] = _merge_domain(default, data)
+            for attr, merged in domains.items():
+                setattr(self, attr, merged)
             self._generation += 1
 
     def reload(self):
@@ -332,14 +357,11 @@ class Config(object):
             if data is None:
                 log.error('配置热加载失败, 保留上一轮生效配置: %s', fname)
                 continue
-            if attr == 'settings':
-                try:
-                    merged = _merge_settings(data)
-                except ValueError as exc:
-                    log.error('配置热加载失败, 保留上一轮生效配置: %s (%s)', fname, redact_exc(exc))
-                    continue
-            else:
-                merged = _deep_merge(default, data)
+            try:
+                merged = _merge_domain(default, data)
+            except ValueError as exc:
+                log.error('配置热加载失败, 保留上一轮生效配置: %s (%s)', fname, redact_exc(exc))
+                continue
             updates.append((attr, fname, merged))
         with self.lock:
             any_changed = False

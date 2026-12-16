@@ -295,6 +295,51 @@ class TestBuilder(unittest.TestCase):
         cctv1 = [c for c in obj['channels'] if c['key'] == 'CCTV1'][0]
         self.assertEqual(len(cctv1['lines']), 3)
 
+    def test_empty_logo_and_nonpositive_limit_keep_valid_m3u(self):
+        builder = OutputBuilder(self.cfg, self.db)
+        sid = self._add_source('http://x/one.m3u8', 'one', 'CCTV1')
+        self._add_lineup('CCTV1', sid, 0)
+        items = builder._collect_items()
+        for logo in (None, ''):
+            self.cfg.channels['logo_template'] = logo
+            self.assertIn('tvg-logo=""', builder.render_m3u(items))
+        for limit in (0, -1):
+            self.cfg.settings['limits']['max_lines_per_channel'] = limit
+            self.assertFalse(builder._collect_items())
+            self.assertNotIn('#EXTINF', builder.render_m3u(items))
+            self.assertFalse(builder._collect_media3_items())
+
+    def test_output_reset_and_hub_only_changes_keep_published_sequence(self):
+        from app.hub import Hub
+        sid = self._add_source('http://x/one.m3u8', 'one', 'CCTV1')
+        builder = OutputBuilder(self.cfg, self.db)
+        hub = Hub(self.cfg, self.db)
+        builder.build()
+        _, first, original = hub.subscription_response('hls-ts')
+        self.assertEqual(first['X-Hub-Seq'], self.db.get_meta('hub_seq'))
+        self.cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'new')
+        self.assertEqual(hub.subscription_response('hls-ts')[2], original)
+        builder.build()
+        previous = hub.subscription_response('hls-ts')[1]
+        self.assertGreater(int(previous['X-Hub-Seq']), int(first['X-Hub-Seq']))
+        for change in ('aliases', 'signed_url_params', 'score'):
+            if change == 'score':
+                self.db.execute("UPDATE sources SET score=88 WHERE id=?", (sid,))
+            elif change == 'aliases':
+                self.cfg.channels = dict(self.cfg.channels, aliases={'new': 'CCTV1'})
+            else:
+                self.cfg.settings = dict(self.cfg.settings, signed_url_params=['example'])
+            result = builder.build()
+            self.assertEqual(result['written'], [])
+            code, headers, body = hub.subscription_response('hls-ts', if_none_match=previous['ETag'])
+            self.assertEqual(code, 200)
+            self.assertGreater(int(headers['X-Hub-Seq']), int(previous['X-Hub-Seq']))
+            self.assertEqual(headers['X-Hub-Seq'], self.db.get_meta('hub_seq'))
+            self.assertEqual(json.loads(body)['generated_at'], hub._seq_and_generated_at()[1])
+            self.assertFalse(builder.build()['changed'])
+            self.assertEqual(hub.subscription_response('hls-ts', if_none_match=headers['ETag'])[0], 304)
+            previous = headers
+
     def test_content_diff_skips_write_and_seq_bump_when_unchanged(self):
         """内容未变时跳过原子写、保持 mtime 与 seq 不变（保 304）；内容变化时必写并推进 seq。"""
         from unittest import mock

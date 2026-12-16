@@ -145,13 +145,13 @@ class TestConfigReloadTolerance(unittest.TestCase):
         self.assertEqual(cfg.settings['http']['port'], 9999)
         self.assertNotEqual(cfg.settings['http']['port'], 8420)  # 未漂移到默认值
 
-    def test_reload_wrong_type_value_passes_through(self):
-        """合法 JSON 但键类型错误：reload 接受（下游 _period 等 P0 防御兜底），
-        解析失败才是 B 项"保留旧配置"的触发条件。"""
+    def test_reload_wrong_schedule_keeps_live_settings(self):
+        """合法 JSON 的错误对象类型也不得替换正在使用的配置。"""
         cfg = Config(self.tmp)
+        previous = cfg.settings
         self._write_settings(json.dumps({'schedule': ['oops']}))   # 合法 JSON、非法类型
         cfg.reload()
-        self.assertIsInstance(cfg.settings['schedule'], list)
+        self.assertIs(cfg.settings, previous)
         # 调度器对坏类型仍安全（P0 僵尸模式防御未被 B 项削弱）
         from app.scheduler import Scheduler
         s = Scheduler(self.tmp)

@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from urllib.parse import quote, urljoin, urlparse, urlsplit, urlunparse
 
 from app.config import _compile_private_source_origins
@@ -65,7 +66,7 @@ def _tighten_timeout(timeout, remaining):
 # ---------------------------------------------------------------------------
 _ALLOWED_SCHEMES = ('http', 'https')
 _DEFAULT_PORTS = {'http': 80, 'https': 443}
-# CGNAT 100.64.0.0/10：Python 3.9 的 is_private 为 False，必须显式拒绝
+# CGNAT (RFC 6598)：Python 3.9 的 is_private 为 False，必须显式拒绝
 _CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
 # IANA 特殊用途地址：Python 3.9 会把 192.0.0.8/.9/.10/.11 等判为 global，
 # 按 fail-closed 策略整段拒绝 192.0.0.0/24（含 .9/.10，不做例外）。
@@ -501,11 +502,32 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def stopping(net):
+    event = getattr(net, 'stop_event', None)
+    return event is not None and event.is_set() is True
+
+
+def completed_probes(net, futures, timeout=None):
+    """调度退出时停止等待网络结果。调用方取消排队任务并丢弃未完成批次。"""
+    if getattr(net, 'stop_event', None) is None:
+        yield from as_completed(futures, timeout=timeout)
+        return
+    deadline = None if timeout is None else time.monotonic() + timeout
+    pending = set(futures)
+    while pending and not stopping(net):
+        remaining = 0.2 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        done, pending = wait(pending, timeout=min(0.2, remaining), return_when=FIRST_COMPLETED)
+        yield from done
+
+
 class NetClient(object):
     """统一网络客户端：并发闸门在实例级共享，业务模块共用同一个实例。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.stop_event = None
         # 与并发闸门一样，授权在启动时冻结；配置热更新不会扩大既有实例权限。
         self._private_source_origins = _compile_private_source_origins(cfg.settings)
         self._ssl_ctx = ssl.create_default_context()
@@ -628,6 +650,8 @@ class NetClient(object):
         eof = False
         expected_length = getattr(r, 'length', None)
         while total < limit:
+            if stopping(self):
+                raise InterruptedError('scheduler stopped')
             if self._body_complete(r):
                 break
             remaining = self._remaining(deadline)
@@ -691,6 +715,8 @@ class NetClient(object):
             budget_s = self._default_budget(timeout)
         budget_s = float(budget_s)
 
+        if stopping(self):
+            raise InterruptedError('scheduler stopped')
         # 硬时限必须在等待并发闸门之前建立
         deadline = time.monotonic() + budget_s
 
@@ -717,6 +743,8 @@ class NetClient(object):
             remaining = self._remaining(deadline)
             if remaining <= 0:
                 raise TimeoutError('net budget exhausted before connect')
+            if stopping(self):
+                raise InterruptedError('scheduler stopped')
             # opener.open 的 timeout 不得超过剩余预算
             connect_timeout = min(timeout, remaining)
             with self._opener.open(req, timeout=connect_timeout) as r:
@@ -778,7 +806,11 @@ class NetClient(object):
             except (OSError, http.client.HTTPException) as e:
                 last_exc = e
             if attempt < retries:
-                time.sleep(backoff * (2 ** attempt))
+                delay = backoff * (2 ** attempt)
+                if self.stop_event is None:
+                    time.sleep(delay)
+                elif self.stop_event.wait(delay):
+                    raise InterruptedError('scheduler stopped')
         raise last_exc
 
     # ---------- CDN 通道 ----------

@@ -282,15 +282,23 @@ def _uuid(value: Any, path: str) -> str:
     return normalized
 
 def _reject_forbidden_keys(value: Any, path: str = "report") -> None:
-    if isinstance(value, dict):
-        for key, child in value.items():
-            lowered = key.lower()
-            if any(lowered == part or lowered.startswith(part) or lowered.endswith(part)
-                   for part in FORBIDDEN_KEY_PARTS):
-                _fail(f"{path}.{key}", "字段可能携带敏感数据")
-            _reject_forbidden_keys(child, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, child in enumerate(value): _reject_forbidden_keys(child, f"{path}[{index}]")
+    pending = [(value, path, 0)]
+    while pending:
+        node, current, depth = pending.pop()
+        if depth > 32:
+            _fail("report", "嵌套层数过多")
+        if isinstance(node, dict):
+            for key, child in node.items():
+                lowered = key.lower()
+                if any(lowered == part or lowered.startswith(part) or lowered.endswith(part)
+                       for part in FORBIDDEN_KEY_PARTS):
+                    _fail(f"{current}.{key}", "字段可能携带敏感数据")
+                if isinstance(child, (list, dict)):
+                    pending.append((child, f"{current}.{key}", depth + 1))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                if isinstance(child, (list, dict)):
+                    pending.append((child, f"{current}[{index}]", depth + 1))
 
 # v12：源的上游身份 + 用户可见状态。回答"当时在哪条线路上、用户屏幕上看到的是什么"。
 SAMPLE_KINDS_V12 = SAMPLE_KINDS_V11 | {"USER_SOURCE_REPORT"}
@@ -542,7 +550,7 @@ def _validate_samples(samples: Any, version: int) -> None:
                 _v10_technical(item[key], f"{path}.{key}")
             else:
                 _technical(item[key], f"{path}.{key}")
-        if version in {5, 10}:
+        if version == 5 or version >= 10:
             if item["webState"] not in WEB_STATES_V5: _fail(f"{path}.webState", "必须是已定义网页状态")
             if item["webRecoveryStage"] not in WEB_RECOVERY_STAGES_V5: _fail(f"{path}.webRecoveryStage", "必须是已定义恢复阶段")
         if version >= 10:
@@ -563,6 +571,7 @@ def _validate_samples(samples: Any, version: int) -> None:
                 "recoveryReason": RECOVERY_REASONS_V10,
                 "visualSampleOutcome": VISUAL_SAMPLE_OUTCOMES_V11,
                 "watchdogDecision": WATCHDOG_DECISIONS_V11,
+                "watchdogReason": WATCHDOG_REASONS_V11,
                 "sampleSkipReason": SAMPLE_SKIP_REASONS_V11,
                 "networkTransport": NETWORK_TRANSPORTS_V11,
                 "userVisibleState": USER_VISIBLE_STATES_V12,
@@ -772,7 +781,7 @@ def _validate_v3_nested(root: dict[str, Any], version: int) -> None:
 
 def validate_report(payload: bytes) -> ValidatedReport:
     try: document = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc: raise SchemaError("body: 必须是 UTF-8 JSON") from exc
+    except (ValueError, RecursionError) as exc: raise SchemaError("body: 必须是 UTF-8 JSON") from exc
     root = _object(document, "report")
     version = root.get("schemaVersion")
     if type(version) is not int or version not in SUPPORTED_SCHEMA_VERSIONS: _fail("report.schemaVersion", "必须为已支持版本")

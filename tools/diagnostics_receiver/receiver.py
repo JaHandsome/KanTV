@@ -45,7 +45,7 @@ APK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.apk")
 APP_ID = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PUBLISHED_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
-SINGLE_RANGE = re.compile(r"bytes=(\d+)-(\d*)")
+SINGLE_RANGE = re.compile(r"bytes=([0-9]{1,10})-([0-9]{0,10})")
 # ABI 通道：没有该头 = legacy arm64；只有白名单值才路由到对应清单。
 ABI_HEADER = "X-KanTV-ABI"
 LEGACY_ABI = "arm64-v8a"
@@ -349,6 +349,8 @@ class _DeadlineReader(io.RawIOBase):
 class _BoundedHTTPServer(ThreadingHTTPServer):
     max_requests = 32
     request_timeout = 15.0
+    apk_write_timeout = 15.0
+    apk_transfer_timeout = 300.0
 
     def __init__(self, *args, **kwargs):
         self._request_slots = threading.BoundedSemaphore(self.max_requests)
@@ -434,6 +436,21 @@ def create_server(host: str, port: int, config: ReceiverConfig) -> ThreadingHTTP
             self._send_json(HTTPStatus.OK, manifest)
 
         def _send_apk(self, requested_name: str, abi: str) -> None:
+            deadline = time.monotonic() + self.server.apk_transfer_timeout
+
+            def set_write_timeout():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("APK transfer deadline exceeded")
+                self.connection.settimeout(min(self.server.apk_write_timeout, remaining))
+
+            try:
+                set_write_timeout()
+                self._stream_apk(requested_name, abi, set_write_timeout)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+
+        def _stream_apk(self, requested_name, abi, set_write_timeout):
             try:
                 manifest, apk_path = _load_release(config, abi)
             except FileNotFoundError:
@@ -476,19 +493,18 @@ def create_server(host: str, port: int, config: ReceiverConfig) -> ThreadingHTTP
             self.send_header("Cache-Control", "no-store")
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            set_write_timeout()
             self.end_headers()
-            try:
-                with apk_path.open("rb") as apk:
-                    apk.seek(start)
-                    remaining = length
-                    while remaining:
-                        chunk = apk.read(min(64 * 1024, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+            with apk_path.open("rb") as apk:
+                apk.seek(start)
+                remaining = length
+                while remaining:
+                    chunk = apk.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    set_write_timeout()
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def _requested_abi(self) -> str | None:
             """解析 X-KanTV-ABI：缺失=legacy arm64；未知值返回 None（调用方回 400）。"""

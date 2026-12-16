@@ -145,6 +145,82 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.verifier.record(row, result, 42), 'ok')
         return self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
 
+    def test_bom_is_removed_for_master_variant_and_extensionless_discovery(self):
+        from app.discovery import parse_playlist
+        net = self.health.net
+        for k in ('master', 'uhd'):
+            net.data[k] = b'\xef\xbb\xbf' + net.data[k]
+        self.assertTrue(self.health.probe_alive(ROOT+'master')[0])
+        self.assertEqual(self.health.probe_throughput(self.source())[0], 1)
+        self.assertEqual(probe_m3u8(net, ROOT+'master', None)['sample_count'], 3)
+        net.data['uhd'] += b'#EXT-X-ENDLIST\n'
+        self.assertFalse(self.health.probe_alive(ROOT+'master')[0])
+        entries = parse_playlist(ChannelParser(self.cfg),
+                                 '\ufeff#EXTM3U\n#EXTINF:-1,CCTV1\n' + ROOT + 'master', '')
+        self.assertEqual([r.url for r in entries], [ROOT+'master'])
+
+    def test_aes_key_timeout_batch_opens_circuit_but_http_failure_does_not(self):
+        net = FakeNet()
+        net.data['uhd'] = MEDIA.replace(b'#EXTM3U\n', b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n')
+        net.data['key'] = TimeoutError()
+        result = probe_m3u8(net, ROOT+'uhd', None)
+        self.assertEqual(result['verdict_reason'], 'key_unreachable')
+        batch = [({}, result, 1)] * 3
+        self.assertTrue(self.verifier._should_circuit_open(batch))
+        for change in (dict(code=403), dict(why='key_unreachable')):
+            batch[0] = ({}, dict(result, **change), 1)
+            self.assertFalse(self.verifier._should_circuit_open(batch))
+
+    def test_manual_offline_wins_over_inflight_failure_and_recovery(self):
+        row = self.activate()
+        self.db.execute("UPDATE sources SET status='blacklisted', verdict_reason='manual-offline:test'")
+        for prior, alive in (('active', False), ('flaky', False), ('dead', True)):
+            stale = dict(row, status=prior, fail_streak=1 if prior == 'active' else 2, ok_streak=1)
+            self.health.on_check(stale, alive, 10, '')
+        after = self.db.query_one('SELECT status,verdict_reason,ok_streak,fail_streak FROM sources')
+        self.assertEqual(after, dict(status='blacklisted', verdict_reason='manual-offline:test',
+                                     ok_streak=0, fail_streak=0))
+        self.assertFalse(self.db.query('SELECT * FROM health_events'))
+
+    def test_slow_tail_rotates_without_displacing_lineup_or_exceeding_quota(self):
+        ids = [self.activate(ROOT+str(i))['id'] for i in range(9)]
+        self.db.execute("UPDATE sources SET quality_tier='slow', score=1 WHERE id=?", (ids[-1],))
+        self.health.rebuild_lineups()
+        main = {r['source_id'] for r in self.db.query('SELECT source_id FROM lineups')}
+        self.assertEqual(len(main), 3)
+        seen = set()
+        for _ in range(3):
+            targets = [r['id'] for r in self.health._throughput_targets()]
+            self.assertEqual(len(targets), 5)
+            self.assertTrue(main.issubset(targets))
+            seen.update(targets)
+        self.assertEqual(seen, set(ids))
+
+    def test_reverified_route_ignores_older_slow_samples_but_keeps_new_checks(self):
+        row = self.activate()
+        self.db.executemany("INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,2,1)",
+                            [(row['id'], '2001-01-01T00:00:00Z')] * 3)
+        self.db.execute("UPDATE sources SET quality_tier='slow'")
+        self.activate(ratio=0.2)
+        self.health.apply_throughput_scores()
+        self.health.rebuild_lineups()
+        self.assertEqual(self.db.query_one('SELECT quality_tier FROM sources')['quality_tier'], 'qualified')
+        self.assertTrue(self.db.query('SELECT * FROM lineups'))
+        self.db.executemany("INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,2,1)",
+                            [(row['id'], '2099-01-01T00:00:00Z')] * 2)
+        self.health.apply_throughput_scores()
+        self.assertEqual(self.db.query_one('SELECT quality_tier FROM sources')['quality_tier'], 'slow')
+
+    def test_discovery_and_recheck_match_uppercase_hosts_without_userinfo_or_port(self):
+        self.cfg.rules.update(blacklist_host_prefixes=['EDGE.'], blacklist_domains=['BLOCK.INVALID'],
+                              flaky_domains=['SLOW.INVALID'])
+        for url in ('HTTP://Edge.example.invalid:80/a', 'HTTPS://sub.BLOCK.invalid/a'):
+            self.assertEqual(self.discovery.apply_rules(url), (True, False))
+            self.assertTrue(self.verifier._rule_blocked(url))
+        url = 'HTTPS://edge.example@slow.invalid:443/a'
+        self.assertEqual(self.discovery.apply_rules(url), (False, True))
+        self.assertFalse(self.verifier._rule_blocked(url))
+
     def test_hls_master_and_throughput_agree(self):
         self.assertEqual(best_variant(MASTER.decode())['uri'], 'uhd')
         net = FakeNet(hevc=HEVC)

@@ -17,6 +17,7 @@ import time
 from app.db import DELIVERABLE_PROFILES, utcnow
 from app.delivery import (collect_deliverable_lines, deliverable_container,
                           lineup_slot_counts, migration_waiting, parse_clearkey)
+from app.hub import Hub
 from app.logutil import get_logger
 
 log = get_logger('builder')
@@ -50,10 +51,12 @@ class OutputBuilder(object):
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         channels = [key for key in (self.cfg.channels.get('channels') or []) if key]
         groups = self.cfg.channels.get('channel_groups') or {}
+        if max_lines <= 0:
+            return []
         marks = ','.join('?' * len(profiles))
 
         urls_by_key = {}
-        slot_count = lineup_slot_counts(self.db, channels) if max_lines > 0 else {}
+        slot_count = lineup_slot_counts(self.db, channels)
         allowed = set(profiles)
         # 先看全部 profile 的 lineups，才能分辨「名额被其它画像占满」和「本来就没排满」。
         rows = self.db.query(
@@ -71,7 +74,7 @@ class OutputBuilder(object):
         short = []
         seen_short = set()
         for key in channels:
-            if max_lines <= 0 or key in seen_short:
+            if key in seen_short:
                 continue
             have = urls_by_key.get(key) or []
             if len(have) >= max_lines:
@@ -133,7 +136,7 @@ class OutputBuilder(object):
         channels = ch.get('channels') or []
         groups = ch.get('channel_groups') or {}
         epg_names = ch.get('epg_names') or {}
-        logo_tpl = ch.get('logo_template', '')
+        logo_tpl = ch.get('logo_template') or ''
         lines_by_key = collect_deliverable_lines(self.db, channels, max_lines, profiles)
 
         order = {v: i for i, v in enumerate(ch.get('order') or [])}
@@ -195,13 +198,17 @@ class OutputBuilder(object):
     def render_m3u(self, items):
         ch = self.cfg.channels
         groups = ch.get('groups') or {}
-        logo_tpl = ch.get('logo_template', '')
+        logo_tpl = ch.get('logo_template') or ''
         epg_names = ch.get('epg_names') or {}
         # m3u 面向 Media3/ExoPlayer 系播放器：x-tvg-url 用 XMLTV（e.xml 的 display-name
         # 与 tvg-name 同为频道键风格，可直接匹配）。
         epg = ch.get('epg_xmltv') or ch.get('epg_template', '')
         m3u = ['#EXTM3U', '#EXTM3U x-tvg-url="%s"' % epg]
+        if int(self.cfg.settings['limits']['max_lines_per_channel']) <= 0:
+            return '\n'.join(m3u) + '\n'
         for it in items:
+            if not it['urls']:
+                continue
             en = epg_names.get(it['name'], it['name'])
             g = groups.get(it['cat'], it['cat'])
             m3u.append('#EXTINF:-1 tvg-id="%s" tvg-name="%s" tvg-logo="%s" group-title="%s",%s'
@@ -324,21 +331,14 @@ class OutputBuilder(object):
             self.atomic_write(path, text)
             written.append(path)
 
-        if not written:
-            log.debug('构建跳过(内容未变化): %d 频道 (media3 %d 频道)',
-                      len(items), len(media3_items))
-            return {'channels': len(items), 'files': files, 'written': [],
-                    'changed': False, 'built_at': None}
-
-        # 同一秒内连续产生真实内容变化时，仍通过 meta.hub_seq 保证 seq 单调递增。
-        new_mtime = 0
-        for p in files:
-            try:
-                new_mtime = max(new_mtime, int(os.path.getmtime(p)))
-            except OSError:
-                continue
-        if old_seq > 0 and new_mtime <= old_seq:
-            self.db.set_meta('hub_seq', str(old_seq + 1))
+        # 别名、签名规则、score 及验证时间仅出现在 Hub，静态文件不一定改变。
+        mtime = max((int(os.path.getmtime(p)) for p in written), default=None)
+        with self.cfg.lock:
+            snapshot = self.cfg.settings, self.cfg.channels
+        with self.db.transaction() as conn:
+            if not Hub.publish(conn, snapshot, old_seq, mtime):
+                return {'channels': len(items), 'files': files, 'written': [],
+                        'changed': False, 'built_at': None}
 
         result = {'channels': len(items), 'files': files, 'written': written,
                   'changed': True, 'built_at': utcnow()}

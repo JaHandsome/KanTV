@@ -135,16 +135,19 @@ def apply_candidate(staging, target, application_id, cert, activate=False):
             destination = target / manifest['apkPath']
             try:
                 # 已核 hash 的上传临时文件与目标同一文件系统，无需再次复制大 APK。
-                os.link(Path(staging) / manifest['apkPath'], destination)
+                source = Path(staging) / manifest['apkPath']
+                release.make_apk_readable(source)
+                os.link(source, destination)
             except FileExistsError:
                 if destination.is_symlink() or release.sha256_file(str(destination)) != manifest['sha256']:
                     raise release.ManifestError(release.REASON_HASH, '并发同名 APK 冲突；拒绝覆盖')
+                release.make_apk_readable(destination)
         release._fsync_directory(str(target))
         if activate:
             try:
                 for name in reversed(MANIFEST_NAMES):
                     _atomic_write_manifest(str(target / name), (saved / name).read_text(encoding='utf-8'),
-                                           original_modes[name])
+                                           0o644)
             except BaseException:
                 # 保留候选和回滚快照；恢复失败必须上报，不能声称发布成功。
                 failures = []
@@ -206,7 +209,7 @@ def rollback_candidate(target, candidate_dir, application_id, cert):
 
         try:
             for name in reversed(MANIFEST_NAMES):
-                _atomic_write_manifest(str(target / name), rollback_texts[name], original_modes[name])
+                _atomic_write_manifest(str(target / name), rollback_texts[name], 0o644)
         except BaseException:
             failures = []
             for name in MANIFEST_NAMES:
@@ -247,6 +250,7 @@ def _receive_archive(archive, target, application_id, cert, expect_hostname, act
             with archive.extractfile(member) as source, open(Path(staging) / name, 'xb') as output:
                 shutil.copyfileobj(source, output, 1024 * 1024)
                 output.flush()
+                os.fchmod(output.fileno(), 0o644)
                 os.fsync(output.fileno())
         manifests = [release.load_manifest_file(str(Path(staging) / name)) for name in MANIFEST_NAMES]
         if seen != set(MANIFEST_NAMES) | {m['apkPath'] for m in manifests}:

@@ -57,7 +57,7 @@ def get_logger(name):
 _REDACTED_URL = '<redacted-url>'
 _MAX_LOG_PATH = 120
 _URL_IN_TEXT = re.compile(
-    r'(?:https?|udp|rtp|rtsp|rtmp)://[^\s\'\"<>]+',
+    r'(?:https?|udp|rtp|rtsp|rtmp)://[^\s<>]+',
     re.IGNORECASE,
 )
 
@@ -145,10 +145,9 @@ def redact_access_message(message):
         if code < 32 or code == 127 or (ch.isspace() and ch != ' '):
             text = text[:index]
             break
-    text = _QUERY_OR_FRAGMENT.sub('', text)
-    text = redact_text(text)
 
     def replace(match):
         return '"%s%s' % (match.group(1), redact_request_target(match.group(2)))
 
-    return _REQUEST_TARGET.sub(replace, text, count=1)[:512]
+    text = _REQUEST_TARGET.sub(replace, text, count=1)
+    return redact_text(_QUERY_OR_FRAGMENT.sub('', text))[:512]

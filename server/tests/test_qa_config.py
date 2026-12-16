@@ -47,6 +47,23 @@ class TestConfigFaultTolerance(unittest.TestCase):
         self.assertEqual(cfg.settings['limits']['net_concurrency'], 16)
         self.assertEqual(cfg.settings['schedule']['probe_minutes'], 30)
 
+    def test_required_maps_are_validated_before_publication(self):
+        for domain, text in (('settings', '{"limits":null}'), ('settings', '{"health":true}'),
+                             ('settings', '{"paths":[]}'), ('settings', '{"hub":"bad"}'),
+                             ('channels', '{"aliases":[]}'), ('channels', '{"epg_names":false}'),
+                             ('channels', '{"t2s_map":{"臺灣":"台"}}'),
+                             ('channels', '{"t2s_map":{"臺":"台湾"}}'),
+                             ('channels', '{"t2s_map":{"臺":null}}')):
+            with self.subTest(text=text):
+                cfg = Config(self.tmp)
+                previous = getattr(cfg, domain)
+                self._write(domain+'.json', text)
+                cfg.reload()
+                self.assertIs(getattr(cfg, domain), previous)
+                with self.assertRaises(ValueError):
+                    Config(self.tmp)
+                self._write(domain+'.json', '{}')
+
     def test_root_not_object_falls_back(self):
         """根节点是数组 -> 默认值（含 P0 新增 unsupported_schemes 默认段）。"""
         self._write('rules.json', '["a", "b"]')

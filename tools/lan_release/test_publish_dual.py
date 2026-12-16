@@ -99,11 +99,32 @@ class PublishTests(_Harness):
         self.apply()  # identical already-uploaded APKs are safe to reuse
         self.assert_preserved()
 
+    def test_restrictive_modes_are_fixed_for_local_and_linked_artifacts(self):
+        import os
+        source = next(self.staging.glob('*.apk'))
+        copy = self.staging / 'copy.apk'
+        manifest = self.staging / 'copy.json'
+        old_mask = os.umask(0o077)
+        try:
+            release.atomic_copy_file(str(source), str(copy))
+            release.atomic_write_text(str(manifest), '{}')
+            for path in (copy, manifest):
+                self.assertEqual(0o644, path.stat().st_mode & 0o777)
+            source.chmod(0o600)
+            saved = self.apply(activate=True)
+            for name in publish.MANIFEST_NAMES:
+                for directory in (self.target, self.target / 'candidates' / saved):
+                    self.assertEqual(0o644, (directory / name).stat().st_mode & 0o777)
+                apk = release.load_manifest_file(str(self.target / name))['apkPath']
+                self.assertEqual(0o644, (self.target / apk).stat().st_mode & 0o777)
+        finally:
+            os.umask(old_mask)
+
     def test_explicit_activation_switches_both_and_preserves_old_apks(self):
         import os
         for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
             (self.target / name).chmod(mode)
-        expected_modes = dict(zip(publish.MANIFEST_NAMES, (0o644, 0o640)))
+        expected_modes = dict.fromkeys(publish.MANIFEST_NAMES, 0o644)
         replacement_modes = {}
         original_replace = os.replace
         def inspect_mode_before_replace(source, destination):
@@ -114,7 +135,7 @@ class PublishTests(_Harness):
         with mock.patch.object(publish.os, 'replace', side_effect=inspect_mode_before_replace):
             self.receive(self.archive(), activate=True)
         self.assertEqual(expected_modes, replacement_modes)
-        for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
+        for name, mode in expected_modes.items():
             self.assertEqual(54, release.load_manifest_file(str(self.target / name))['versionCode'])
             self.assertEqual(mode, (self.target / name).stat().st_mode & 0o777)
         for name, content in self.original.items():
@@ -188,7 +209,7 @@ class PublishTests(_Harness):
         self.assertLess(len(calls[0][-1].encode('utf-8')), 1024)
         self.assert_preserved()
 
-    def test_rollback_restores_previous_manifests_preserving_modes_and_apks(self):
+    def test_rollback_restores_readable_manifests_preserving_apks(self):
         for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
             (self.target / name).chmod(mode)
         saved_name = self.apply(activate=True)
@@ -198,9 +219,9 @@ class PublishTests(_Harness):
         restored = publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
         self.assertEqual(saved_name, restored)
         self.assert_preserved()
-        for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
+        for name in publish.MANIFEST_NAMES:
             self.assertEqual(53, release.load_manifest_file(str(self.target / name))['versionCode'])
-            self.assertEqual(mode, (self.target / name).stat().st_mode & 0o777)
+            self.assertEqual(0o644, (self.target / name).stat().st_mode & 0o777)
         # Candidate directory, rollback snapshots, and v54 APKs remain intact for audit.
         self.assertTrue((self.target / 'candidates' / saved_name).is_dir())
         self.assertTrue((self.target / 'com.kantv.app-v54-arm64-v8a.apk').is_file())

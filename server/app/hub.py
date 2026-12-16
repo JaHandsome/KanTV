@@ -28,8 +28,11 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
+import sys
 import threading
+import time
 
 from app import __version__, delivery, urlkey
 from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
@@ -80,6 +83,32 @@ _SEQ_ARTIFACTS = ('live.media3.json', 'live.m3u')
 
 # lineups JOIN 与 sources 直查的取列清单与候选集取数已收敛到
 # `app.delivery._LINE_COLS` / `collect_deliverable_lines`（builder/hub 单份实现）。
+
+
+def _invalid_constant(_value):
+    raise ValueError('non-finite JSON number')
+
+
+def _utc_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.strip())
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+class _PublicationRows:
+    """复用当前写事务读取候选，不能再次获取 Database 的连接锁。"""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def query(self, sql, params=()):
+        return [dict(row) for row in self.conn.execute(sql, params)]
 
 
 def parse_caps(raw, *, schema=None):
@@ -148,13 +177,15 @@ class Hub(object):
 
     def token(self):
         """回流专用 hub_token（契约 §4.2）。空串表示未配置 -> 一律 401。"""
-        return str(self.section().get('feedback_token') or '')
+        raw = self.section().get('feedback_token')
+        return raw if isinstance(raw, str) else ''
 
     # ---------- 频道身份（契约 §1）----------
-    def _t2s(self, text):
+    def _t2s(self, text, channels=None):
         """繁体->简体字符级预转换（与 parser 同一张 `t2s_map`，按对象身份缓存）。"""
-        _st, ch = self._cfg_snapshot()
-        mapping = ch.get('t2s_map') or {}
+        if channels is None:
+            _, channels = self._cfg_snapshot()
+        mapping = channels.get('t2s_map') or {}
         cache = self._t2s_cache
         if cache is not None and cache[0] is mapping:
             return text.translate(cache[1])
@@ -177,13 +208,18 @@ class Hub(object):
         """
         _st, ch = self._cfg_snapshot()
         aliases = ch.get('aliases') or {}
-        ids = set(str(k) for k in (ch.get('channels') or []) if k)
+        ids = dict.fromkeys(str(k) for k in (ch.get('channels') or []) if k)
         table = {}
         for name, key in aliases.items():             # 1) 别名精确（优先级最高）
             if name and key in ids:
                 table[str(name)] = str(key)
         for key in ids:                               # 2) channel_id 自身精确
             table.setdefault(key, key)
+        epg_names = ch.get('epg_names') or {}
+        for key in ids:
+            display = epg_names.get(key)
+            if display:
+                table.setdefault(str(display), key)
         for name, key in list(table.items()):         # 3) t2s 变体（不覆盖已有键）
             conv = self._t2s(name)
             if conv and conv != name and conv not in table:
@@ -201,9 +237,7 @@ class Hub(object):
             return None
         table = self.alias_table()
         n = str(name).strip()
-        if n in table:
-            return table[n]
-        return None
+        return table.get(n) or table.get(self._t2s(n))
 
     # ================= ① 投递 =================
     def _line_rows(self):
@@ -352,6 +386,26 @@ class Hub(object):
         with self.cfg.lock:
             return self._build_subscription(caps_set, *self._seq_and_generated_at())
 
+    @classmethod
+    def publish(cls, conn, snapshot, old_seq, mtime=None):
+        """静态构建与回流共用发布水位。GET 只读，能力协商不影响序号。"""
+        # 使用调用方在事务前捕获的配置，避免在持有连接锁时再取配置锁。
+        view = cls(None, _PublicationRows(conn))
+        view._local.snapshot = snapshot
+        payload = view._build_subscription(delivery.CAPS_ENUM, 0, '')
+        digest = hashlib.sha256(view.encode(payload)).hexdigest()
+        previous = conn.execute("SELECT value FROM meta WHERE key='hub_digest'").fetchone()
+        if previous and previous[0] == digest and mtime is None:
+            return False
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('hub_digest',?)", (digest,))
+        # 重读发布下限，防止并发构建/回流覆盖更高的序号。
+        timestamp = int(time.time()) if mtime is None else mtime
+        conn.execute("""INSERT INTO meta(key,value) VALUES ('hub_seq',?)
+                        ON CONFLICT(key) DO UPDATE SET value =
+                        MAX(CAST(meta.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER))""",
+                     (max(timestamp, old_seq + 1),))
+        return True
+
     def _build_subscription(self, caps_set, seq, generated_at):
         """使用同一代配置快照组装订阅载荷。"""
         _st, ch = self._cfg_snapshot()
@@ -407,7 +461,7 @@ class Hub(object):
     @staticmethod
     def encode(payload):
         """响应体字节（紧凑分隔符 + 键序确定 => ETag 稳定）。"""
-        return json.dumps(payload, ensure_ascii=False,
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False,
                           separators=(',', ':')).encode('utf-8')
 
     @staticmethod
@@ -630,17 +684,24 @@ class Hub(object):
 
     @staticmethod
     def _as_int(v):
-        try:
-            return int(v)
-        except (TypeError, ValueError):
+        if isinstance(v, bool):
             return None
+        try:
+            number = int(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if -(1 << 63) <= number < (1 << 63) else None
 
     @staticmethod
     def _as_float(v):
+        if isinstance(v, int) or (isinstance(v, str) and v.strip().lstrip('+-').isdecimal()):
+            value = Hub._as_int(v)
+            return float(value) if value is not None else None
         try:
-            return float(v)
-        except (TypeError, ValueError):
+            number = float(v)
+        except (TypeError, ValueError, OverflowError):
             return None
+        return number if math.isfinite(number) else None
 
     @staticmethod
     def _freeze_contract(item):
@@ -748,8 +809,9 @@ class Hub(object):
         session = payload.get('session')
         reported_at = now or utcnow()
         incoming = []
-        reverify = set()
+        reverify = {}
         with self.cfg.lock:
+            snapshot = self._cfg_snapshot()
             known_ids = set(self.channel_ids())
             aliases = self.alias_table()
 
@@ -766,7 +828,7 @@ class Hub(object):
             if raw_cid is not None and str(raw_cid).strip():
                 # 客户端若误用显示名/繁体名，按契约 §1.1 归一后再判未知
                 name = str(raw_cid).strip()
-                cid = aliases.get(name) or name
+                cid = aliases.get(name) or aliases.get(self._t2s(name, snapshot[1])) or name
             # 契约 §1：无法归因的频道仍可播放、可上报，只是 channel_id 记为 null
             stored_cid = cid or None
             if cid is None or cid not in known_ids:
@@ -778,7 +840,12 @@ class Hub(object):
             fv = frz['values']
             if uk and (item.get('outcome') in ('fail', 'partial')
                        or (self._as_float(item.get('freeze_seconds')) or 0) > 0):
-                reverify.add(uk)
+                # 同一批可含多条同源事件。缺时间仍可触发，否则按最新观测判定。
+                observed = _utc_timestamp(item.get('observed_at'))
+                if uk not in reverify or observed is None:
+                    reverify[uk] = observed
+                elif reverify[uk] is not None:
+                    reverify[uk] = max(reverify[uk], observed)
             if frz['reported']:
                 if frz['ok']:
                     freeze_ok += 1
@@ -839,7 +906,9 @@ class Hub(object):
 
         known = self._known_url_keys(incoming)
         unknown_url_key = sum(key not in known for key in incoming)
-        flagged = reverify & known
+        flagged = list(reverify.keys() & known)
+        old_seq = self._seq_and_generated_at()[0] if flagged else 0
+        should_wake = False
         deliverable_changed = False
         with self.db.transaction() as conn:
             if rows:
@@ -853,12 +922,25 @@ class Hub(object):
                     ' freeze_long_segments, freeze_contract_ok, raw_json) '
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
                 if flagged:
-                    before_clear = conn.total_changes
-                    conn.executemany(
-                        'UPDATE sources SET media_verified_at=NULL '
-                        'WHERE url_key=? AND media_verified_at IS NOT NULL',
-                        [(uk,) for uk in flagged])
-                    if conn.total_changes > before_clear:
+                    clear = []
+                    for start in range(0, len(flagged), 500):
+                        batch = flagged[start:start + 500]
+                        marks = ','.join('?' * len(batch))
+                        for uk, verified in conn.execute(
+                                "SELECT url_key, media_verified_at FROM sources "
+                                f"WHERE status='active' AND url_key IN ({marks})", batch):
+                            observed = reverify[uk]
+                            last = _utc_timestamp(verified)
+                            if observed and last and observed < last:
+                                continue
+                            should_wake = True
+                            if verified is not None:
+                                clear.append((uk,))
+                    if clear:
+                        conn.executemany(
+                            'UPDATE sources SET media_verified_at=NULL '
+                            "WHERE status='active' AND url_key=?", clear)
+                        self.publish(conn, snapshot, old_seq)
                         deliverable_changed = True
             if notice_rows:
                 conn.executemany(
@@ -871,7 +953,7 @@ class Hub(object):
             self._count_feedback_hub_schema(conn, payload)
             if not deliverable_changed:
                 self.db.mark_non_deliverable()
-        if flagged and self._on_reverify is not None:
+        if should_wake and self._on_reverify is not None:
             try:
                 self._on_reverify()
             except Exception as e:  # noqa: BLE001 - 调度唤醒异常不阻断 202 响应
@@ -929,8 +1011,8 @@ class Hub(object):
                     json.dumps({'error': 'payload too large',
                                 'limit': MAX_FEEDBACK_BYTES}).encode('utf-8'))
         try:
-            payload = json.loads((body or b'').decode('utf-8'))
-        except (ValueError, UnicodeDecodeError) as e:
+            payload = json.loads((body or b'').decode('utf-8'), parse_constant=_invalid_constant)
+        except (ValueError, RecursionError) as e:
             log.warning('hub: feedback 解析失败: %s', e)
             return (400, {'Content-Type': 'application/json; charset=utf-8'},
                     b'{"error":"invalid json"}')
@@ -962,12 +1044,14 @@ class Hub(object):
             "SUM(CASE WHEN freeze_contract_ok IS NOT NULL THEN 1 ELSE 0 END) AS frz_reported, "
             "SUM(CASE WHEN freeze_contract_ok = 1 THEN 1 ELSE 0 END) AS frz_ok, "
             "SUM(CASE WHEN freeze_contract_ok = 0 THEN 1 ELSE 0 END) AS frz_bad, "
-            "SUM(COALESCE(active_seconds, 0)) AS frz_active, "
-            "SUM(COALESCE(freeze_seconds, 0)) AS frz_seconds, "
-            "SUM(COALESCE(freeze_segments, 0)) AS frz_segments, "
-            "MAX(freeze_longest_seconds) AS frz_longest, "
-            "SUM(COALESCE(freeze_long_segments, 0)) AS frz_long_segments "
-            'FROM playback_reports GROUP BY channel_id, url_key ORDER BY channel_id')
+            # 先剔除旧库中的无穷值，避免单行污染同一路线的全部正常样本。
+            "TOTAL(active_seconds) FILTER (WHERE active_seconds BETWEEN -:max AND :max) AS frz_active, "
+            "TOTAL(freeze_seconds) FILTER (WHERE freeze_seconds BETWEEN -:max AND :max) AS frz_seconds, "
+            "TOTAL(freeze_segments) FILTER (WHERE freeze_segments BETWEEN -:max AND :max) AS frz_segments, "
+            "MAX(freeze_longest_seconds) FILTER (WHERE freeze_longest_seconds BETWEEN -:max AND :max) AS frz_longest, "
+            "TOTAL(freeze_long_segments) FILTER (WHERE freeze_long_segments BETWEEN -:max AND :max) AS frz_long_segments "
+            'FROM playback_reports GROUP BY channel_id, url_key ORDER BY channel_id',
+            {'max': sys.float_info.max})
         probe = {}
         report_keys = list({r['url_key'] for r in agg if r['url_key']})
         for start in range(0, len(report_keys), 500):
@@ -1005,18 +1089,18 @@ class Hub(object):
             n_fail = int(r['fail'] or 0)
             # v9：冻结率 = freeze_seconds / active_seconds（仅在**上报了**的记录内计算；
             # 未上报的记录不进分子也不进分母 —— 否则"没数据"会被读成"没有冻结"）。
-            frz_active = float(r['frz_active'] or 0.0)
-            frz_seconds = float(r['frz_seconds'] or 0.0)
+            frz_active = self._as_float(r['frz_active']) or 0.0
+            frz_seconds = self._as_float(r['frz_seconds']) or 0.0
             freeze = {
                 'reported': int(r['frz_reported'] or 0),
                 'contract_ok': int(r['frz_ok'] or 0),
                 'contract_violation': int(r['frz_bad'] or 0),
                 'active_seconds': round(frz_active, 1),
                 'freeze_seconds': round(frz_seconds, 1),
-                'freeze_ratio': round(frz_seconds / frz_active, 4) if frz_active > 0 else None,
-                'segments': int(r['frz_segments'] or 0),
-                'longest_seconds': r['frz_longest'],
-                'long_segments': int(r['frz_long_segments'] or 0),
+                'freeze_ratio': self._as_float(round(frz_seconds / frz_active, 4)) if frz_active > 0 else None,
+                'segments': self._as_int(r['frz_segments']) or 0,
+                'longest_seconds': self._as_float(r['frz_longest']),
+                'long_segments': self._as_int(r['frz_long_segments']) or 0,
                 'threshold_seconds': FREEZE_THRESHOLD_SECONDS,
                 'long_threshold_seconds': FREEZE_REPORT_THRESHOLD_SECONDS,
             }
@@ -1071,6 +1155,8 @@ class Hub(object):
                                       'probe': x['probe'],
                                       'device': x['device']})
         totals['channels'] = len(channels)
+        for key in ('freeze_seconds', 'freeze_active_seconds'):
+            totals[key] = self._as_float(totals[key]) or 0.0
         _seq, generated_at = self._seq_and_generated_at()
         return {
             'hub_schema': HUB_SCHEMA,

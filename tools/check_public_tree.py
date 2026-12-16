@@ -3,21 +3,23 @@
 from __future__ import annotations
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-PRIVATE_FILE = re.compile(r'(^|/)(\.env(?:\..*)?|settings\.json|hub_client_token\.txt|[^/]*\.(?:jks|keystore|p12|apk|aab))$')
+PRIVATE_FILE = re.compile(r'(^|/)(\.env(?:\..*)?|local\.properties|settings\.json|hub_client_token\.txt|[^/]*\.(?:jks|keystore|p12|apk|aab))$', re.IGNORECASE)
 PRIVATE_DIR = re.compile(r'(^|/)(?:\.signing|\.private|\.archive|deliveries|runtime|bundled-default)(/|$)|^server/data/')
 PERSONAL_PATH = re.compile(r'/Users/[A-Za-z0-9_.-]{2,}(?:/|\b)|/volume\d+/')
-PRIVATE_IP = re.compile(r'(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])')
+PRIVATE_IP = re.compile(r'(?<![\d.])(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])')
 SECRET = re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{25,}|\bgithub_pat_[A-Za-z0-9_]{35,}|\bAKIA[A-Z0-9]{16}|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}')
 EXAMPLE_IPS = {'10.0.2.2', '192.168.1.10', '192.168.1.100', '192.168.1.2'}
 # Only complete quoted standards in the policy module are exempt; the rest of
 # the same line still goes through the normal private-address scan.
 RFC1918_CONFIG_LITERAL = re.compile(
     r'''(?<![\w'"\\])(['"])(?:10\.0\.0\.0/8|172\.16\.0\.0/12|192\.168\.0\.0/16)\1(?![\w'"\\])''')
+CGNAT_NET_LITERAL = re.compile(r"""ipaddress\.ip_network\((['"])100\.64\.0\.0/10\1\)""")
 LEGACY_FFMPEG_AAR_PATHS = {
     'app/libs/media3-decoder-ffmpeg-1.11.0-mp3.aar',
     'app/libs/media3-decoder-ffmpeg-1.11.0.aar',
@@ -32,17 +34,17 @@ def public_paths(root: Path, *, export_candidate: bool = False) -> list[str]:
         raise RuntimeError('public check requires a Git checkout')
     names = sorted(set(filter(None, result.stdout.decode().split('\0'))))
     if not export_candidate:
-        return [name for name in names if (root/name).is_file()]
+        return [name for name in names if (root/name).is_symlink() or (root/name).is_file()]
     ignored = subprocess.run(['git', 'check-ignore', '--no-index', '-z', '--stdin'], cwd=root,
                              input=('\0'.join(names)+'\0').encode(), capture_output=True, check=False)
     if ignored.returncode not in (0, 1):
         raise RuntimeError('cannot determine ignored private files')
     excluded = set(ignored.stdout.decode().split('\0'))
-    return [name for name in names if name not in excluded and (root/name).is_file()]
+    return [name for name in names if name not in excluded and ((root/name).is_symlink() or (root/name).is_file())]
 
 
-def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[str, str]]:
-    """Return sorted (path, blob_oid) pairs from the Git index (excluding gitlinks)."""
+def _index_entries(root: Path, *, export_candidate: bool) -> list[tuple[str, str, bool]]:
+    """Return path, blob and link flag from the same index snapshot."""
     result = subprocess.run(
         ['git', 'ls-files', '-z', '--stage'],
         cwd=root,
@@ -51,8 +53,8 @@ def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[
     )
     if result.returncode:
         raise RuntimeError('public check requires a Git checkout')
-    entries: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    entries: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str, bool]] = set()
     for record in result.stdout.decode('utf-8').split('\0'):
         if not record:
             continue
@@ -60,14 +62,14 @@ def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[
         mode, oid, _stage = meta.split(' ', 2)
         if mode == '160000':
             continue
-        key = (name, oid)
+        key = (name, oid, mode == '120000')
         if key not in seen:
             seen.add(key)
             entries.append(key)
     entries.sort()
     if not export_candidate or not entries:
         return entries
-    names = sorted({name for name, _ in entries})
+    names = sorted({name for name, _, _ in entries})
     ignored = subprocess.run(
         ['git', 'check-ignore', '--no-index', '-z', '--stdin'],
         cwd=root,
@@ -78,7 +80,11 @@ def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[
     if ignored.returncode not in (0, 1):
         raise RuntimeError('cannot determine ignored private files')
     excluded = set(ignored.stdout.decode('utf-8').split('\0'))
-    return [(name, oid) for name, oid in entries if name not in excluded]
+    return [entry for entry in entries if entry[0] not in excluded]
+
+
+def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[str, str]]:
+    return [(name, oid) for name, oid, _ in _index_entries(root, export_candidate=export_candidate)]
 
 
 def read_git_blobs(root: Path, oids: list[str]) -> dict[str, bytes]:
@@ -127,8 +133,12 @@ def staged_files(root: Path, *, export_candidate: bool = False) -> list[tuple[st
     return [(name, blobs[oid]) for name, oid in entries]
 
 
-def violations(name: str, data: bytes) -> list[tuple[int, str]]:
+def violations(name: str, data: bytes, *, symlink: bool = False) -> list[tuple[int, str]]:
     hits = []
+    if symlink:
+        target = os.path.normpath(os.path.join(os.path.dirname(name), os.fsdecode(data)))
+        if PRIVATE_FILE.search(target) or PRIVATE_DIR.search(target):
+            hits.append((0, 'private-link-target'))
     if name in LEGACY_FFMPEG_AAR_PATHS or hashlib.sha256(data).hexdigest() == LEGACY_FFMPEG_AAR_SHA256:
         hits.append((0, 'legacy-ffmpeg-binary'))
     if PRIVATE_FILE.search(name) or PRIVATE_DIR.search(name) or name in {
@@ -136,12 +146,14 @@ def violations(name: str, data: bytes) -> list[tuple[int, str]]:
         'docs/GITHUB_CLOSEOUT_V53_20261014.json',
     }:
         hits.append((0, 'private-file'))
-    if b'\x00' in data:
+    # Only skip known binary formats with the corresponding magic bytes.
+    suffix = Path(name).suffix.lower()
+    if ((suffix in {'.jar', '.aar', '.zip', '.apk', '.aab'} and data.startswith(b'PK\x03\x04'))
+            or (suffix == '.png' and data.startswith(b'\x89PNG\r\n\x1a\n'))
+            or (suffix in {'.jpg', '.jpeg'} and data.startswith(b'\xff\xd8\xff'))
+            or (suffix == '.so' and data.startswith(b'\x7fELF'))):
         return hits
-    try:
-        text = data.decode('utf-8')
-    except UnicodeDecodeError:
-        return hits
+    text = data.decode('utf-8', errors='replace').replace('\x00', ' ')
     is_test = '/src/test/' in name or '/src/androidTest/' in name or name.startswith('server/tests/') or name.startswith('tools/test') or '/test_' in name
     for number, line in enumerate(text.splitlines(), 1):
         if PERSONAL_PATH.search(line):
@@ -150,6 +162,8 @@ def violations(name: str, data: bytes) -> list[tuple[int, str]]:
             hits.append((number, 'secret-format'))
         address_line = (RFC1918_CONFIG_LITERAL.sub(' ', line)
                         if name == 'server/app/config.py' else line)
+        if name == 'server/app/net.py':
+            address_line = CGNAT_NET_LITERAL.sub(' ', address_line)
         if not is_test and any(m.group() not in EXAMPLE_IPS for m in PRIVATE_IP.finditer(address_line)):
             hits.append((number, 'private-deployment-address'))
     return hits
@@ -166,22 +180,25 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     try:
         if args.staged:
-            entries = staged_entries(root, export_candidate=args.export_candidate)
-            blobs = read_git_blobs(root, [oid for _, oid in entries])
+            entries = _index_entries(root, export_candidate=args.export_candidate)
+            blobs = read_git_blobs(root, [oid for _, oid, _ in entries])
             file_count = len(entries)
             failures = [
                 (name, line, reason)
-                for name, oid in entries
-                for line, reason in violations(name, blobs[oid])
+                for name, oid, symlink in entries
+                for line, reason in violations(name, blobs[oid], symlink=symlink)
             ]
         else:
             names = public_paths(root, export_candidate=args.export_candidate)
             file_count = len(names)
-            failures = [
-                (name, line, reason)
-                for name in names
-                for line, reason in violations(name, (root / name).read_bytes())
-            ]
+            failures = []
+            for name in names:
+                path = root / name
+                symlink = path.is_symlink()
+                # Git publishes the link text. Never follow it into private data.
+                data = os.fsencode(os.readlink(path)) if symlink else path.read_bytes()
+                failures.extend((name, line, reason)
+                                for line, reason in violations(name, data, symlink=symlink))
     except (OSError, RuntimeError) as error:
         print(f'Public-tree check failed closed: {error}', file=sys.stderr)
         return 2

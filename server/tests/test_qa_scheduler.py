@@ -3,7 +3,7 @@
 
 覆盖：
 - probe/verify/discovery/builder 任一抛异常，tick() 吞掉异常继续（不杀进程/线程）；
-- 同一 tick 内前序任务失败不阻断后续任务；异常后下一 tick 恢复正常；
+- 同一 tick 内前序任务失败不阻断后续任务；异常后退避到期恢复正常；
 - running 互斥：上轮未完成的任务本轮跳过（不重复执行）；
 - 构建中断（模拟 os.replace 失败/渲染中途崩溃）不留残缺 live.txt；
 - 并发读写：重建期间读到的永远是完整文件。
@@ -82,6 +82,98 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.sched.builder = b
         return b
 
+    def test_period_and_healthz_share_positive_finite_defaults(self):
+        from app.config import DEFAULT_SETTINGS
+        cfg = self.sched.cfg
+        status = StatusProvider(cfg, self.sched.db, self.sched)
+        for raw in (False, True, 0, -1, float('nan'), float('inf'), '-Infinity', 10**500):
+            for task, key, scale in (('probe', 'probe_minutes', 60), ('verify', 'verify_hours', 3600),
+                                     ('discovery', 'discovery_hours', 3600)):
+                cfg.settings['schedule'][key] = raw
+                self.assertEqual(self.sched._period(task), DEFAULT_SETTINGS['schedule'][key] * scale)
+            self.assertEqual(status._max_tick_age(), DEFAULT_SETTINGS['schedule']['probe_minutes'] * 300)
+        cfg.settings['schedule'] = {'probe_minutes': '2.5'}
+        self.assertEqual(self.sched._period('probe'), 150)
+        self.assertEqual(status._max_tick_age(), 750)
+
+    def test_cleanup_rebases_only_beyond_clock_skew_tolerance(self):
+        self._wire([])
+        db = self.sched.db
+        with mock.patch('app.scheduler.time.time', return_value=100000), \
+                mock.patch.object(db, 'cleanup', return_value=True) as cleanup:
+            db.set_meta('last_cleanup', '100300')
+            self.sched.tick()
+            cleanup.assert_not_called()
+            db.set_meta('last_cleanup', '100301')
+            self.sched.tick()
+            cleanup.assert_called_once()
+            self.assertEqual(db.get_meta('last_cleanup'), '100000')
+
+    def test_faulty_url_list_has_independent_backoff_and_success_resets_it(self):
+        self._wire([])
+        self.sched.discovery.has_due_url_lists = lambda: True
+        self.sched.discovery.next_url_list_wait = lambda: 0
+        run = self.sched.discovery.run_url_lists = mock.Mock(side_effect=[ValueError(), {}, {}])
+        self.sched.last_run.update(dict.fromkeys(TASK_ORDER, 100))
+        with mock.patch('app.scheduler.time.monotonic', return_value=100) as now:
+            self.sched.tick()
+            self.sched.tick()
+            self.assertEqual(run.call_count, 1)
+            self.assertGreater(self.sched._sleep_seconds(), 1)
+            now.return_value = 131
+            self.sched.tick()
+            self.sched.tick()
+            self.assertEqual(run.call_count, 3)
+
+    def test_stop_after_probe_prevents_rebuild_other_tasks_and_cleanup(self):
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+
+        def probe():
+            calls.append('probe')
+            self.sched.stop()
+            return {'changed': True}
+
+        self.sched.health.run = probe
+        with mock.patch.object(self.sched.db, 'cleanup') as cleanup:
+            self.sched.tick()
+            self.sched.tick()
+            self.assertEqual(calls, ['probe'])
+            cleanup.assert_not_called()
+
+    def test_stop_during_lineup_rebuild_prevents_publication(self):
+        self._seed_active()
+        calls = []
+        self._wire(calls)
+        self.sched.last_run['probe'] = time.monotonic()
+        self.sched.health.rebuild_lineups = self.sched.stop
+        self.sched.tick()
+        self.assertEqual(calls, ['verify'])
+
+    def test_stop_interrupts_pending_probe_batch_without_recording_partial_failures(self):
+        self._seed_active()
+        started = threading.Event()
+        release = threading.Event()
+
+        def probe(*args):
+            started.set()
+            release.wait(4)
+            return False, 0, 'TimeoutError'
+
+        self.sched.health.probe_alive = probe
+        worker = threading.Thread(target=self.sched.tick)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.sched.stop()
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(self.sched.db.query('SELECT * FROM health_checks'))
+        finally:
+            release.set()
+            worker.join(2)
+
     def test_failed_cleanup_keeps_watermark_and_retries(self):
         self._wire([])
         db = self.sched.db
@@ -129,8 +221,8 @@ class TestSchedulerIsolation(unittest.TestCase):
             " av, score, first_seen, last_seen) VALUES ('http://x/a.m3u8','ha','CCTV1',"
             "'CCTV1','qa','active','video',50,?,?)", (now, now))
 
-    def test_recovery_on_next_tick(self):
-        """上一 tick 全崩，下一 tick 恢复正常并完成 rebuild。"""
+    def test_recovery_after_failure_backoff(self):
+        """失败后退避期间不重试，冷却到期恢复正常并完成 rebuild。"""
         self._seed_active()
         calls = []
         boom = RuntimeError('x')
@@ -139,6 +231,10 @@ class TestSchedulerIsolation(unittest.TestCase):
         calls.clear()
         self._wire(calls)
         self.sched.tick()
+        self.assertEqual(calls, [])
+        self.assertGreater(self.sched._sleep_seconds(), 1)
+        with mock.patch('app.scheduler.time.monotonic', return_value=time.monotonic() + 31):
+            self.sched.tick()
         self.assertEqual(calls, ['probe', 'rebuild', 'verify', 'rebuild', 'discovery'])
         self.assertGreater(self.sched.last_run['probe'], 0)
 
@@ -332,6 +428,29 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.assertIn('ok=3', by_task['verify']['detail'])
         self.assertIn('new=4', by_task['discovery']['detail'])
 
+    def test_alias_only_reload_publishes_before_due_probe(self):
+        self._seed_active()
+        self.sched.builder.build()
+        db = self.sched.db
+        old_seq = int(db.get_meta('hub_seq'))
+        path = os.path.join(self.tmp, 'config', 'channels.json')
+        with open(path, encoding='utf-8') as handle:
+            channels = json.load(handle)
+        channels['aliases']['新增别名'] = 'CCTV1'
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(channels, handle)
+        self.sched.last_run.update(verify=time.monotonic(), discovery=time.monotonic())
+        observed = []
+
+        def probe():
+            observed.append(int(db.get_meta('hub_seq')))
+            return {'changed': False}
+
+        with mock.patch.object(self.sched.health, 'run', probe):
+            self.sched.tick()
+        self.assertEqual(observed, [int(db.get_meta('hub_seq'))])
+        self.assertGreater(observed[0], old_seq)
+
     def test_output_config_hot_reload_triggers_independent_rebuild(self):
         """P2-2 回归：热重载输出相关配置（删台/分组/排序/台标/EPG/限额）无需等周期任务即自动 rebuild。"""
         now = utcnow()
@@ -395,8 +514,8 @@ class TestSchedulerIsolation(unittest.TestCase):
             self.assertEqual(spy.call_count, 2)
             self.assertFalse(self.sched.pending_rebuild)
 
-    def test_failed_rebuild_stays_pending_and_retries_on_next_tick(self):
-        """P2-2 回归：builder.build() 首次抛异常时保留 pending_rebuild，下一 tick 自动重试直到成功。"""
+    def test_failed_rebuild_stays_pending_until_retry_deadline(self):
+        """P2-2 回归：builder.build() 首次抛异常时保留 pending_rebuild，退避到期自动重试直到成功。"""
         self._seed_active()
         calls = []
         self._wire(calls)
@@ -413,9 +532,13 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.assertEqual(calls, ['probe', 'rebuild'])
         self.assertTrue(self.sched.pending_rebuild)
 
-        # Tick 2：无周期任务到期，仍因 pending_rebuild 自动重试并清零
+        # 冷却内保留待办；冷却到期即使无周期任务仍自动重试并清零。
         calls.clear()
         self.sched.tick()
+        self.assertEqual(calls, [])
+        self.assertTrue(self.sched.pending_rebuild)
+        with mock.patch('app.scheduler.time.monotonic', return_value=time.monotonic() + 31):
+            self.sched.tick()
         self.assertEqual(calls, ['rebuild'])
         self.assertFalse(self.sched.pending_rebuild)
 

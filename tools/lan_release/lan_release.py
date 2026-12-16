@@ -571,12 +571,19 @@ def atomic_write_text(path: str, text: str) -> None:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         _fsync_directory(directory)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def make_apk_readable(path):
+    # 同名同哈希重试和原地打包也可能遇到旧的 0600 文件，不跟随符号链接。
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as apk:
+        os.fchmod(apk.fileno(), 0o644)
 
 
 def atomic_copy_file(source: str, destination: str, *, replace: bool = False) -> None:
@@ -589,6 +596,7 @@ def atomic_copy_file(source: str, destination: str, *, replace: bool = False) ->
         with os.fdopen(descriptor, "wb") as output, open(source, "rb") as input_handle:
             shutil.copyfileobj(input_handle, output, 1024 * 1024)
             output.flush()
+            os.fchmod(output.fileno(), 0o644)
             os.fsync(output.fileno())
         if replace:  # 仅供可重复构建的工作输出；发布产物始终使用默认 no-clobber。
             os.replace(temporary, destination)
@@ -598,6 +606,7 @@ def atomic_copy_file(source: str, destination: str, *, replace: bool = False) ->
             except FileExistsError:
                 if os.path.islink(destination) or sha256_file(destination) != sha256_file(temporary):
                     raise ManifestError(REASON_HASH, "同名 APK 已存在且内容不同；拒绝覆盖")
+                make_apk_readable(destination)
         _fsync_directory(directory)
     finally:
         if os.path.exists(temporary):
@@ -870,6 +879,8 @@ def run_pack(
     destination_apk = os.path.join(release_dir, str(manifest["apkPath"]))
     if os.path.realpath(apk) != os.path.realpath(destination_apk):
         atomic_copy_file(apk, destination_apk)
+    else:
+        make_apk_readable(destination_apk)
     atomic_write_text(manifest_path, render_manifest_json(manifest))
 
     _print_pack_ok(manifest, release_dir, destination_apk, channel_abi)
@@ -1004,6 +1015,8 @@ def run_pack_dual(
         destination = os.path.join(release_dir, names[abi])
         if os.path.realpath(inputs[abi]) != os.path.realpath(destination):
             atomic_copy_file(inputs[abi], destination)
+        else:
+            make_apk_readable(destination)
         destinations[abi] = destination
     for abi in reversed(SUPPORTED_ABIS):  # armeabi-v7a 先、arm64-v8a(legacy latest.json) 最后
         atomic_write_text(

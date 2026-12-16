@@ -41,6 +41,11 @@ def _resolve_revs(root: Path, revs: Sequence[str]) -> list[str]:
     return resolved
 
 
+def _reviewed_email(email: str) -> bool:
+    return email.lower() == 'noreply@github.com' or re.fullmatch(
+        r'[^@\s]+@users\.noreply\.github\.com', email, re.IGNORECASE) is not None
+
+
 def check_history(root: Path, *, all_refs: bool = False,
                   revs: Sequence[str] | None = None,
                   legacy_blobs: set[str] | None = None) -> list[tuple[str, str]]:
@@ -85,9 +90,15 @@ def check_history(root: Path, *, all_refs: bool = False,
     for line in metadata.decode('utf-8', errors='replace').splitlines():
         commit, author, committer = line.split('\0')
         for role, email in (('author', author), ('committer', committer)):
-            if email.lower() != 'noreply@github.com' and re.fullmatch(
-                    r'[^@\s]+@users\.noreply\.github\.com', email, re.IGNORECASE) is None:
+            if not _reviewed_email(email):
                 findings.append((f'unreviewed-{role}-email', commit))
+    if all_refs:
+        tags = git(root, 'for-each-ref', '--format=%(objecttype)%00%(objectname)%00%(taggeremail)')
+        for line in sorted(set(tags.splitlines())):
+            kind, oid, email = line.split(b'\0')
+            if kind == b'tag' and not _reviewed_email(
+                    email.decode('utf-8', errors='replace').removeprefix('<').removesuffix('>')):
+                findings.append(('unreviewed-tagger-email', oid.decode('ascii')))
     return findings
 
 
