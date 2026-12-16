@@ -49,6 +49,8 @@ internal class CatalogSnapshot(
             removeIds.forEach(final::remove)
             final[keep.id] = keep
         }
+        // Filter after identity resolution so a local source can keep its Hub channel.
+        final.values.removeAll { it.sources.isEmpty() }
         if (dedupe) {
             // A previous alias merge may have left just one row under a local id.
             for (row in final.values.toList()) {
@@ -83,7 +85,7 @@ internal class CatalogSnapshot(
         val removedIds = stored.keys.filterNot(final::containsKey)
         val hubReplacements = buildMap {
             for ((keep, removeIds) in plans) {
-                if (!HubChannelIdentity.isAuthoritative(keep.identityKey)) continue
+                if (keep.sources.isEmpty() || !HubChannelIdentity.isAuthoritative(keep.identityKey)) continue
                 for (id in removeIds) {
                     if (id in stored && id !in saved) put(id, saved.getValue(keep.id))
                 }
@@ -188,13 +190,8 @@ internal class MergeCursor(current: List<ChannelVariantInput>) {
 
     fun rows(): List<ChannelVariantInput> = buckets.values.flatten()
 
-    /** Only a full Hub replacement supplies an explicit (possibly empty) membership set. */
-    fun populated(placeholderIds: Set<String>? = null): List<ChannelVariantInput> =
-        rows().filter { it.shouldRetain(placeholderIds) }
+    fun populated(): List<ChannelVariantInput> = rows().filter { it.sources.isNotEmpty() }
 }
-
-internal fun ChannelVariantInput.shouldRetain(placeholderIds: Set<String>? = null): Boolean =
-    sources.isNotEmpty() || (placeholderIds?.contains(id) ?: HubChannelIdentity.isAuthoritative(identityKey))
 
 internal object CatalogSourceCodec {
     fun decode(decrypted: String): List<CatalogSource> {

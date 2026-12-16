@@ -152,6 +152,28 @@ class TestBitstream(unittest.TestCase):
             self.assertEqual(info['av_pts_skew_ms'], 20)
             self.assertIsNone(info['audio_pts_jumps'])
 
+    def test_pes_before_tables_uses_late_codecs_without_restarting_pts(self):
+        for hevc, kind, codec in ((False, 15, 'AAC'), (True, 3, 'MP3')):
+            with self.subTest(codec=codec):
+                tables = timed_ts([], audio_type=kind, hevc=hevc)[:376]
+                early = timed_pes(256, 9000, b'') + timed_pes(257, 9900, b'')
+                nal = b'\x2a\x01' if hevc else b'\x65\x88'
+                late = timed_pes(256, 36000, b'\0\0\1' + nal)
+                late += timed_pes(257, 18000, b'\xff\xfb\x90\0')
+                late += timed_pes(257, 27000, b'\xff\xfd\x80\0')
+                info = bitstream.inspect_ts(early + tables + late)
+                self.assertEqual(info['audio_codec'], codec)
+                self.assertEqual(info['first_idr_ms'], 300)
+                self.assertEqual(info['av_pts_skew_ms'], 10)
+                self.assertEqual(info['audio_pts_jumps'], 0)
+
+    def test_late_tables_also_apply_to_continuation_packets(self):
+        tables = timed_ts([], audio_type=4)[:376]
+        early = timed_pes(256, 0, b'') + timed_pes(257, 0, b'')
+        late = packet(256, b'\0\0\1\x65', False) + packet(257, b'\xff\xfb\x90\0', False)
+        info = bitstream.inspect_ts(early + tables + late)
+        self.assertEqual((info['first_idr_ms'], info['audio_codec']), (0, 'MP3'))
+
     def test_bounded_scan_cannot_infer_missing_key_or_audio_end_from_prefix(self):
         head = timed_ts([0], key_ms=None)
         body = head + timed_pes(256, 9000, b'\0\0\1\x65\x88') + timed_pes(257, 9000, b'')
@@ -331,6 +353,13 @@ class TestQuality(unittest.TestCase):
         limits = self.cfg.settings['limits']
         self.assertEqual((limits['net_concurrency'], limits['media_concurrency']), (16, 3))
         net = FakeNet()
+        client = NetClient(self.cfg)
+
+        def fetch(url, **kwargs):
+            if kwargs.get('require_complete'):
+                kwargs['timing']['first_byte'] = time.monotonic()
+            return (*net.fetch(url), url)
+
         for requested, expected in ((3, 3), (0, 1), (20, 16)):
             with self.subTest(requested=requested):
                 limits['media_concurrency'] = requested
@@ -338,10 +367,11 @@ class TestQuality(unittest.TestCase):
                 net.data[url.split('/')[-1]] = MASTER
                 self.source(url)
                 gate = Mock(wraps=threading.BoundedSemaphore(expected))
-                with (patch('app.verifier.threading') as threads,
+                with (patch.object(client, 'fetch_ex', side_effect=fetch),
+                      patch('app.verifier.threading') as threads,
                       patch('app.verifier.ThreadPoolExecutor', wraps=ThreadPoolExecutor) as pool):
                     threads.BoundedSemaphore.return_value = gate
-                    stats = Verifier(self.cfg, self.db, net).run()
+                    stats = Verifier(self.cfg, self.db, client).run()
                 self.assertEqual(stats['ok'], 1)
                 pool.assert_called_once_with(max_workers=16)
                 threads.BoundedSemaphore.assert_called_once_with(expected)
@@ -410,7 +440,7 @@ class TestQuality(unittest.TestCase):
             ('live.mpd', DYNAMIC_MPD, b'<MPD type="static"/>', '点播(static)'),
         ):
             with self.subTest(reason=reason), patch('app.verifier.time') as clock:
-                clock.monotonic.side_effect = [0, 0, 0, 2, 2]
+                clock.monotonic.side_effect = [0, 0, 0, 2, 2, 2]
                 net, gate = FakeNet(), Mock()
                 final = ROOT+'redirect/'+path
                 net.fetch_ex = Mock(side_effect=[(200, initial, '', final), (200, refreshed, '', final)])
@@ -433,7 +463,7 @@ class TestQuality(unittest.TestCase):
         for path, body in (('live.m3u8', MEDIA), ('live.mpd', DYNAMIC_MPD)):
             for end in (3, 60):
                 with self.subTest(path=path, end=end), patch('app.verifier.time') as clock:
-                    clock.monotonic.side_effect = [0, 0, 0, 2, 2, end]
+                    clock.monotonic.side_effect = [0, 0, 0, 2, 2, 2, end]
                     net, gate = FakeNet(), Mock()
                     url = ROOT+path
                     net.fetch = Mock(side_effect=[(200, body, ''), HTTPError(url, 503, 'busy', {}, None)])
@@ -757,19 +787,19 @@ class TestQuality(unittest.TestCase):
         after_key = f'reverify_after:{sid}'
         lineup = 'SELECT 1 FROM lineups WHERE source_id=?'
         self.assertTrue(self.db.query(lineup, (sid,)))
-        for attempt in range(2 if retry else 1):
+        for attempt in range(3 if retry else 1):
             result = probe(net, row['url'])
             reason = 'key_unreachable' if route == 'aes' else 'init_undetermined'
             self.assertEqual(result.get('verdict_reason'), reason)
             self.assertEqual(self.verifier.record(row, result, 1), 'abnormal')
             row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-            if retry and not attempt:
+            if retry and attempt < 2:
                 self.assertEqual(row['status'], 'active')
                 self.assertIsNone(row['media_verified_at'])
-                self.assertEqual(self.db.get_meta(key), '1')
+                self.assertEqual(self.db.get_meta(key), str(attempt + 1))
                 self.assertIsNotNone(self.db.get_meta(after_key))
                 self.assertTrue(self.db.query(lineup, (sid,)))
-                # 180s 二次确认冷却期内不得被提前选中；到期后才进入复验队列
+                # 600s 逐源确认冷却期内不得被提前选中；到期后才进入复验队列
                 self.assertNotIn(sid, [r['id'] for r in self.verifier._active_reverify()])
                 self.db.set_meta(after_key, iso_plus_seconds(-1))
                 self.assertIn(sid, [r['id'] for r in self.verifier._active_reverify()])
@@ -778,7 +808,7 @@ class TestQuality(unittest.TestCase):
         self.assertIsNone(self.db.get_meta(after_key))
         self.assertFalse(self.db.query(lineup, (sid,)))
 
-    def test_active_init_and_key_transport_failures_get_one_retry(self):
+    def test_active_init_and_key_transport_failures_get_two_retries(self):
         for route in ('fmp4', 'fmp4_audio', 'dash', 'aes'):
             for error in (TimeoutError(), HTTPError(ROOT, 503, 'busy', {}, None)):
                 with self.subTest(route=route, error=error):
@@ -929,6 +959,36 @@ class TestQuality(unittest.TestCase):
                                                         'av_pts_skew_ms', 'audio_pts_jumps')],
                                      [525, 0, 100, 5, 0])
 
+    def test_refreshed_playlist_restarts_startup_clock_for_hls_and_dash(self):
+        from test_verifier_dash import _dash_net
+        for dash in (False, True):
+            client, gate = NetClient(self.cfg), Mock()
+            net = _dash_net() if dash else FakeNet()
+            now = 0
+
+            def wait(timeout):
+                nonlocal now
+                now += 2
+                return True
+
+            def fetch(url, **kwargs):
+                nonlocal now
+                if kwargs.get('require_complete'):
+                    kwargs['timing']['first_byte'] = now + .05
+                    now += .1
+                else:
+                    now += .2
+                return net.fetch_ex(url) if dash else (*net.fetch(url), url)
+
+            gate.acquire.side_effect = wait
+            with (self.subTest(dash=dash), patch.object(client, 'fetch_ex', side_effect=fetch) as call,
+                  patch('app.verifier.time') as clock):
+                clock.monotonic.side_effect = lambda: now
+                result = probe(_RoundNet(client, 60, 8, gate), 'http://x/v.mpd' if dash else ROOT+'master')
+                self.assertEqual(call.call_count, 6)
+                # One new playlist, DASH init if applicable, then first media byte.
+                self.assertEqual(result['startup_ms'], 450 if dash else 250)
+
     def test_ttfb_and_completeness_reach_the_real_client_interface(self):
         client = NetClient(self.cfg)
         data = FakeNet().data
@@ -1063,9 +1123,10 @@ class TestQuality(unittest.TestCase):
         self.health.rebuild_lineups()
         self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
 
-    def test_slow_hd_retries_after_two_hours_before_unverified_in_same_tier(self):
+    def test_slow_hd_with_backup_retries_after_one_hour_before_unverified_in_same_tier(self):
         self.assertEqual(self.cfg.settings['quality']['min_deliverable_height'], 1080)
-        self.assertEqual(self.cfg.settings['slow_reverify_hours'], 2)
+        self.assertEqual(self.cfg.settings['slow_reverify_hours'], 1)
+        self.activate(ROOT+'active1', ratio=.8, startup_ms=150)
         unverified = self.source(ROOT+'new')
         self.db.execute('UPDATE sources SET score=999 WHERE id=?', (unverified['id'],))
         slow = self.source(ROOT+'slow')
@@ -1080,26 +1141,61 @@ class TestQuality(unittest.TestCase):
             return [r['id'] for r in self.verifier._select_batch(2)]
 
         self.db.execute('UPDATE sources SET last_verified=? WHERE verdict_reason IS NOT NULL',
-                        (iso_plus_hours(-1),))
+                        (iso_plus_seconds(-59 * 60),))
         self.assertEqual(selected(), [unverified['id']])
         self.db.execute('UPDATE sources SET last_verified=? WHERE verdict_reason IS NOT NULL',
-                        (iso_plus_hours(-2),))
+                        (iso_plus_hours(-1),))
         self.assertEqual(selected(), [short['id'], unverified['id']])
         self.cfg.settings['slow_reverify_hours'] = 4
         self.assertEqual(selected(), [unverified['id']])
-        self.cfg.settings['slow_reverify_hours'] = 2
+        self.cfg.settings['slow_reverify_hours'] = 1
         self.db.execute('UPDATE sources SET backoff_until=? WHERE id=?', (iso_plus_hours(1), short['id']))
         self.assertEqual(selected(), [slow['id'], unverified['id']])
         self.db.execute("UPDATE sources SET channel_key='CCTV2' WHERE id=?", (unverified['id'],))
         self.cfg.channels['channels'] = ['CCTV1', 'CCTV2']
-        self.activate(ROOT+'active1', ratio=.8)
         self.activate(ROOT+'active2', ratio=.8)
         self.assertEqual(selected(), [unverified['id'], slow['id']])
         self.db.execute("UPDATE sources SET channel_key='CCTV1' WHERE id=?", (unverified['id'],))
         self.assertEqual(selected(), [slow['id'], unverified['id']])
 
+    def test_previously_qualified_candidate_cooldown_follows_live_coverage(self):
+        row = self.activate(startup_ms=50, ratio=.259)
+        self.assertEqual(self.verifier.record(row, dict(alive=False, why='非m3u8'), 1), 'fail')
+        saved = self.db.query_one('SELECT status,quality_tier,verdict_reason,backoff_until FROM sources')
+        self.assertEqual(saved, dict(status='candidate', quality_tier='qualified',
+                                     verdict_reason=None, backoff_until=None))
+        fresh = self.source(ROOT+'fresh')
+        self.db.execute('UPDATE sources SET score=999 WHERE id=?', (fresh['id'],))
+
+        def selected(minutes):
+            self.db.execute('UPDATE sources SET last_verified=? WHERE id=?',
+                            (iso_plus_seconds(-minutes * 60), row['id']))
+            return [r['id'] for r in self.verifier._select_batch(2)]
+
+        self.assertEqual(selected(14), [fresh['id']])
+        self.assertEqual(selected(15), [row['id'], fresh['id']])
+        self.assertEqual(self.verifier._select_batch(1)[0]['id'], row['id'])
+        self.activate(ROOT+'backup', startup_ms=100)
+        self.cfg.settings['slow_reverify_hours'] = 3
+        self.assertEqual(selected(179), [fresh['id']])
+        self.assertEqual(selected(180), [row['id'], fresh['id']])
+
+    def test_qualified_retry_respects_backoff_rejections_and_unverified_sources(self):
+        for name, reason, backoff, tier in (
+            ('blocked', None, iso_plus_hours(1), 'qualified'),
+            ('denied', 'expired', None, 'qualified'),
+            ('new', None, None, 'unverified'),
+            ('bad', None, None, 'rejected'),
+        ):
+            row = self.source(ROOT+name)
+            self.db.execute("""UPDATE sources SET last_verified=?,quality_tier=?,
+                               verdict_reason=?,backoff_until=? WHERE id=?""",
+                            (iso_plus_hours(-3), tier, reason, backoff, row['id']))
+        self.assertEqual(self.verifier._select_batch(10), [])
+
     def test_fast_retry_never_outlasts_normal_cache(self):
         self.cfg.settings.update(verify_cache_hours=1, slow_reverify_hours=4)
+        self.activate(ROOT+'backup', startup_ms=100)
         row = self.source()
         self.assertEqual(self.verifier.record(row, dict(HD_MEDIA, alive=True, av='video', ratio=1.2), 42),
                          'abnormal')
@@ -1107,65 +1203,65 @@ class TestQuality(unittest.TestCase):
         self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-1),))
         self.assertEqual([r['id'] for r in self.verifier._select_batch(1)], [row['id']])
 
-    def test_chronic_slow_retries_leave_room_for_new_source_and_exhaust_once(self):
-        self.cfg.settings['limits']['verify_batch'] = 2
+    def test_repeated_slow_and_incomplete_retries_survive_legacy_exhaustion(self):
         old, fresh, new = [self.source(ROOT+name) for name in ('old', 'fresh', 'new')]
         slow = dict(HD_MEDIA, alive=True, av='video', container='hls', ratio=1.1)
-        self.verifier.record(fresh, slow, 1)
-        old_key, fresh_key = [f"slow_retry:{r['id']}" for r in (old, fresh)]
-        self.assertEqual(self.db.get_meta(fresh_key), 'pending')
-        self.db.execute("UPDATE sources SET last_verified=? WHERE id=?", (iso_plus_hours(-2), fresh['id']))
-        # Simulate a pre-upgrade row. Its older timestamp wins despite the lower score.
-        self.db.execute("""UPDATE sources SET verdict_reason='slow',height=1080,has_audio=1,
-                        last_verified=?,score=1 WHERE id=?""", (iso_plus_hours(-5), old['id']))
-        self.assertIsNone(self.db.get_meta(old_key))
+        short = dict(slow, ratio=.2, verdict_reason='incomplete_samples')
+        self.verifier.record(old, slow, 1)
+        self.verifier.record(fresh, short, 1)
+        self.db.execute('UPDATE sources SET last_verified=? WHERE id=?', (iso_plus_hours(-2), fresh['id']))
+        self.db.execute('UPDATE sources SET last_verified=?,score=1 WHERE id=?', (iso_plus_hours(-5), old['id']))
+        self.db.set_meta(f"slow_retry:{old['id']}", 'exhausted')
         self.assertEqual([r['id'] for r in self.verifier._select_batch(2)], [old['id'], new['id']])
-        self.assertEqual([r['id'] for r in self.verifier._select_batch(1)], [new['id']])
-
-        def check(net, url, ua, **kwargs):
-            return dict(slow, ratio=.6) if url == new['url'] else slow
-
-        verifier = Verifier(self.cfg, self.db, FakeNet())
-        with patch('app.verifier.probe', side_effect=check):
-            first = verifier.run()
-            self.assertEqual((first['batch'], first['ok'], first['abnormal']), (2, 1, 1))
-            self.assertEqual(self.db.get_meta(old_key), 'exhausted')
-            self.assertEqual(self.db.get_meta(fresh_key), 'pending')
-            self.assertEqual(self.db.query_one("SELECT id FROM sources WHERE status='active'")['id'], new['id'])
-            self.db.execute("UPDATE sources SET last_verified=? WHERE id=?", (iso_plus_hours(-2), old['id']))
-            self.db.execute("UPDATE sources SET last_verified=? WHERE id=?", (iso_plus_hours(-4), fresh['id']))
-            second = verifier.run()
-            self.assertEqual((second['batch'], second['abnormal']), (1, 1))
-            self.assertEqual(self.db.get_meta(fresh_key), 'exhausted')
-            self.db.execute("UPDATE sources SET last_verified=? WHERE status='candidate'", (iso_plus_hours(-23),))
-            self.assertEqual(verifier._select_batch(2), [])
-            self.db.execute("UPDATE sources SET last_verified=? WHERE status='candidate'", (iso_plus_hours(-24),))
-            self.assertEqual(verifier.run()['abnormal'], 2)
-        self.db.execute("UPDATE sources SET last_verified=? WHERE status='candidate'", (iso_plus_hours(-2),))
-        self.assertEqual(verifier._select_batch(2), [])
+        self.assertEqual([r['id'] for r in self.verifier._select_batch(1)], [old['id']])
+        self.assertEqual([r['id'] for r in self.verifier._select_batch(2, recovery_only=True)],
+                         [old['id'], fresh['id']])
+        for result in (short, slow, slow):
+            self.assertEqual(self.verifier.record(old, result, 1), 'abnormal')
+            for minutes, eligible in ((14, False), (15, True)):
+                self.db.execute('UPDATE sources SET last_verified=? WHERE id=?',
+                                (iso_plus_seconds(-minutes * 60), old['id']))
+                ids = [r['id'] for r in self.verifier._select_batch(2, recovery_only=True)]
+                self.assertEqual(old['id'] in ids, eligible)
+                self.assertNotIn(new['id'], ids)
+        self.assertEqual(self.verifier.record(old, dict(slow, ratio=.6), 1), 'ok')
+        self.assertEqual(self.db.query_one("SELECT id FROM sources WHERE status='active'")['id'], old['id'])
+        self.assertEqual(self.verifier.record(fresh, slow, 1), 'abnormal')
+        self.assertIsNone(self.db.get_meta(f"slow_retry:{fresh['id']}"))
+        self.db.execute('UPDATE sources SET last_verified=? WHERE id=?', (iso_plus_seconds(-900), fresh['id']))
+        self.assertEqual(self.verifier._select_batch(2, recovery_only=True), [])
+        self.db.execute('UPDATE sources SET last_verified=? WHERE id=?', (iso_plus_hours(-1), fresh['id']))
+        self.assertEqual([r['id'] for r in self.verifier._select_batch(2)], [fresh['id'], new['id']])
         for row in self.db.query("SELECT fail_streak,backoff_until FROM sources WHERE status='candidate'"):
             self.assertEqual(row, dict(fail_streak=0, backoff_until=None))
 
-    def test_slow_retry_tracks_consecutive_reasons_independently_of_eligibility(self):
-        row = self.source(ROOT+'retry-state')
-        key = f"slow_retry:{row['id']}"
-        slow = dict(HD_MEDIA, alive=True, av='video', ratio=.96)
-        incomplete = dict(slow, verdict_reason='incomplete_samples', has_audio=None,
-                          audio_incomplete=True)
-        self.assertEqual(self.verifier.record(row, incomplete, 1), 'abnormal')
-        self.assertEqual(self.db.get_meta(key), 'pending')
-        self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-2),))
-        self.assertEqual(self.verifier._select_batch(2), [])  # No confirmed audio.
-        # A pending retry alone is sufficient, even if the previous reason is absent.
-        self.db.execute('UPDATE sources SET verdict_reason=NULL')
-        self.assertEqual(self.verifier.record(row, slow, 1), 'abnormal')
-        self.assertEqual(self.db.get_meta(key), 'exhausted')
-        self.assertEqual(self.verifier.record(row, dict(slow, has_audio=False), 1), 'abnormal')
-        self.assertIsNone(self.db.get_meta(key))
-        self.assertEqual(self.verifier.record(row, slow, 1), 'abnormal')
-        self.assertEqual(self.db.get_meta(key), 'pending')
-        self.assertEqual(self.verifier.record(row, dict(slow, ratio=.6), 1), 'ok')
-        self.assertIsNone(self.db.get_meta(key))
+    def test_recovery_round_transport_outage_does_not_consume_retries(self):
+        for i in range(3):
+            self.source(ROOT+str(i))
+        self.db.execute("UPDATE sources SET quality_tier='qualified',last_verified=?",
+                        (iso_plus_seconds(-900),))
+        before = self.db.query('SELECT * FROM sources ORDER BY id')
+        self.verifier.net = FakeNet()
+        with patch('app.verifier.probe', return_value=dict(alive=False, why='TimeoutError')):
+            stats = self.verifier.run_recovery()
+        self.assertEqual(stats['batch'], 3)
+        self.assertTrue(stats['circuit_open'])
+        self.assertFalse(stats['changed'])
+        self.assertEqual(self.db.query('SELECT * FROM sources ORDER BY id'), before)
+        self.assertFalse(self.db.query('SELECT 1 FROM verifications'))
+
+    def test_unverified_and_missing_audio_keep_normal_cache_even_without_coverage(self):
+        wild = self.source(ROOT+'wild')
+        incomplete = self.source(ROOT+'incomplete')
+        self.assertEqual(self.verifier.record(wild, dict(alive=False, why='TimeoutError'), 1), 'fail')
+        short = dict(HD_MEDIA, alive=True, av='video', verdict_reason='incomplete_samples',
+                     has_audio=None, audio_incomplete=True)
+        self.assertEqual(self.verifier.record(incomplete, short, 1), 'abnormal')
+        for hours in (1, 23, 24):
+            self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-hours),))
+            self.assertEqual(self.verifier._select_batch(20, recovery_only=True), [])
+            expected = {wild['id'], incomplete['id']} if hours == 24 else set()
+            self.assertEqual({r['id'] for r in self.verifier._select_batch(20)}, expected)
 
     def test_fast_retry_resolution_labels_target_filter_and_spare_capacity(self):
         cases = [(1920, 1072, '1080p'), (1440, 1080, None), (3840, 1600, '4K'),
@@ -1335,7 +1431,7 @@ class TestQuality(unittest.TestCase):
     def test_recovery_prioritizes_media_recheck_only_after_dead(self):
         for status in ('flaky', 'dead'):
             with self.subTest(status=status):
-                row = self.activate(ROOT+status)
+                row = self.activate(ROOT+status, startup_ms=100)
                 self.db.execute('UPDATE sources SET status=? WHERE id=?', (status, row['id']))
                 for _ in range(self.cfg.settings['health']['recover_ok_streak']):
                     current = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
@@ -1375,8 +1471,8 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.db.query_one('SELECT source_id FROM lineups')['source_id'], row['id'])
 
     def test_hub_feedback_reverification_and_status(self):
-        row = self.activate()
-        other = self.activate(ROOT+'else')
+        row = self.activate(startup_ms=100)
+        other = self.activate(ROOT+'else', startup_ms=100)
         hub = Hub(self.cfg, self.db)
         for event in (dict(outcome='fail'), dict(outcome='partial'), dict(freeze_seconds=1)):
             self.db.execute('UPDATE sources SET media_verified_at=?', (utcnow(),))
@@ -1489,7 +1585,7 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(report['qualified'], 0)
         self.assertEqual(report['channels'][0]['routes'][0]['result'], 'incomplete_samples')
 
-    def test_active_slow_reverify_preserves_lineup_once_and_success_resets_grace(self):
+    def test_active_slow_reverify_preserves_lineup_twice_and_success_resets_grace(self):
         row = self.activate()
         self.health.rebuild_lineups()
         self.db.execute('UPDATE sources SET media_verified_at=?', (iso_plus_hours(-13),))
@@ -1508,6 +1604,9 @@ class TestQuality(unittest.TestCase):
                 self.assertEqual(queued[field], row[field])
             self.assertEqual(self.db.query('SELECT ratio FROM throughput_checks'), [{'ratio': .2}])
             self.assertTrue(self.db.query('SELECT 1 FROM lineups'))
+            self.assertEqual(verifier.run()['abnormal'], 1)
+            self.assertEqual(self.db.get_meta(key), '2')
+            self.db.set_meta(after_key, iso_plus_seconds(-1))
             check.return_value = dict(slow, ratio=.2)
             self.assertEqual(verifier.run()['ok'], 1)
             self.assertIsNone(self.db.get_meta(key))
@@ -1516,6 +1615,10 @@ class TestQuality(unittest.TestCase):
             check.return_value = slow
             self.assertEqual(verifier.run()['abnormal'], 1)
             self.assertTrue(self.db.query('SELECT 1 FROM lineups'))
+            self.db.set_meta(after_key, iso_plus_seconds(-1))
+            self.assertEqual(verifier.run()['abnormal'], 1)
+            self.assertTrue(self.db.query('SELECT 1 FROM lineups'))
+            self.assertEqual(self.db.get_meta(key), '2')
             self.db.set_meta(after_key, iso_plus_seconds(-1))
             self.assertEqual(verifier.run()['abnormal'], 1)
         self.assertIsNone(self.db.get_meta(key))
@@ -1587,23 +1690,23 @@ class TestQuality(unittest.TestCase):
                 self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?',
                                 (iso_plus_hours(-13), sid))
                 health.rebuild_lineups()
-                for attempt in (1, 2):
+                for attempt in (1, 2, 3):
                     current = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
                     alive, latency, reason = health.probe_alive(current['url'])
                     self.assertTrue(alive)
                     health.on_check(current, alive, latency, reason)
                     queued, = self.verifier._active_reverify()
                     self.assertEqual(queued['fail_streak'], 0)
-                    self.assertEqual(self.db.get_meta(key), None if attempt == 1 else '1')
+                    self.assertEqual(self.db.get_meta(key), None if attempt == 1 else str(attempt - 1))
                     result = probe_m3u8(net, queued['url'], None)
                     self.assertEqual(result['verdict_reason'], 'incomplete_samples')
                     self.assertEqual(self.verifier.record(queued, result, 1), 'abnormal')
                     saved = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-                    if attempt == 1:
+                    if attempt < 3:
                         self.assertEqual(saved['status'], 'active')
                         self.assertIsNone(saved['media_verified_at'])
                         self.assertEqual(saved['fail_streak'], 0)
-                        self.assertEqual(self.db.get_meta(key), '1')
+                        self.assertEqual(self.db.get_meta(key), str(attempt))
                         self.assertIsNotNone(self.db.get_meta(after_key))
                         self.assertTrue(self.db.query('SELECT 1 FROM lineups WHERE source_id=?', (sid,)))
                         health.on_check(saved, False, 1, 'timeout')
@@ -1742,6 +1845,40 @@ class TestQuality(unittest.TestCase):
             net.data[k] = tag + footer + aac + bytes([i])
         self.assertEqual(classify_verdict(probe_m3u8(net, ROOT+'master', None), {})[0], 'ok')
 
+    def test_v13_backfill_uses_normal_quota_and_never_blocks_subscription(self):
+        primary = self.activate(ROOT+'primary', startup_ms=300)
+        stale = self.activate(ROOT+'stale', startup_ms=100)
+        missing = self.activate(ROOT+'missing', startup_ms=None)
+        complete = self.activate(ROOT+'complete', startup_ms=0)
+        now = utcnow()
+        for rank, row in enumerate((primary, stale, missing, complete)):
+            self.db.execute('INSERT INTO lineups VALUES (?,?,?,?)', ('CCTV1', row['id'], rank, now))
+        self.db.execute('UPDATE sources SET media_verified_at=? WHERE id IN (?,?)',
+                        (iso_plus_hours(-13), primary['id'], stale['id']))
+        self.cfg.settings['active_reverify_per_round'] = 2
+        picked = self.verifier._active_reverify()
+        self.assertEqual([r['id'] for r in picked], [primary['id'], missing['id']])
+        self.assertEqual(picked[1]['media_verified_at'], missing['media_verified_at'])
+        self.assertEqual(picked[1]['quality_tier'], 'qualified')
+        self.assertEqual(Hub(self.cfg, self.db).subscription_response('hls-ts')[0], 200)
+        self.verifier.record(missing, dict(HD_MEDIA, alive=True, av='video', startup_ms=50), 1)
+        self.assertEqual([r['id'] for r in self.verifier._active_reverify()], [primary['id'], stale['id']])
+        self.cfg.settings['active_reverify_per_round'] = 0
+        self.db.execute('UPDATE sources SET startup_ms=NULL')
+        self.assertEqual(self.verifier._active_reverify(), [])
+
+    def test_v13_backfill_cannot_spend_legacy_migration_extra_quota(self):
+        migrated = self.activate(ROOT+'legacy', startup_ms=None)
+        self.db.execute("UPDATE sources SET quality_tier='pending',media_verified_at=NULL WHERE id=?",
+                        (migrated['id'],))
+        for i in range(3):
+            row = self.activate(ROOT+'missing'+str(i), startup_ms=None)
+            self.db.execute('INSERT INTO lineups VALUES (?,?,?,?)', ('CCTV1', row['id'], i, utcnow()))
+        self.cfg.settings['active_reverify_per_round'] = 1
+        self.cfg.settings['limits']['verify_batch'] = 5
+        self.assertEqual([r['id'] for r in self.verifier._active_reverify()], [migrated['id']])
+        self.assertEqual(Hub(self.cfg, self.db).subscription_response('hls-ts')[0], 200)
+
     def test_active_reverify_prioritizes_feedback_flagged_over_stale_rank0(self):
         """事件驱动复验：同一频道内被回流清空 media_verified_at 的 rank=2 路线严格优先于超龄 rank=0。"""
         r0 = self.activate(ROOT + 'r0')
@@ -1758,33 +1895,43 @@ class TestQuality(unittest.TestCase):
         picked = self.verifier._active_reverify()
         self.assertEqual([r['id'] for r in picked], [r2['id']])
 
-    def test_active_reverify_first_strike_sets_retry_pending_without_demote(self):
-        """活跃复验首次失败（streak < 2）不降级，记录按源 180s 二次确认冷却窗口，到期后二次失败才降级。"""
-        row = self.activate(ROOT + 'slow1')
-        after_key = f"reverify_after:{row['id']}"
-        self.db.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (row['id'],))
+    def test_active_transport_failures_need_three_attempts_at_confirmation_intervals(self):
+        import datetime
+        row = self.activate(ROOT+'unstable', startup_ms=50)
+        self.health.rebuild_lineups()
+        sid = row['id']
+        self.db.execute('UPDATE sources SET media_verified_at=NULL WHERE id=?', (sid,))
         self.verifier.net = FakeNet()
-        slow = dict(HD_MEDIA, alive=True, av='video', ratio=0.95)
-        with patch('app.verifier.probe', return_value=slow):
-            res1 = self.verifier.run_active_reverify()
-        self.assertEqual(res1['reverify_retry_pending'], 1)
-        self.assertEqual(res1['demoted'], 0)
-        cur = self.db.query_one('SELECT status, media_verified_at FROM sources WHERE id=?', (row['id'],))
-        self.assertEqual((cur['status'], cur['media_verified_at']), ('active', None))
-        self.assertIsNotNone(self.db.get_meta(after_key))
-        # 冷却窗未到前：立即再次复验不得提前判二击降级
-        with patch('app.verifier.probe', return_value=slow):
-            res_early = self.verifier.run_active_reverify()
-        self.assertEqual(res_early['batch'], 0)
-        self.assertEqual(res_early['demoted'], 0)
-        # 满 180s 确认窗口后，第 2 次连续确认失败才降级并清除冷却锚点
-        self.db.set_meta(after_key, iso_plus_seconds(-1))
-        with patch('app.verifier.probe', return_value=slow):
-            res2 = self.verifier.run_active_reverify()
-        self.assertEqual(res2['demoted'], 1)
-        cur2 = self.db.query_one('SELECT status FROM sources WHERE id=?', (row['id'],))
-        self.assertEqual(cur2['status'], 'candidate')
-        self.assertIsNone(self.db.get_meta(after_key))
+        now = datetime.datetime(2026, 12, 16, 12, tzinfo=datetime.timezone.utc)
+        self.assertEqual(self.verifier._reverify_confirm_seconds(), 600)
+        with (patch('app.verifier._now_utc', side_effect=lambda: now),
+              patch('app.verifier.probe', return_value=dict(alive=False, why='TimeoutError')) as probe):
+            for attempt in (1, 2):
+                res = self.verifier.run_active_reverify()
+                self.assertEqual((res['reverify_retry_pending'], res['demoted']), (1, 0))
+                cur = self.db.query_one('SELECT status,media_verified_at,score FROM sources WHERE id=?', (sid,))
+                self.assertEqual(cur, dict(status='active', media_verified_at=None, score=row['score']))
+                self.assertTrue(self.db.query('SELECT 1 FROM lineups WHERE source_id=?', (sid,)))
+                self.assertEqual(self.db.get_meta(f'verify_fail_streak:{sid}'), str(attempt))
+                self.assertEqual(self.verifier.next_reverify_retry_delay(), 600)
+                now += datetime.timedelta(seconds=599)
+                self.assertEqual(self.verifier.run_active_reverify()['batch'], 0)
+                now += datetime.timedelta(seconds=1)
+            self.assertEqual(self.verifier.run_active_reverify()['demoted'], 1)
+            self.assertEqual(probe.call_count, 3)
+        self.assertEqual(self.db.query_one('SELECT status,quality_tier,backoff_until FROM sources'),
+                         dict(status='candidate', quality_tier='qualified', backoff_until=None))
+        self.assertFalse(self.db.query('SELECT 1 FROM lineups'))
+        self.assertIsNone(self.db.get_meta(f'reverify_after:{sid}'))
+        self.assertIsNone(self.db.get_meta(f'verify_fail_streak:{sid}'))
+        self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_seconds(-900),))
+        queued, = self.verifier._select_batch(20, recovery_only=True)
+        self.assertEqual(queued['id'], sid)
+        self.verifier.record(queued, dict(alive=False, why='TimeoutError'), 1)
+        self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_hours(-25),))
+        self.assertTrue(self.db.query_one('SELECT backoff_until FROM sources')['backoff_until'])
+        self.assertEqual(self.verifier._select_batch(20, recovery_only=True), [])
+        self.assertEqual(self.verifier._select_batch(20), [])
 
 
 class TestBroadcastTS(unittest.TestCase):

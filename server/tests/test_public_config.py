@@ -67,6 +67,9 @@ class PublicConfigTests(unittest.TestCase):
     def test_example_is_generated_from_safe_defaults(self):
         example = json.loads((SERVER / 'config/settings.example.json').read_text())
         self.assertEqual(DEFAULT_SETTINGS, example)
+        self.assertEqual(example['schedule']['verify_hours'], 0.5)
+        self.assertEqual(example['slow_reverify_hours'], 1)
+        self.assertEqual(example['verify_cache_hours'], 24)
         self.assertNotIn('snippet_host', example['http'])
         self.assertEqual({'enabled': False, 'feedback_token': ''}, example['hub'])
         self.assertEqual({}, example['signed_url_params_by_host'])

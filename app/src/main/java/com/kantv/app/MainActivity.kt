@@ -359,7 +359,6 @@ class MainActivity : AppCompatActivity() {
             },
             // 同一会话自动换源时结算上一条线路，切到非 Hub 来源后停止归因。
             onActiveSourceChanged = { request ->
-                playerView.setKeepContentOnPlayerReset(false)
                 if (request.hubUrlKey != activeFeedbackUrlKey) {
                     finishHubFeedback()
                     activeChannel?.let { beginHubFeedback(it, request) }
@@ -695,8 +694,6 @@ class MainActivity : AppCompatActivity() {
      * 3. 失败后触发一次进程内枢纽快速同步，有新订阅时自动重试一次，彻底失败时优雅回退。
      */
     private fun handlePlaybackStateChanged(state: PlaybackUiState) {
-        // Only bridge a normal channel change. Stop, failure and recovery restore the shutter.
-        if (state !is PlaybackUiState.Loading) playerView.setKeepContentOnPlayerReset(false)
         when (state) {
             is PlaybackUiState.Loading -> {
                 pendingTerminalFallback = null
@@ -1171,7 +1168,6 @@ class MainActivity : AppCompatActivity() {
         currentAttemptRouteSnapshots = emptyList()
         pendingPlayOnStart = null
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
-        playerView.setKeepContentOnPlayerReset(currentPlaybackState is PlaybackUiState.Ready)
         val selection = coordinator.beginSelection(channel.id)
         // beginSelection 使用 notifyIdle=false 软停旧流；此处复位状态并显式释放播放占用标志，
         // 既避免 showFullscreen() 误渲染旧频道的 Ready 状态，也让挂起订阅在读取新线路前落地。

@@ -543,6 +543,7 @@ class Media3PlaybackEngine(
 
     override fun recoverToLive(sessionId: Long) {
         if (sessionId != activeSessionId) return
+        loadErrorPolicy.renderedFirstFrame = false
         player.seekToDefaultPosition()
         player.prepare()
         player.playWhenReady = playbackRequested
@@ -699,8 +700,8 @@ class Media3PlaybackEngine(
         } else {
             activeDrmSessionManager = null
             val mediaSource = if (useHls) {
-                val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                // A live segment can start mid-GOP without the reference pictures for non-IDR slices.
+                val tsFlags = DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
                 HlsMediaSource.Factory(dataSourceFactory)
                     .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))

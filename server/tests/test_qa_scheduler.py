@@ -26,7 +26,7 @@ if ROOT not in sys.path:
 from app import urlkey                      # noqa: E402
 from app.builder import OutputBuilder       # noqa: E402
 from offline_fixtures import HD_MEDIA, write_test_config, make_config  # noqa: E402
-from app.db import Database, utcnow         # noqa: E402
+from app.db import Database, iso_plus_seconds, utcnow         # noqa: E402
 from app.hub import Hub                     # noqa: E402
 from app.scheduler import TASK_ORDER, Scheduler  # noqa: E402
 from app.status import StatusProvider       # noqa: E402
@@ -341,7 +341,7 @@ class TestSchedulerIsolation(unittest.TestCase):
             self.assertIsNone(self.sched._reverify_due_at)
 
     def test_reverify_first_strike_schedules_fast_confirm_retry(self):
-        """活跃复验首次失败后，自动安排 2~5 分钟快确认复验（而非等待 2 小时 verify 周期）。"""
+        """活跃复验首次失败后，默认 10 分钟后再次确认。"""
         self._seed_active()
         calls = []
         self._wire(calls)
@@ -358,8 +358,74 @@ class TestSchedulerIsolation(unittest.TestCase):
             self.sched.tick()
             self.assertIsNotNone(self.sched._reverify_due_at)
             delay = self.sched._reverify_due_at - mono[0]
-            self.assertGreaterEqual(delay, 120.0)
-            self.assertLessEqual(delay, 300.0)
+            self.assertEqual(delay, 600.0)
+
+    def test_confirmation_override_applies_to_scheduler_and_verifier(self):
+        self.sched.cfg.settings['reverify_confirm_seconds'] = 5
+        self.assertEqual(self.sched._reverify_confirm_seconds(), 5)
+        self.assertEqual(self.sched.verifier._reverify_confirm_seconds(), 5)
+
+    def test_recovery_between_hourly_rounds_publishes_only_due_old_sources(self):
+        sched = self.sched
+        sched.cfg.settings['schedule']['verify_hours'] = 1
+        sched.discovery.has_due_url_lists = lambda: False
+        sched.discovery.next_url_list_wait = lambda: None
+        sched.last_run.update(dict.fromkeys(TASK_ORDER, 1000.0))
+        self._seed_active()  # Missing media metrics must not enter a candidate recovery.
+        for name, tier, age in (('old', 'qualified', 900), ('young', 'qualified', 60),
+                                ('wild', 'unverified', 90000)):
+            url = f'https://example.invalid/{name}.m3u8'
+            sched.db.execute("""INSERT INTO sources(url,url_hash,channel_name,channel_key,origin,status,
+                                quality_tier,first_seen,last_seen,last_verified)
+                                VALUES (?,?,'CCTV2','CCTV2','qa','candidate',?,?,?,?)""",
+                             (url, urlkey.url_hash(url), tier, utcnow(), utcnow(), iso_plus_seconds(-age)))
+        good = dict(HD_MEDIA, alive=True, av='video', container='hls', startup_ms=100)
+        with (mock.patch.object(sched.cfg, 'reload'), mock.patch('app.scheduler.time.monotonic') as clock,
+              mock.patch('app.verifier.probe', return_value=good) as probe,
+              mock.patch.object(sched.verifier, 'run') as full,
+              mock.patch.object(sched.verifier, '_select_blacklist_recheck') as blacklist,
+              mock.patch.object(sched.builder, 'build', return_value={'changed': True}) as build):
+            clock.return_value = 1899.0
+            sched.tick()
+            probe.assert_not_called()
+            self.assertEqual(sched._sleep_seconds(), 1)
+            clock.return_value = 1900.0
+            sched.tick()
+            sched.tick()
+            probe.assert_called_once()
+            self.assertTrue(probe.call_args.args[1].endswith('/old.m3u8'))
+            self.assertTrue(sched.db.query("SELECT 1 FROM lineups WHERE channel_key='CCTV2'"))
+            build.assert_called_once()
+            self.assertEqual(sched.last_run['verify'], 1000)
+            self.assertEqual([r['task'] for r in sched.history], ['recovery', 'rebuild'])
+            self.assertEqual(sched.history[0]['stats']['ok'], 1)
+            sched.last_run['probe'] = 1900
+            clock.return_value = 2800.0
+            sched.tick()
+            self.assertEqual(sched.history[-1]['stats']['batch'], 0)
+            probe.assert_called_once()
+            build.assert_called_once()
+            full.assert_not_called()
+            blacklist.assert_not_called()
+
+    def test_recovery_shares_a_due_regular_round_without_extra_probes(self):
+        sched = self.sched
+        sched.last_run.update(dict.fromkeys(TASK_ORDER, 1000.0))
+        sched.cfg.settings['schedule']['verify_hours'] = 2
+        sched.last_run['probe'] = 8100.0
+        sched.discovery.has_due_url_lists = lambda: False
+        with (mock.patch.object(sched.cfg, 'reload'),
+              mock.patch('app.scheduler.time.monotonic') as clock,
+              mock.patch.object(sched.verifier, 'run', return_value={'changed': False}) as full,
+              mock.patch.object(sched.verifier, 'run_recovery', return_value={'changed': False}) as quick):
+            clock.return_value = 8200.0
+            sched.tick()
+            full.assert_called_once()
+            quick.assert_not_called()
+            clock.return_value += 900
+            sched.tick()
+            quick.assert_called_once()
+            full.assert_called_once()
 
     def test_url_list_refresh_minutes_runs_between_discovery_cycles(self):
         """UrlListProvider.refresh_minutes 到期时独立于 discovery_hours 触发增量拉取。"""
@@ -548,8 +614,8 @@ class TestSchedulerIsolation(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_feedback_wakeup_for_source_b_cannot_prematurely_retest_source_a_and_preserves_wakeup(self):
-        """P2-5 回归：源 A 首击进入 180s 按源冷却后，源 B 的 8s 回流唤醒与常规 verify 均不得提前重测源 A，
-        且源 B 处理完毕后仍保留源 A 的剩余 180s 确认唤醒。"""
+        """P2-5 回归：源 A 首击进入 600s 按源冷却后，源 B 的 8s 回流唤醒与常规 verify 均不得提前重测源 A，
+        且源 B 处理完毕后仍保留源 A 的剩余 600s 确认唤醒。"""
         t0_utc = datetime.datetime(2026, 12, 16, 4, 0, 0, tzinfo=datetime.timezone.utc)
         offset = [0.0]
 
@@ -568,10 +634,10 @@ class TestSchedulerIsolation(unittest.TestCase):
             self.sched.db.execute(
                 "INSERT INTO sources(url, url_hash, url_key, channel_name, channel_key, origin, "
                 "status, av, profile, container, score, base_score, first_seen, last_seen, "
-                "last_verified, media_verified_at, quality_tier, width, height, has_audio) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "last_verified, media_verified_at, quality_tier, width, height, has_audio, startup_ms) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (url, urlkey.url_hash(url), uk, ch, ch, 'qa', 'active', 'video', 'direct',
-                 'hls', 80, 80, now_iso, now_iso, now_iso, now_iso, 'qualified', 1920, 1080, 1))
+                 'hls', 80, 80, now_iso, now_iso, now_iso, now_iso, 'qualified', 1920, 1080, 1, 100))
         self.sched.health.rebuild_lineups()
         sid_a = self.sched.db.query_one('SELECT id FROM sources WHERE url=?', (url_a,))['id']
         sid_b = self.sched.db.query_one('SELECT id FROM sources WHERE url=?', (url_b,))['id']
@@ -579,7 +645,7 @@ class TestSchedulerIsolation(unittest.TestCase):
         hub = Hub(self.sched.cfg, self.sched.db, on_reverify=self.sched.request_reverify)
         probed = []
         slow = dict(HD_MEDIA, alive=True, av='video', container='hls', ratio=0.96)
-        good = dict(HD_MEDIA, alive=True, av='video', container='hls', ratio=0.2)
+        good = dict(HD_MEDIA, alive=True, av='video', container='hls', ratio=0.2, startup_ms=100)
 
         def fake_probe(_net, url, *_args, **_kwargs):
             probed.append((offset[0], url))
@@ -592,6 +658,9 @@ class TestSchedulerIsolation(unittest.TestCase):
         with mock.patch('app.scheduler.time.monotonic', side_effect=fake_mono), \
                 mock.patch('app.scheduler.time.time', side_effect=lambda: fake_utc().timestamp()), \
                 mock.patch('app.verifier._now_utc', side_effect=fake_utc), \
+                mock.patch('app.verifier.iso_plus_hours', side_effect=lambda h: (
+                    fake_utc() + datetime.timedelta(hours=h)).strftime('%Y-%m-%dT%H:%M:%SZ')), \
+                mock.patch('app.verifier.utcnow', side_effect=lambda: fake_utc().strftime('%Y-%m-%dT%H:%M:%SZ')), \
                 mock.patch('app.verifier.probe', side_effect=fake_probe):
             for t in self.sched.last_run:
                 self.sched.last_run[t] = fake_mono()
@@ -600,28 +669,28 @@ class TestSchedulerIsolation(unittest.TestCase):
             hub.record_feedback({'results': [{'channel_id': 'CCTV1', 'url_key': uk_a, 'outcome': 'fail'}]})
             self.assertEqual(self.sched._reverify_due_at, 10008.0)
 
-            # T=8s：源 A 首击失败 -> 保持 active，记录 reverify_after:<A>=T+188s，排期至 10188s
+            # T=8s：源 A 首击失败 -> 保持 active，记录 reverify_after:<A>=T+608s，排期至 10188s
             offset[0] = 8.0
             self.sched.tick()
             self.assertEqual([u for _, u in probed], [url_a])
             self.assertEqual(self.sched.db.query_one('SELECT status FROM sources WHERE id=?', (sid_a,))['status'], 'active')
             self.assertEqual(self.sched.db.get_meta(f'verify_fail_streak:{sid_a}'), '1')
             self.assertIsNotNone(self.sched.db.get_meta(f'reverify_after:{sid_a}'))
-            self.assertEqual(self.sched._reverify_due_at, 10188.0)
+            self.assertEqual(self.sched._reverify_due_at, 10608.0)
 
             # T=12s：源 B 收到失败回流 -> 8s 唤醒把全局 deadline 提前到 T=20s
             offset[0] = 12.0
             hub.record_feedback({'results': [{'channel_id': 'CCTV2', 'url_key': uk_b, 'outcome': 'fail'}]})
             self.assertEqual(self.sched._reverify_due_at, 10020.0)
 
-            # T=20s：唤醒仅测源 B，绝不提前重测处于 180s 窗内的源 A；测完 B 后仍保留源 A 在 T=188s 的唤醒
+            # T=20s：唤醒仅测源 B，绝不提前重测处于 600s 窗内的源 A；测完 B 后仍保留源 A 在 T=608s 的唤醒
             probed.clear()
             offset[0] = 20.0
             self.sched.tick()
             self.assertEqual([u for _, u in probed], [url_b])
             self.assertEqual(self.sched.db.query_one('SELECT status FROM sources WHERE id=?', (sid_a,))['status'], 'active')
             self.assertEqual(self.sched.db.get_meta(f'verify_fail_streak:{sid_a}'), '1')
-            self.assertEqual(self.sched._reverify_due_at, 10188.0)
+            self.assertEqual(self.sched._reverify_due_at, 10608.0)
 
             # T=100s：即使常规 verify 轮触发，也同样遵守源 A 的 reverify_after 窗口，不提前降级
             probed.clear()
@@ -630,9 +699,18 @@ class TestSchedulerIsolation(unittest.TestCase):
             self.assertEqual(probed, [])
             self.assertEqual(self.sched.db.query_one('SELECT status FROM sources WHERE id=?', (sid_a,))['status'], 'active')
 
-            # T=188s：源 A 的 180s 确认窗口到期 -> 复验确认二击降级并清理两个 meta 键
+            # 第二次仍在役，下次确认单独排到 T=1208s。
+            offset[0] = 608.0
+            self.sched.tick()
+            self.assertEqual(probed, [(608.0, url_a)])
+            self.assertEqual(self.sched.db.get_meta(f'verify_fail_streak:{sid_a}'), '2')
+            self.assertEqual(self.sched._reverify_due_at, 11208.0)
+            self.assertEqual(self.sched.db.query_one('SELECT status FROM sources WHERE id=?', (sid_a,))['status'], 'active')
             probed.clear()
-            offset[0] = 188.0
+            offset[0] = 1207.0
+            self.sched.tick()
+            self.assertEqual(probed, [])
+            offset[0] = 1208.0
             self.sched.tick()
             self.assertEqual([u for _, u in probed], [url_a])
             self.assertEqual(self.sched.db.query_one('SELECT status FROM sources WHERE id=?', (sid_a,))['status'], 'candidate')

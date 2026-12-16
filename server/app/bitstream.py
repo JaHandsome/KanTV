@@ -361,6 +361,7 @@ def inspect_ts(data):
         return None
     for i in range(start, min(len(data), _TS_LIMIT) - 187, 188):
         if (dims and (first_video is None or key_seen) and audio_prefix is None
+                and (audio_pid is None or audio is not None)
                 and not buffers and not headers and not data[i + 1] & 64):
             continue  # Keep counting PES starts, without copying more video payload.
         p = data[i:i + 188]
@@ -399,19 +400,15 @@ def inspect_ts(data):
                 if video_pid is None:
                     video_pid = pid
                     first_video = pts
-                    key_pattern = _KEY_NAL.get(vc)
                 if pid == video_pid:
-                    video = vc or video
                     video_pts = pts
                     nal_tail = b''
             elif (0xc0 <= sid <= 0xdf or (sid == 0xbd and ac)) and (ac or not streams):
                 auds += 1
                 pts = _pes_pts(payload)
                 if audio_pid is None:
-                    audio_pid, audio = pid, ac
+                    audio_pid = pid
                     first_audio = pts
-                    if ac == 'MP2':
-                        audio_prefix = b''
                 elif pid == audio_pid:
                     audio_prefix = None
                 if pid == audio_pid and pts is not None:
@@ -421,6 +418,15 @@ def inspect_ts(data):
                         first_valid_audio = pts
                     last_audio = pts
             payload = payload[9 + payload[8]:]
+        # PES can precede PAT/PMT. Bind codecs on the first identified payload
+        # (including continuations), keeping the original PIDs and timestamps.
+        if pid == video_pid and vc and not key_seen and key_pattern is None:
+            video = vc
+            key_pattern = _KEY_NAL.get(vc)
+        if pid == audio_pid and ac and audio is None:
+            audio = ac
+            if ac == 'MP2':
+                audio_prefix = b''
         if pid == audio_pid and audio_prefix is not None:
             audio_prefix += payload[:512 - len(audio_prefix)]
             layer = _mpeg_audio_layer(audio_prefix)

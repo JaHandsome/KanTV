@@ -343,12 +343,12 @@ class StatusProvider(object):
             targets = [k for k in (self.cfg.channels.get('channels') or []) if k]
         mig_waiting = bool(migration_waiting(self.db, targets))
 
-        # 最近一次 probe / verify / reverify 是否触发熔断（恢复后自动消警）
+        # 每类探测任务独立跟踪最近一次熔断，恢复后自动消警。
         latest_by_task = {}
         if self.scheduler is not None:
             for item in getattr(self.scheduler, 'history', ()):
                 t = item.get('task')
-                if t in ('probe', 'verify', 'reverify'):
+                if t in ('probe', 'verify', 'reverify', 'recovery'):
                     latest_by_task[t] = item
         circuit_open = sorted(
             t for t, item in latest_by_task.items()

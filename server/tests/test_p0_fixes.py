@@ -75,7 +75,7 @@ class TestZombieModeDefense(unittest.TestCase):
         try:
             s = Scheduler(tmp)
             self.assertEqual(s._period('probe'), 30 * 60.0)
-            self.assertEqual(s._period('verify'), 2 * 3600.0)     # 回退代码默认
+            self.assertEqual(s._period('verify'), 0.5 * 3600.0)     # 回退代码默认
             self.assertEqual(s._period('discovery'), 6 * 3600.0)
             self.assertTrue(0 < s._sleep_seconds() <= 30.0)
             s.db.close()

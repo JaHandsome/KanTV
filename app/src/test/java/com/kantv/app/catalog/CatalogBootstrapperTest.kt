@@ -40,7 +40,8 @@ class CatalogBootstrapperTest {
     }
 
     @Test fun alreadyScrubbedCatalogSkipsDecryptEvenWhenDedupeRevisionChanges() = runTest {
-        val store = Store()
+        // Previous app versions completed the web cleanup but retained empty Hub channels.
+        val store = Store().apply { retiredOfficialScrubRevision = "1" }
         var scrubs = 0
         var bundled = 0
         var dedupes = 0

@@ -411,6 +411,15 @@ class TestCollectDeliverableLinesSharedLeaf(unittest.TestCase):
         self.assertEqual([r['url'] for r in rows], ['http://x/3.mpd'])
         self.assertNotIn('drm_key', rows[0])
 
+    def test_recent_latency_ignores_outage_and_pre_verification_samples(self):
+        sid = self._add('http://x/live.m3u8', 'CCTV1')
+        now = utcnow()
+        insert = 'INSERT INTO health_checks(source_id,ts,alive,latency_ms) VALUES (?,?,?,?)'
+        self.db.executemany(insert, [(sid, '2000', 1, 10), (sid, now, 0, 8000)])
+        self.assertIsNone(next(active_routes(self.db, recent_checks=True))['latency_ms'])
+        self.db.executemany(insert, [(sid, now, 1, 150), (sid, now, 1, 50), (sid, now, 0, 8000)])
+        self.assertEqual(next(active_routes(self.db, recent_checks=True))['latency_ms'], 50)
+
     def test_lineups路径过滤后才截断且保rank次序(self):
         # 3 条有效 + 1 条无效（FLV）混排：无效不占名额，截断取 rank 前 2
         self._lineup('CCTV1', self._add('http://x/a.m3u8', 'CCTV1', score=1), 0)

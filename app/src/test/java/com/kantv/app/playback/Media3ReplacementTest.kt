@@ -84,12 +84,36 @@ class Media3ReplacementTest {
     }
 
     @Test
+    fun hlsDetectsAccessUnitsWithoutOptingIntoNonIdrKeyframes() {
+        val source = File("src/main/java/com/kantv/app/playback/Media3PlaybackEngine.kt").readText()
+        assertTrue(source.contains("DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS"))
+        assertFalse(source.contains("FLAG_ALLOW_NON_IDR_KEYFRAMES"))
+        assertTrue(source.contains("setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))"))
+    }
+
+    @Test
+    fun playerResetNeverKeepsThePreviousChannelsPicture() {
+        val source = File("src/main/java/com/kantv/app/MainActivity.kt").readText()
+        val settings = source.lineSequence().filter { "setKeepContentOnPlayerReset(" in it }.toList()
+        assertTrue(settings.isNotEmpty())
+        assertTrue(settings.all { it.trim().endsWith("setKeepContentOnPlayerReset(false)") })
+    }
+
+    @Test
     fun seekToLiveKeepsTheItemAndSelectionChangeSilencesItWithoutStopping() {
         val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
+        val policy = StartupLoadErrorPolicy().apply {
+            hasBackupSource = true
+            renderedFirstFrame = true
+        }
+        engine.field("loadErrorPolicy").set(engine, policy)
         val calls = mutableListOf<String>()
         val player = Proxy.newProxyInstance(
             javaClass.classLoader, arrayOf(ExoPlayer::class.java),
         ) { _, method, args ->
+            if (method.name == "seekToDefaultPosition") {
+                assertEquals(0, policy.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
+            }
             calls += method.name + args.orEmpty().joinToString()
             null
         }
@@ -98,12 +122,14 @@ class Media3ReplacementTest {
         engine.field("playbackRequested").setBoolean(engine, true)
         engine.recoverToLive(6)
         assertTrue(calls.isEmpty())
+        assertTrue(policy.renderedFirstFrame)
         engine.recoverToLive(7)
+        assertFalse(policy.renderedFirstFrame)
+        assertEquals(0, policy.getMinimumLoadableRetryCount(C.DATA_TYPE_MANIFEST))
         assertEquals(listOf("seekToDefaultPosition", "prepare", "setPlayWhenReadytrue"), calls)
         calls.clear()
         engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
         engine.field("firstFrameSessionGate").set(engine, RenderedFirstFrameSessionGate())
-        engine.field("loadErrorPolicy").set(engine, StartupLoadErrorPolicy())
         engine.stopForSelectionChange()
         assertEquals(listOf("setPlayWhenReadyfalse"), calls.filterNot { it == "getCurrentMediaItem" })
         assertEquals(0L, engine.field("activeSessionId").getLong(engine))

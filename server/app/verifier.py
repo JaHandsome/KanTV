@@ -17,7 +17,7 @@ from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.delivery import active_routes, channel_scope, landing_key, parse_clearkey, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
-from app.db import delivery_profile, iso_plus_hours, utcnow
+from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, utcnow
 from app.throughput import (THROUGHPUT_CLEAN_RATIO, THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             is_slow_window, is_transport_reason, throughput_factor)
 from app.logutil import get_logger, redact_exc
@@ -36,8 +36,10 @@ MEDIA_PROBE_SECONDS = 45
 MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS = 2.0
 RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
 RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
-# 在役复验首次失败的按源二次确认冷却（秒）：避免其他频道 8s 回流唤醒把本源提前判二击降级。
-DEFAULT_REVERIFY_CONFIRM_S = 180.0
+# 在役源连续三次暂时性失败才降级，每次确认都受按源冷却保护。
+DEFAULT_REVERIFY_CONFIRM_S = 600.0
+RECOVERY_BATCH_LIMIT = 20
+UNCOVERED_RETRY_SECONDS = 15 * 60
 REVERIFY_AFTER_META_PREFIX = 'reverify_after:'
 
 
@@ -768,13 +770,16 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
         return {'alive': False, 'why': '点播(ENDLIST)'}
     with _media_phase(net, round_deadline) as (media, deadline, waited_s):
         if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
+            started = time.monotonic()
             try:
                 _, pl, _, cur = _fetch_ex(media, cur, ua, limit)
             except Exception as exc:
                 if time.monotonic() >= round_deadline:
                     raise _RoundExpired from exc
                 return _fail_result(exc)
-        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, started + waited_s)
+        else:
+            started += waited_s
+        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, started)
         if not out.get('alive'):
             return out
         out.update(codecs=codecs_all, declared_width=variant.get('width'),
@@ -1000,15 +1005,18 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
         return out
     with _media_phase(net, round_deadline) as (media, deadline, waited_s):
         if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
+            started = time.monotonic()
             root, final, error = _fetch_dynamic_mpd(media, final, ua, limit, round_deadline)
             if error:
                 return error
+        else:
+            started += waited_s
         # Even a short wait can advance a wall-clock SegmentTemplate by one segment.
         video, audio, out = _dash_tracks(root, final, expect_drm, expect_kid)
         if not out['alive']:
             return out
         return _dash_samples(media, video, audio, out, ua, deadline, capture,
-                             _settings_from_net(net), started + waited_s)
+                             _settings_from_net(net), started)
 
 
 def _fetch_dynamic_mpd(net, url, ua, limit, round_deadline):
@@ -1515,9 +1523,6 @@ class Verifier(object):
         sid = source['id']
         retry_key = f'verify_fail_streak:{sid}'
         retry_after_key = f'{REVERIFY_AFTER_META_PREFIX}{sid}'
-        slow_key = f'slow_retry:{sid}'
-        if verdict == 'ok' or verdict_reason not in RETRYABLE_MEDIA_REASONS:
-            conn.execute('DELETE FROM meta WHERE key=?', (slow_key,))
         if verdict != 'ok' and _src('status') == 'active':
             why = (result.get('why') or '').rsplit(':', 1)[-1]
             fetch_failure = verdict == 'fail' or verdict_reason in ('init_undetermined', 'key_unreachable')
@@ -1527,7 +1532,7 @@ class Verifier(object):
                 # Playlist liveness resets sources.fail_streak independently of media quality.
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1
-                if streak < 2:
+                if streak < 3:
                     before_clear = conn.total_changes
                     conn.execute(
                         'UPDATE sources SET media_verified_at=NULL '
@@ -1551,15 +1556,6 @@ class Verifier(object):
             if self._record_flags is not None:
                 self._record_flags['demoted'] = True
         conn.execute('DELETE FROM meta WHERE key IN (?, ?)', (retry_key, retry_after_key))
-        if verdict == 'abnormal' and verdict_reason in RETRYABLE_MEDIA_REASONS:
-            # 只记录连续判定。分辨率和音轨是否允许提前复验由选批时的配置决定。
-            # 旧库首次写入时看上次判定；已有 pending 或 exhausted 均不能重新领一次。
-            conn.execute("""
-                INSERT INTO meta(key, value)
-                SELECT ?, CASE WHEN verdict_reason IN (?, ?) THEN 'exhausted' ELSE 'pending' END
-                FROM sources WHERE id=? AND status='candidate'
-                ON CONFLICT(key) DO UPDATE SET value='exhausted'""",
-                (slow_key, *RETRYABLE_MEDIA_REASONS, sid))
         if alive:
             label = quality_label_for(result.get('width'), result.get('height'))
             host = result.get('host') or urlkey.host(source['url'])
@@ -1718,7 +1714,7 @@ class Verifier(object):
             return DEFAULT_REVERIFY_CONFIRM_S
 
     def next_reverify_retry_delay(self):
-        """距最早一条等待二次确认的活跃源到达 reverify_after:<sid> 的剩余秒数；无则返回 None。"""
+        """距最早一条等待确认的活跃源到达 reverify_after:<sid> 的剩余秒数；无则返回 None。"""
         channels = self._target_channels()
         if not channels:
             return None
@@ -1747,7 +1743,8 @@ class Verifier(object):
         marks = ','.join('?' * len(channels))
         cutoff = iso_plus_hours(-int(settings.get('active_reverify_hours', 12)))
         now_iso = _utc_iso()
-        quota = max(0, int(settings.get('active_reverify_per_round', 30)))
+        regular_quota = max(0, int(settings.get('active_reverify_per_round', 30)))
+        quota = regular_quota
         pending = pending_channels(self.db, channels)
         if pending:
             primary = self.db.query_one(f"""
@@ -1755,11 +1752,11 @@ class Verifier(object):
                 WHERE l.rank=0 AND s.status='active' AND l.channel_key=s.channel_key
                   AND s.channel_key IN ({marks})""", channels)['n']
             quota = max(quota, int(settings['limits']['verify_batch']), primary, len(pending))
-        return self.db.query(f"""
+        rows = self.db.query(f"""
             WITH due AS (
                 SELECT s.id, l.rank, ROW_NUMBER() OVER (
                     PARTITION BY s.channel_key, l.rank
-                    ORDER BY (s.media_verified_at IS NOT NULL), s.media_verified_at,
+                    ORDER BY (s.media_verified_at IS NOT NULL), (s.startup_ms IS NOT NULL), s.media_verified_at,
                              s.score DESC, s.id) AS turn
                 FROM sources s
                 LEFT JOIN lineups l
@@ -1767,56 +1764,77 @@ class Verifier(object):
                 LEFT JOIN meta rv_after
                   ON rv_after.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id
                 WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
-                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?)
+                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ? OR s.startup_ms IS NULL)
                   AND (rv_after.value IS NULL OR rv_after.value <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
-            ORDER BY (due.rank IS NULL), (s.media_verified_at IS NOT NULL), due.rank, due.turn,
+            ORDER BY (s.quality_tier='pending') DESC, (due.rank IS NULL),
+                     (s.media_verified_at IS NOT NULL), (due.rank != 0),
+                     (s.startup_ms IS NOT NULL), due.rank, due.turn,
                      s.media_verified_at, s.score DESC, s.id LIMIT ?""",
             channels + (cutoff, now_iso, quota))
+        # 只有旧版 pending 迁移可借用扩容名额，v13 的缺测项与在役源共用常规配额。
+        if quota > regular_quota:
+            return [row for index, row in enumerate(rows)
+                    if index < regular_quota or row['quality_tier'] == 'pending']
+        return rows
 
-    def _select_batch(self, batch_size):
+    def _select_batch(self, batch_size, *, recovery_only=False):
         """选取本轮待验证候选。
 
         过滤：仅目标频道中缓存与退避都已到期的 candidate。普通缓存 24h，
-        实测分辨率和音轨达标、仅慢速或样本不足的候选默认 2h 后可提前复验一次。
+        曾合格且无拒收原因，或分辨率和音轨达标、仅慢速或样本不足的候选可反复复验。
+        无有效线路的频道冷却 15 分钟，其余默认 1h。独立复活轮只选这两类到期源。
         排序（P1-F 弱频道优先，2026-09-25 扩展为三层）：
           tier0 数量弱：有效线路（active+video 且 profile ∈ DELIVERABLE_PROFILES）
                 < _WEAK_MIN_LINES —— 看不了的频道最紧急；
           tier1 质量弱：首发阵容吞吐干净线不足 _WEAK_MIN_LINES —— "数量够但全是
                 慢线"的频道（原两层设计里永远排不到验证预算）；
           tier2 其他。同级优先复验等待最久的短缓存候选，同时间按 score DESC。
-        普通候选至少预留半批，名额不足时互补。
+        普通候选至少预留半批，名额不足时互补。单名额时无有效线的合格源优先。
         开关 settings.verify_quality_weak_enabled=False 时退回两层旧行为。
         """
+        targets = self._target_channels()
+        if batch_size <= 0 or (recovery_only and not targets):
+            return []
         settings = self.cfg.settings
         quality = {**DEFAULT_SETTINGS['quality'], **settings.get('quality', {})}
         cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
         slow_hours = int(settings.get('slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours']))
         retry_cutoff = max(iso_plus_hours(-slow_hours), cache_cutoff)
+        recovery_cutoff = max(iso_plus_seconds(-UNCOVERED_RETRY_SECONDS), cache_cutoff)
+        line_counts = self._line_counts()
+        covered, covered_channels = channel_scope(line_counts)
         # 候选选批沿用空清单时接受全部有名频道的规则。
-        scope, channels = channel_scope(self._target_channels() or None)
+        scope, channels = channel_scope(targets or None)
         minimum = quality['min_deliverable_height']
         labels = RESOLUTION_LABELS.get(minimum, ())
         label_marks = ','.join('?' * len(labels)) or 'NULL'
-        # 只取排序字段，整行（含 drm_key）留到入选后再取。旧库没有标记时允许一次提前复验。
-        rows = self.db.query(f"""
+        # 只取排序字段，整行（含 drm_key）留到入选后再取。旧库的一次性标记不参与判定。
+        sql = f"""
             SELECT id, channel_key, score, last_verified, fast_retry FROM (
                 SELECT id, channel_key, score, last_verified,
-                       CASE WHEN verdict_reason IN (?, ?)
+                       CASE WHEN (quality_tier='qualified' AND verdict_reason IS NULL)
+                              OR (verdict_reason IN (?, ?)
                                   AND (height >= ? OR quality_label IN ({label_marks}))
-                                  AND (? = 0 OR has_audio = 1)
-                                  AND COALESCE(retry.value, 'pending') = 'pending'
-                            THEN 1 ELSE 0 END AS fast_retry
-                FROM sources s LEFT JOIN meta retry ON retry.key = 'slow_retry:' || s.id
+                                  AND (? = 0 OR has_audio = 1))
+                            THEN CASE WHEN {covered} THEN 1 ELSE 2 END
+                            ELSE 0 END AS fast_retry
+                FROM sources
                 WHERE status='candidate' AND {scope}
-                  AND (backoff_until IS NULL OR backoff_until < ?)
+                  AND (backoff_until IS NULL OR backoff_until <= ?)
             )
-            WHERE last_verified IS NULL
-               OR last_verified <= CASE WHEN fast_retry THEN ? ELSE ? END""",
-            (*RETRYABLE_MEDIA_REASONS, minimum, *labels, quality['require_audio'], *channels,
-             utcnow(), retry_cutoff, cache_cutoff))
-        line_counts = self._line_counts()
+            WHERE (last_verified IS NULL
+               OR last_verified <= CASE fast_retry WHEN 2 THEN ? WHEN 1 THEN ? ELSE ? END)"""
+        params = (*RETRYABLE_MEDIA_REASONS, minimum, *labels, quality['require_audio'],
+                  *covered_channels, *channels, utcnow(), recovery_cutoff, retry_cutoff, cache_cutoff)
+        if recovery_only:
+            # 复活轮只做限量取数，优先断粮频道，不扫描普通候选的吞吐窗口。
+            rows = self.db.query(sql + """
+                AND fast_retry > 0
+                ORDER BY fast_retry DESC, last_verified, score DESC, id LIMIT ?""", (*params, batch_size))
+            return self._load_candidates([r['id'] for r in rows])
+        rows = self.db.query(sql, params)
         quality_enabled = bool(self.cfg.settings.get(
             'verify_quality_weak_enabled',
             DEFAULT_SETTINGS['verify_quality_weak_enabled']))
@@ -1842,10 +1860,13 @@ class Verifier(object):
             if len(picked) >= batch_size:
                 break
             if row['fast_retry']:
-                if not retries_left:
+                if not retries_left and not (batch_size == 1 and row['fast_retry'] == 2):
                     continue
                 retries_left -= 1
             picked.append(row['id'])
+        return self._load_candidates(picked)
+
+    def _load_candidates(self, picked):
         if not picked:
             return []
         full = {}
@@ -1942,8 +1963,13 @@ class Verifier(object):
         return True
 
     def run_active_reverify(self):
-        """仅针对在役待复验源（如回流触发或首击二次确认）的快速验证轮。"""
+        """仅针对在役待复验源（回流触发或连续失败确认）的快速验证轮。"""
         return self.run(active_only=True)
+
+    def run_recovery(self):
+        """仅复验目标频道的到期短缓存候选，沿用常规探测、熔断与落库。"""
+        limit = min(RECOVERY_BATCH_LIMIT, int(self.cfg.settings['limits']['verify_batch']))
+        return self._run_batch(self._select_batch(limit, recovery_only=True))
 
     def run(self, active_only=False):
         """一轮增量验证：batch_size 条、time_budget 分钟预算；返回统计 dict。
@@ -1952,15 +1978,9 @@ class Verifier(object):
         （不写 verifications、不改 sources 状态/streak/backoff/last_verified），
         返回 ``circuit_open=True``。超时或结果未收齐时禁用熔断，按原逻辑落库。
         """
-        limits = self.cfg.settings['limits']
-        batch_size = int(limits['verify_batch'])
-        budget_s = float(limits['verify_budget_min']) * 60
-        concurrency = int(limits['net_concurrency'])
-        probe_limit = int(self.cfg.settings['network'].get('probe_fetch_limit', 393216))
-        schemes = self.cfg.rules.get('unsupported_schemes')
-        probe_bytes = self.cfg.settings.get('aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes'])
         batch = self._active_reverify()
         if not active_only:
+            batch_size = int(self.cfg.settings['limits']['verify_batch'])
             if any(row['quality_tier'] == 'pending' for row in batch):
                 batch_size = max(0, batch_size - len(batch))
             if batch_size:
@@ -1975,12 +1995,21 @@ class Verifier(object):
                 if recheck:
                     log.info('验证轮: 追加陈旧拉黑复核 %d 条', len(recheck))
                     batch = batch + recheck
+        return self._run_batch(batch)
+
+    def _run_batch(self, batch):
         if not batch:
             log.info('验证轮: 无待验证候选')
             return {'batch': 0, 'ok': 0, 'abnormal': 0, 'fail': 0, 'unsupported': 0,
                     'need_key': 0, 'need_client_cap': 0, 'timeout': False,
                     'circuit_open': False, 'reverify_retry_pending': 0,
                     'demoted': 0, 'changed': False}
+        limits = self.cfg.settings['limits']
+        budget_s = float(limits['verify_budget_min']) * 60
+        concurrency = int(limits['net_concurrency'])
+        probe_limit = int(self.cfg.settings['network'].get('probe_fetch_limit', 393216))
+        schemes = self.cfg.rules.get('unsupported_schemes')
+        probe_bytes = self.cfg.settings.get('aes_probe_bytes', DEFAULT_SETTINGS['aes_probe_bytes'])
         log.info('验证轮: 取 %d 条候选 (预算 %.0f 分钟)', len(batch), budget_s / 60)
         # 预算用单调钟。墙上时钟前跳会在第一条结果后把本轮掐掉并禁用熔断；
         # 回拨则会把预算撑过整个批次，验证一直占着调度线程。

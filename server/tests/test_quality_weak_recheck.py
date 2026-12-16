@@ -80,6 +80,26 @@ class _Base(unittest.TestCase):
 class TestQualityWeakPriority(_Base):
     """方案A：质量弱频道候选验证排序（三层）。"""
 
+    def test_recovery_caps_probes_and_prioritizes_uncovered_targets(self):
+        self.cfg.channels['channels'] = ['A', 'B']
+        make_deliverable_line(self.db, 'http://x/a.m3u8', 'A', 100)
+        for i in range(22):
+            sid = insert_source(self.db, f'http://x/{i}.m3u8', key='A', last_verified=iso_plus_hours(-3))
+            self.db.execute("UPDATE sources SET quality_tier='qualified' WHERE id=?", (sid,))
+        urgent = insert_source(self.db, 'http://x/b.m3u8', key='B', last_verified=iso_plus_hours(-1))
+        self.db.execute("UPDATE sources SET verdict_reason='slow',height=1080,has_audio=1 WHERE id=?", (urgent,))
+        removed = insert_source(self.db, 'http://x/removed.m3u8', key='C', last_verified=iso_plus_hours(-5))
+        self.db.execute("UPDATE sources SET quality_tier='qualified' WHERE id=?", (removed,))
+        with patch.object(self.v, '_run_batch', side_effect=lambda batch: batch):
+            batch = self.v.run_recovery()
+            self.assertEqual(len(batch), 20)
+            self.assertEqual(batch[0]['id'], urgent)
+            self.assertNotIn(removed, [s['id'] for s in batch])
+            self.cfg.settings['limits']['verify_batch'] = 2
+            self.assertEqual(len(self.v.run_recovery()), 2)
+            self.cfg.channels['channels'] = []
+            self.assertEqual(self.v.run_recovery(), [])
+
     def _setup_quality_weak_vs_healthy(self):
         self.cfg.channels['channels'] = ['CHAN_A', 'CHAN_B', 'CHAN_C']
         # 频道A：3 条有效线但 2 条吞吐脏（干净=1 < 2）-> 质量弱；候选 score 10

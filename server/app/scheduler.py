@@ -23,7 +23,7 @@ from app.discovery import SourceDiscovery
 from app.health import HealthMonitor
 from app.logutil import get_logger, redact_exc, redact_text
 from app.net import NetClient
-from app.verifier import Verifier
+from app.verifier import DEFAULT_REVERIFY_CONFIRM_S, Verifier
 
 log = get_logger('scheduler')
 
@@ -38,9 +38,9 @@ PERIOD_KEYS = {
 }
 
 
-# 回流触发的快速复验默认去抖窗口（秒）与首次复验未过时的二次确认重试延迟（秒，2-5 分钟窗口）
+# 回流去抖与候选复活各自排期。按源失败确认间隔与 Verifier 共用。
 DEFAULT_REVERIFY_DEBOUNCE_S = 8.0
-DEFAULT_REVERIFY_CONFIRM_S = 180.0
+RECOVERY_INTERVAL_S = 15 * 60
 TASK_RETRY_SECONDS = 30.0
 
 # 记入 scheduler.history['stats'] 的精简标量键白名单（不含 URL 或私密文本）
@@ -71,7 +71,7 @@ def _format_task_detail(name, res, elapsed):
             return '%s (熔断 dead=%s)' % (base, res.get('dead', 0))
         if 'alive' in res or 'dead' in res:
             return '%s (alive=%s dead=%s)' % (base, res.get('alive', 0), res.get('dead', 0))
-    elif name in ('verify', 'reverify'):
+    elif name in ('verify', 'reverify', 'recovery'):
         if res.get('circuit_open'):
             return '%s (熔断 batch=%s)' % (base, res.get('batch', 0))
         if 'batch' in res:
@@ -105,6 +105,7 @@ class Scheduler(threading.Thread):
         self._wake_event = threading.Event()
         self._reverify_lock = threading.Lock()
         self._reverify_due_at = None
+        self._recovery_due_at = None
         # 0 表示该任务本进程还没成功跑过。到期判断用单调钟，不能把 0 当成开机时刻。
         self.last_run = {t: 0.0 for t in TASK_ORDER}
         self.running = {t: False for t in TASK_ORDER}
@@ -204,7 +205,7 @@ class Scheduler(threading.Thread):
         return bool(isinstance(res, dict) and res.get('reverify_retry_pending'))
 
     def _schedule_pending_reverify(self, res=None, just_ran=False):
-        """按最早一条待二次确认源的 reverify_after:<sid> 安排唤醒；兼容不含该方法的测试桩。"""
+        """按最早一条待确认源的 reverify_after:<sid> 安排唤醒。"""
         if isinstance(res, dict) and res.get('circuit_open'):
             if self._has_pending_reverify(res):
                 self.request_reverify(delay_s=self._reverify_confirm_seconds())
@@ -397,7 +398,7 @@ class Scheduler(threading.Thread):
             due.insert(0, 'verify')
         elif ('discovery' in due and 'verify' in due
               and not self._has_active_sources()):
-            # 冷启动 / 无在役源时先执行 discovery 再 verify，避免新发现源空等 2 小时。
+            # 冷启动 / 无在役源时先执行 discovery 再 verify，避免新发现源空等一个周期。
             due.remove('discovery')
             due.insert(due.index('verify'), 'discovery')
 
@@ -408,7 +409,7 @@ class Scheduler(threading.Thread):
                 self._reverify_due_at = None
                 reverify_due = True
 
-        # 回流/首击确认触发的快速在役复验：当常规 verify 未到期时独立运行，不等 2h。
+        # 回流和失败确认触发的快速在役复验独立于常规 verify。
         if self._stop_event.is_set():
             return
         if reverify_due and 'verify' not in due:
@@ -427,6 +428,19 @@ class Scheduler(threading.Thread):
                         rebuild_failed_this_tick = True
             elif not self._stop_event.is_set():
                 self.request_reverify(delay_s=TASK_RETRY_SECONDS)
+
+        # 旧配置可能把 verify 周期固定在 1~2 小时。单调钟独立排期，同轮常规验证已覆盖候选。
+        if self._recovery_due_at is None:
+            self._recovery_due_at = (self.last_run['verify'] or now) + RECOVERY_INTERVAL_S
+        if now >= self._recovery_due_at:
+            if 'verify' in due:
+                self._recovery_due_at = now + RECOVERY_INTERVAL_S
+            elif self._run_task('recovery', self.verifier.run_recovery):
+                self._recovery_due_at = now + RECOVERY_INTERVAL_S
+                if self._should_rebuild_after('recovery', self._last_result.get('recovery')):
+                    self._rebuild_lineups_safe()
+                    if not self._run_rebuild(fns):
+                        rebuild_failed_this_tick = True
 
         for task in due:
             if self._stop_event.is_set():
@@ -472,7 +486,7 @@ class Scheduler(threading.Thread):
 
         if self._stop_event.is_set():
             return
-        # 重启恢复 / 异常兜底：若库中仍有未排期的待二次确认源，自动补挂最早唤醒时间。
+        # 重启恢复 / 异常兜底：若库中仍有未排期的待确认源，自动补挂最早唤醒时间。
         with self._reverify_lock:
             has_due_at = self._reverify_due_at is not None
         if not has_due_at:
@@ -525,6 +539,8 @@ class Scheduler(threading.Thread):
             waits.append(max(1.0, max(due_at, self._retry_at.get(t, 0)) - now))
         if self.pending_rebuild:
             waits.append(max(1.0, self._retry_at.get('rebuild', 0) - now))
+        if self._recovery_due_at is not None:
+            waits.append(max(1.0, max(self._recovery_due_at, self._retry_at.get('recovery', 0)) - now))
         with self._reverify_lock:
             rev_at = self._reverify_due_at
         if rev_at is not None:

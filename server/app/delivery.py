@@ -322,7 +322,7 @@ def active_routes(db, channels=None, window=0, *, recent_checks=False):
         samples += f""",
             (SELECT ok FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since}
               ORDER BY ts DESC, id DESC LIMIT 1) AS latest_ok,
-            (SELECT latency_ms FROM health_checks h WHERE h.source_id=s.id AND h.ts >= {since}
+            (SELECT latency_ms FROM health_checks h WHERE h.source_id=s.id AND h.alive=1 AND h.ts >= {since}
               ORDER BY ts DESC, id DESC LIMIT 1) AS latency_ms"""
     rows = db.query("""
         SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,

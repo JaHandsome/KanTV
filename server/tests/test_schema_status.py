@@ -497,6 +497,10 @@ class TestStatusView(unittest.TestCase):
         faults = p2.snapshot()['faults']
         self.assertTrue(faults['migration_waiting'])
         self.assertEqual(faults['circuit_open'], ['probe'])
+        p2.scheduler.history.append({'task': 'recovery', 'stats': {'circuit_open': True}})
+        self.assertEqual(p2.snapshot()['faults']['circuit_open'], ['probe', 'recovery'])
+        p2.scheduler.history.append({'task': 'recovery', 'stats': {'circuit_open': False}})
+        self.assertEqual(p2.snapshot()['faults']['circuit_open'], ['probe'])
         self.assertEqual(faults['schema_unsupported'], 1)
         self.assertEqual(faults['url_key_collisions'], 2)
         self.assertEqual(faults['stale_repos'], 1)

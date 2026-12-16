@@ -6,7 +6,8 @@ data class ScrubResult(val removedChannelIds: Set<String>)
 
 /** Old catalogues also contain unmarked, manually imported pages and empty Hub rows. */
 internal object RetiredOfficialWebCleanup {
-    const val REVISION = "1"
+    // Revision 1 kept empty Hub channels. Clean those cached rows even on an offline start.
+    const val REVISION = "2"
 
     private val webPageHosts = setOf(
         "yangshipin.cn", "www.yangshipin.cn",
@@ -46,10 +47,7 @@ internal object RetiredOfficialWebCleanup {
     fun retired(source: CatalogSource): Boolean = source.official || matches(source.url)
 
     fun changes(snapshot: CatalogSnapshot): CatalogChanges {
-        val retained = snapshot.rows.mapNotNull { row ->
-            val sources = row.sources.filterNot(::retired)
-            row.copy(sources = sources).takeIf { it.shouldRetain() }
-        }
+        val retained = snapshot.rows.map { row -> row.copy(sources = row.sources.filterNot(::retired)) }
         // A migration must not merge identities, renumber positions or resolve aliases.
         return snapshot.changes(retained, aliases = null, dedupe = false)
     }

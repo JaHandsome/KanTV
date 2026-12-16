@@ -27,7 +27,7 @@ DEFAULT_SETTINGS = {
     },
     'schedule': {
         'discovery_hours': 6,
-        'verify_hours': 2,
+        'verify_hours': 0.5,
         'probe_minutes': 30,
     },
     'limits': {
@@ -82,7 +82,7 @@ DEFAULT_SETTINGS = {
     'active_reverify_per_round': 30,
     'retention_days': 90,
     'verify_cache_hours': 24,
-    'slow_reverify_hours': 2,  # 分辨率和音轨达标、仅慢速或样本不足的候选可提前复验一次
+    'slow_reverify_hours': 1,  # 已有有效线路时，曾合格或仅慢速、样本不足的达标候选复验间隔
     # 2026-09-25（方案A）：质量弱频道（首发阵容吞吐干净线不足）也获得候选验证预算。
     # 背景："数量够但全是慢线"的频道过去永远排不到验证（翡翠台 9 线在役仅 1 条干净，
     # 21 个候选 4 天未复验）。False 退回"仅数量弱优先"的两层旧行为。

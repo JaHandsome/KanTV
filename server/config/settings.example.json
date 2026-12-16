@@ -5,7 +5,7 @@
   },
   "schedule": {
     "discovery_hours": 6,
-    "verify_hours": 2,
+    "verify_hours": 0.5,
     "probe_minutes": 30
   },
   "limits": {
@@ -60,7 +60,7 @@
   "active_reverify_per_round": 30,
   "retention_days": 90,
   "verify_cache_hours": 24,
-  "slow_reverify_hours": 2,
+  "slow_reverify_hours": 1,
   "verify_quality_weak_enabled": true,
   "blacklist_recheck_enabled": true,
   "blacklist_recheck_hours": 168,

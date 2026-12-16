@@ -347,7 +347,7 @@ class CatalogRepository(
                 ),
             )
         }
-        val current = cursor.populated(if (HUB_SUBSCRIPTION_OWNER in removeOwners) emptySet() else null)
+        val current = cursor.populated()
         val changes = snapshot.changes(current, aliases)
         save(changes)
         // Bundled seeding reports saved totals. User imports historically report pre-dedupe totals.
@@ -482,7 +482,12 @@ internal fun CatalogSnapshot.applyHubSubscription(
 ): Pair<CatalogChanges, CatalogImportResult.Imported> {
     val groupTitles = subscription.groups.associate { it.id to it.title }
     val importable = subscription.channels.filter { it.channelId.isNotBlank() }
-    val cursor = MergeCursor(retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)))
+    // 已退出订阅且无本地来源的旧身份不能参与本次别名归并。
+    val subscriptionIds = importable.mapTo(hashSetOf()) { it.channelId }
+    val existing = retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)).filter { row ->
+        row.sources.isNotEmpty() || HubChannelIdentity.serverChannelId(row.identityKey) in subscriptionIds
+    }
+    val cursor = MergeCursor(existing)
     var sourceCount = 0
     importable.forEach { hubChannel ->
         val incoming = HubRouteSelector.plans(hubChannel)
@@ -509,15 +514,11 @@ internal fun CatalogSnapshot.applyHubSubscription(
         )
         sourceCount += incoming.size
     }
-    // 兜底来源已被移除、且没有服务端线路的频道不再保留空壳。
-    // 例外：本次订阅中的枢纽频道即使没有线路也要保留（服务端 coverage=missing），
-    val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
-    val current = cursor.populated(hubPlaceholderIds)
-    // Use the incoming aliases while preparing the transaction, before publishing the shared cache.
-    val changes = changes(current, subscription.aliasTable())
+    // 无 Hub 线路的频道仍能为本地 M3U 提供身份，合并别名后再剔除无源频道。
+    val changes = changes(cursor.rows(), subscription.aliasTable())
     return changes to CatalogImportResult.Imported(
         summary = ImportSummary(importable.size, 0, emptySet()),
-        channelCount = current.size,
+        channelCount = changes.saved.size,
         sourceCount = sourceCount,
         removedIds = changes.removedIds.toSet(),
     )
