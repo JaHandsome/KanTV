@@ -31,6 +31,18 @@ class PlaybackFeedbackTest {
     private val identity = HubClientIdentity(client = "kantv", app = "0.1.8", device = "tcl-q10m-pro")
     private val urlKey = "0123456789abcdef0123456789abcdef01234567"
 
+    @Test fun feedbackFromAnOldHubCannotBeDrainedByANewlyPairedEndpoint() {
+        val bundled = "http://default.lan"
+        val first = "https://first.example.invalid"
+        val second = "https://second.example.invalid"
+        val firstQueue = HubFeedbackQueues.preferencesName(first, bundled)
+        assertEquals("hub_feedback", HubFeedbackQueues.preferencesName(bundled, bundled))
+        assertEquals(firstQueue, HubFeedbackQueues.preferencesName("$first/", bundled))
+        assertFalse(firstQueue.contains("first.example.invalid"))
+        assertFalse(firstQueue == HubFeedbackQueues.preferencesName(second, bundled))
+        assertFalse(firstQueue == HubFeedbackQueues.preferencesName(bundled, bundled))
+    }
+
     // ---------- 采集 ----------
 
     @Test fun backupFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {

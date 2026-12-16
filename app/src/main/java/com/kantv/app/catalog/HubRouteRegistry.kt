@@ -19,13 +19,18 @@ class HubRouteRegistry(
     private var memoSubscription: HubSubscription? = null
     private var memoByInternal: Map<String, HubChannel> = emptyMap()
 
+    @Synchronized
+    fun reset() {
+        memoPayload = null
+        memoSubscription = null
+        memoByInternal = emptyMap()
+    }
+
     /** 仅解析已应用的正文。播放中拉取的新订阅即使已经落盘，也不能用于换源。 */
     @Synchronized
     fun subscription(): HubSubscription? {
         val payload = store.appliedPayload() ?: run {
-            memoPayload = null
-            memoSubscription = null
-            memoByInternal = emptyMap()
+            reset()
             return null
         }
         if (payload == memoPayload) return memoSubscription

@@ -29,6 +29,9 @@ class PlaybackCoordinator(
     private val onActiveSourceChanged: (PlaybackRequest) -> Unit = {},
     /** 仅在失败后即将离开当前原生线路时结算，手动切线和原地重试不触发。 */
     private val onNativeSourceFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
+    private val onPlaybackStable: (PlaybackRequest) -> Unit = {},
+    /** 自动切走、终端失败或进入冷却时记录，原地重开和手动切线不计。 */
+    private val onSourceAttemptFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
 ) {
     constructor(
         engine: PlaybackEngine,
@@ -481,6 +484,7 @@ class PlaybackCoordinator(
             return
         }
         if (kind == PlaybackErrorKind.AUTHORIZATION || kind == PlaybackErrorKind.UNSUPPORTED_FORMAT) {
+            activeRequest()?.let { onSourceAttemptFailed(it, kind) }
             terminalFailure = true
             pendingRecoveryOnResume = false
             onStateChanged(PlaybackUiState.Failed(activeChannelId.orEmpty(), kind))
@@ -492,7 +496,10 @@ class PlaybackCoordinator(
 
     private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
         if (activeSourceIndex >= activeRequests.lastIndex) return false
-        activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
+        activeRequest()?.let {
+            onNativeSourceFailed(it, failureKind)
+            onSourceAttemptFailed(it, failureKind)
+        }
         switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
         return true
     }
@@ -668,6 +675,7 @@ class PlaybackCoordinator(
 
     private fun scheduleReopenOrFail(kind: PlaybackErrorKind) {
         if (!reserveRecoveryAttempt()) {
+            activeRequest()?.let { onSourceAttemptFailed(it, kind) }
             pendingRecoveryOnResume = false
             val delay = (30_000L * (1L shl cooldownAttempt.coerceAtMost(4))).coerceAtMost(300_000L)
             cooldownAttempt++
@@ -791,6 +799,7 @@ class PlaybackCoordinator(
                     return@schedule
                 }
                 engine?.onPlaybackStable(observedSession)
+                activeRequest()?.let(onPlaybackStable)
                 emitFact(PlaybackDiagnosticReason.PLAYBACK_STABLE, health = healthPolicy.health())
                 cooldownAttempt = 0
                 clearRecoveryBudget()

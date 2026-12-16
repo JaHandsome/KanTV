@@ -7,6 +7,7 @@ import com.kantv.app.data.PlaylistChannel
 import com.kantv.app.data.ReadyPlaylistImport
 import com.kantv.app.playback.HubRoutePlan
 import com.kantv.app.playback.HubRouteSelector
+import com.kantv.app.playback.LocalRouteHealthStore
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.util.Hashing
@@ -22,6 +23,7 @@ class CatalogRepository(
     private val hubRoutes: HubRouteRegistry? = null,
     /** 服务端下发的别名表（契约 §1.1）；用于把第三方导入归因到服务端 channel_id。 */
     private val aliasTableProvider: (() -> ChannelAliasTable?)? = null,
+    private val localRouteHealth: LocalRouteHealthStore? = null,
 ) : HubCatalogSink {
     private val dao = database.catalogDao()
 
@@ -163,7 +165,7 @@ class CatalogRepository(
                 sourceCount += incoming.size
             }
             val current = cursor.populated()
-            save(snapshot.changes(current, aliasTableProvider?.invoke()))
+            save(snapshot.changes(current, subscription.aliasTable()))
             val previousPlaylist = dao.playlist()
             dao.savePlaylist(
                 PlaylistEntity(
@@ -182,6 +184,12 @@ class CatalogRepository(
             )
         }
         return outcome
+    }
+
+    suspend fun removeHubSubscriptionSources(): Set<String> = database.withTransaction {
+        val changes = snapshot().withoutHubSubscription()
+        save(changes)
+        changes.removedIds.toSet()
     }
 
     suspend fun import(
@@ -338,11 +346,12 @@ class CatalogRepository(
 
     suspend fun playbackRequests(channelId: String): List<PlaybackRequest> {
         val channel = dao.channel(channelId) ?: return emptyList()
-        return buildCatalogPlaybackRequests(
+        val requests = buildCatalogPlaybackRequests(
             channel = channel,
             stored = decodeSources(channel.encryptedRequest),
             hubPlans = hubRoutes?.plansForInternal(channel.id).orEmpty(),
         )
+        return localRouteHealth?.order(requests) ?: requests
     }
 
     private fun decodeSources(encryptedRequest: String) =
@@ -403,6 +412,16 @@ class CatalogRepository(
 }
 
 private const val HUB_SUBSCRIPTION_OWNER = "hub-subscription"
+
+// 断开时只剥离 Hub 所有权，不重新合并频道，也不清理无关来源。
+internal fun CatalogSnapshot.withoutHubSubscription(): CatalogChanges {
+    val retained = rows.mapNotNull { row ->
+        if (row.sources.none { HUB_SUBSCRIPTION_OWNER in it.owners }) return@mapNotNull row
+        val remaining = CatalogSourceMerge.removeOwner(row.sources, HUB_SUBSCRIPTION_OWNER)
+        if (remaining.isEmpty()) null else row.copy(sources = remaining)
+    }
+    return changes(retained, aliases = null, dedupe = false)
+}
 
 internal fun buildCatalogPlaybackRequests(
     channel: ChannelEntity,

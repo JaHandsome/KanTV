@@ -2,9 +2,11 @@ package com.kantv.app.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -13,10 +15,13 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.setPadding
 import com.kantv.app.BuildConfig
-import com.kantv.app.catalog.HubConfig
+import com.kantv.app.catalog.HubConfigSource
+import com.kantv.app.catalog.HubEndpointError
 import com.kantv.app.catalog.HubEndpointPolicy
+import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
+import com.kantv.app.catalog.HubTokenUpdate
 import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
 import com.kantv.app.diagnostics.DiagnosticSettingsActivity
@@ -28,12 +33,17 @@ class SettingsOverlayPanel(
     private val ui: ScreenUi,
     private val host: Host,
 ) {
-    enum class Page { SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED }
+    enum class Page { SETTINGS, SUBSCRIPTIONS, HUB, UPDATE, ADVANCED }
 
     interface Host {
         val defaultPlaylistMode: String?
         val channelCount: Int
         val isHubConfigured: Boolean
+        val hubEndpoint: String
+        val hubHasStoredToken: Boolean
+        val hubConfigSource: HubConfigSource
+        fun connectHub(rawEndpoint: String, tokenUpdate: HubTokenUpdate, onStatus: (String) -> Unit)
+        fun disconnectHub(onStatus: (String) -> Unit)
         val hubLastSuccessAtMs: Long
         val hubStatus: String
         fun open(page: Page)
@@ -86,6 +96,7 @@ class SettingsOverlayPanel(
         val advancedButton = ui.tvButton("高级管理") { showAdvanced() }
         settingsUpdateButton = updateButton
         panel.addView(channelListButton)
+        panel.addView(ui.tvButton("家庭服务") { showHub() })
         panel.addView(updateButton)
         panel.addView(advancedButton)
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
@@ -130,6 +141,74 @@ class SettingsOverlayPanel(
         panel.addView(ui.tvButton("返回管理") { showSettings() })
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { update.requestFocus() }
+    }
+
+    fun showHub(message: String? = null) {
+        host.open(Page.HUB)
+        val panel = ui.pagePanel()
+        panel.addView(ui.pageTitle("家庭服务"))
+        val source = when (host.hubConfigSource) {
+            HubConfigSource.NONE -> "未连接"
+            HubConfigSource.BUNDLED -> "已使用应用内置地址"
+            HubConfigSource.USER -> "已配对"
+        }
+        val hasToken = host.hubHasStoredToken
+        panel.addView(ui.body(if (hasToken) "$source · 已保存反馈密钥" else "$source · 未启用播放反馈"))
+        panel.addView(ui.body("填写家庭服务地址即可同步频道。公网地址请使用 HTTPS。"))
+        val endpoint = hubField("服务地址，例如 hub.local:8420", InputType.TYPE_TEXT_VARIATION_URI)
+        endpoint.setText(host.hubEndpoint)
+        val token = hubField(
+            if (hasToken) "留空保留原地址密钥，换址需重新填写" else "反馈密钥（选填）",
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        endpoint.nextFocusDownId = token.id
+        token.nextFocusUpId = endpoint.id
+        panel.addView(endpoint)
+        panel.addView(token)
+        val status = ui.body(message.orEmpty())
+        panel.addView(status)
+        val report: (String) -> Unit = { if (status.isAttachedToWindow) status.text = it }
+        val connect = ui.tvButton("连接并同步频道") {
+            val update = if (token.text.isEmpty()) HubTokenUpdate.KeepExisting else HubTokenUpdate.Set(token.text.toString())
+            token.text.clear()
+            host.connectHub(endpoint.text.toString(), update, report)
+        }
+        connect.id = View.generateViewId()
+        token.nextFocusDownId = connect.id
+        connect.nextFocusUpId = token.id
+        panel.addView(connect)
+        if (hasToken) {
+            panel.addView(ui.tvButton("清除当前服务的反馈密钥") {
+                token.text.clear()
+                host.connectHub(host.hubEndpoint, HubTokenUpdate.Clear, report)
+            })
+        }
+        if (host.isHubConfigured) {
+            panel.addView(ui.tvButton("断开家庭服务，保留自建列表") {
+                token.text.clear()
+                host.disconnectHub(report)
+            })
+        }
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(600, Gravity.CENTER))
+        panel.post { endpoint.requestFocus() }
+    }
+
+    private fun hubField(label: String, variation: Int) = EditText(activity).apply {
+        id = View.generateViewId()
+        hint = label
+        inputType = InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        isSaveEnabled = false
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        isSingleLine = true
+        setTextColor(ui.textColor)
+        setHintTextColor(ui.muted)
+        textSize = 18f
+        setPadding(ui.dp(14))
+        background = ui.fieldBackground(focused = false)
+        setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
+        layoutParams = LinearLayout.LayoutParams(matchSize, ui.dp(56)).apply { bottomMargin = ui.dp(8) }
     }
 
     fun showUpdate(message: String? = null) {
@@ -192,7 +271,7 @@ class SettingsOverlayPanel(
         addAddress.nextFocusUpId = input.id
         panel.addView(addAddress)
         panel.addView(ui.tvButton("从本地文件导入") { host.chooseFile() })
-        val hubBase = HubConfig.read(activity).endpoint.trimEnd('/')
+        val hubBase = host.hubEndpoint.trimEnd('/')
         if (HubEndpointPolicy.validEndpoint(hubBase)) {
             panel.addView(
                 ui.body(
@@ -215,7 +294,22 @@ class SettingsOverlayPanel(
     }
 }
 
-internal fun settingsTopLevelItems(): List<String> = listOf("频道列表", "软件更新", "高级管理")
+internal fun settingsTopLevelItems(): List<String> = listOf("频道列表", "家庭服务", "软件更新", "高级管理")
+
+internal fun hubPairingResultText(result: HubPairingResult): String = when (result) {
+    is HubPairingResult.InvalidEndpoint -> when (result.reason) {
+        HubEndpointError.EMPTY -> "请输入家庭服务地址"
+        HubEndpointError.INVALID_FORMAT -> "地址格式有误，请检查主机名和端口，去掉账号、路径和参数"
+        HubEndpointError.CLEARTEXT_PUBLIC_HOST -> "公网地址必须使用 HTTPS，HTTP 仅限家庭网络"
+    }
+    HubPairingResult.InvalidToken -> "密钥应为 32 至 128 位，仅含英文字母、数字、下划线或短横线"
+    HubPairingResult.Timeout -> "连接超时，请检查网络和服务地址"
+    HubPairingResult.Unreachable -> "无法连接，请确认家庭服务已启动且网络可达"
+    HubPairingResult.NotHub -> "此地址没有返回有效的 KanTV 家庭服务订阅"
+    is HubPairingResult.SchemaUnsupported -> "家庭服务的协议版本较新，请先更新应用"
+    HubPairingResult.Superseded -> "家庭服务配置已变化，请重新连接"
+    is HubPairingResult.Connected -> "家庭服务已连接，频道已同步"
+}
 
 internal fun channelListButtonLabel(channelCount: Int): String =
     if (channelCount > 0) "频道列表 · 共 $channelCount 台" else "频道列表"

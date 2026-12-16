@@ -10,6 +10,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.kantv.app.BuildConfig
 import com.kantv.app.catalog.FeedbackEngine
 import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.FeedbackOutcome
@@ -17,6 +18,7 @@ import com.kantv.app.catalog.HubClientIdentity
 import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubNotice
+import com.kantv.app.util.Hashing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -244,12 +246,21 @@ internal class HubFeedbackQueues(private val prefs: SharedPreferences) {
 
     companion object {
         private const val LAST_FLUSH = "last_flush_at_ms"
-        @Volatile private var instance: HubFeedbackQueues? = null
+        private val queues = mutableMapOf<String, HubFeedbackQueues>()
 
-        fun get(context: Context): HubFeedbackQueues = instance ?: synchronized(this) {
-            instance ?: HubFeedbackQueues(
-                context.applicationContext.getSharedPreferences("hub_feedback", Context.MODE_PRIVATE),
-            ).also { instance = it }
+        // 旧家庭包继续使用原队列。手动配对的不同地址不能互相收到播放记录或协议通知。
+        internal fun preferencesName(endpoint: String, bundled: String = BuildConfig.HUB_DEFAULT_ENDPOINT): String {
+            val base = endpoint.trimEnd('/')
+            if (base.isNotEmpty() && base == bundled.trimEnd('/')) return "hub_feedback"
+            return "hub_feedback_" + Hashing.sha256Hex(base.toByteArray(Charsets.UTF_8))
+        }
+
+        @Synchronized
+        fun get(context: Context, endpoint: String = HubConfig.read(context).endpoint): HubFeedbackQueues {
+            val name = preferencesName(endpoint)
+            return queues.getOrPut(name) {
+                HubFeedbackQueues(context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE))
+            }
         }
     }
 }
@@ -364,7 +375,7 @@ sealed interface FeedbackFlushOutcome {
  * 契约 §4 的回流上报。
  *
  * - 只上报 `url_key`，绝不上报原始 URL / 请求头 / 凭据。
- * - token 来自构建期注入（`BuildConfig.HUB_DEFAULT_TOKEN`），不硬编码、不落仓库。
+ * - token 来自当前端点的 HubConfig，不硬编码、不落仓库。
  * - 失败立即上报；成功延迟聚合批量上报（[FeedbackThrottlePolicy]）。
  * - 本类不做线程调度：调用方（WorkManager Worker）负责「不占前台、不打断播放」。
  */
@@ -501,7 +512,7 @@ internal class FeedbackWorkHandoff {
 class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val configuration = HubConfig.read(applicationContext)
-        val queues = HubFeedbackQueues.get(applicationContext)
+        val queues = HubFeedbackQueues.get(applicationContext, configuration.endpoint)
         val uploader = PlaybackFeedbackUploader(
             endpoint = configuration.endpoint,
             token = configuration.feedbackToken,

@@ -318,6 +318,11 @@ class HubSubscriptionStore(
 ) {
     private val mutation = Mutex()
 
+    // 即使断开再连到同一地址，旧请求也不能写回新目录。
+    @Volatile
+    internal var generation = 0L
+        private set
+
     fun state(): HubSubscriptionState = persistence.read() ?: HubSubscriptionState()
 
     internal fun appliedPayload(): String? = persistence.readAppliedPayload()
@@ -422,5 +427,8 @@ class HubSubscriptionStore(
     }
 
     /** 清空订阅元数据与 payload 文件（升级残留防御）；不碰 Room 目录、EPG 与用户订阅。 */
-    fun clear() = persistence.clear()
+    fun clear() {
+        persistence.clear()
+        generation++
+    }
 }

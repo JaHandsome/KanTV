@@ -1,5 +1,7 @@
 package com.kantv.app.ui
 
+import com.kantv.app.catalog.HubEndpointError
+import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
 import com.kantv.app.catalog.PlaylistRefreshSummary
@@ -25,10 +27,20 @@ class SettingsOverlayPanelTest {
         "请先在设置中添加 M3U 固定网址",
     )
 
-    @Test fun topLevelSettingsHasThreeFamilyItems() {
-        assertEquals(listOf("频道列表", "软件更新", "高级管理"), settingsTopLevelItems())
+    @Test fun topLevelSettingsIncludesFamilyService() {
+        assertEquals(listOf("频道列表", "家庭服务", "软件更新", "高级管理"), settingsTopLevelItems())
         assertEquals("频道列表 · 共 88 台", channelListButtonLabel(88))
         assertEquals("频道列表", channelListButtonLabel(0))
+    }
+
+    @Test fun pairingExplainsCleartextAndDistinguishesNetworkAndProtocolFailures() {
+        val endpointError = HubPairingResult.InvalidEndpoint(HubEndpointError.CLEARTEXT_PUBLIC_HOST)
+        assertTrue(hubPairingResultText(endpointError).contains("HTTPS"))
+        assertTrue(hubPairingResultText(HubPairingResult.InvalidToken).contains("32"))
+        assertTrue(hubPairingResultText(HubPairingResult.Timeout).contains("超时"))
+        assertTrue(hubPairingResultText(HubPairingResult.Unreachable).contains("网络"))
+        assertTrue(hubPairingResultText(HubPairingResult.NotHub).contains("订阅"))
+        assertTrue(hubPairingResultText(HubPairingResult.SchemaUnsupported(3)).contains("更新应用"))
     }
 
     @Test fun softwareUpdateBadgeReflectsAvailableVersion() {

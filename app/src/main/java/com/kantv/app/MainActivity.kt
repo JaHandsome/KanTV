@@ -26,9 +26,12 @@ import com.kantv.app.catalog.CatalogImportResult
 import com.kantv.app.catalog.CatalogRepository
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.FeedbackFailReason
+import com.kantv.app.catalog.HubConfig
+import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubRefreshPolicy
 import com.kantv.app.catalog.HubRouteRegistry
+import com.kantv.app.catalog.HubTokenUpdate
 import com.kantv.app.catalog.HubWiring
 import com.kantv.app.catalog.PlaylistLoader
 import com.kantv.app.ui.ChannelBrowseNav
@@ -42,6 +45,7 @@ import com.kantv.app.ui.ScreenUi
 import com.kantv.app.ui.SettingsOverlayPanel
 import com.kantv.app.ui.TvDirectionalKeyGate
 import com.kantv.app.ui.channelListRefreshResultText
+import com.kantv.app.ui.hubPairingResultText
 import com.kantv.app.diagnostics.NativeDiagnosticsSampler
 import com.kantv.app.diagnostics.HubFeedbackQueues
 import com.kantv.app.diagnostics.PlaybackFeedbackCollector
@@ -55,6 +59,7 @@ import com.kantv.app.playback.PlaybackKernel
 import com.kantv.app.playback.PlaybackCoordinator
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackStatusCopy
+import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.RouteSelectionToken
 import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.PlaybackDiagnostics
@@ -185,6 +190,9 @@ class MainActivity : AppCompatActivity() {
     private var terminalFallbackJob: Job? = null
     private var pendingTerminalFallback: PendingTerminalFallback? = null
     private var foregroundHubSyncJob: Job? = null
+    private var hubChangeInProgress = false
+    private var disconnectingHub = false
+    private var viewingWrite: Job? = null
     private val openingHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var openingChannelId: String? = null
     private var openingStartedMs = 0L
@@ -234,6 +242,7 @@ class MainActivity : AppCompatActivity() {
     private val feedbackCollector = PlaybackFeedbackCollector()
     /** 当前回流附着对应的线路摘要；换线时用于判断是否需要切分记录。 */
     private var activeFeedbackUrlKey: String? = null
+    private var activeFeedbackQueues: HubFeedbackQueues? = null
     /** 播放中刷新后备候选的节流闸门，见 [refreshPlaybackCandidates]。 */
     private val candidateRefreshThrottle = com.kantv.app.playback.CandidateRefreshThrottle()
 
@@ -263,7 +272,7 @@ class MainActivity : AppCompatActivity() {
         browsePanel = ChannelBrowsePanel(this, root, ui, browseHost)
         controlsPanel = PlaybackControlsPanel(this, root, ui, scope, controlsHost)
         settingsPanel = SettingsOverlayPanel(this, root, ui, settingsHost)
-        // 枢纽：端点/token 走构建期注入；线路与订阅状态复用进程级单例。
+        val localRouteHealth = HubWiring.localRouteHealth(this)
         repository = HubWiring.repository(this)
         hubStore = HubWiring.store(this)
         hubRoutes = HubWiring.routeRegistry(this)
@@ -299,17 +308,7 @@ class MainActivity : AppCompatActivity() {
             onFirstFrame = { channelId ->
                 openedChannels.edit { putBoolean(channelId, true) }
                 feedbackCollector.onFirstFrame()
-                val played = activeChannel?.takeIf { it.id == channelId } ?: channels.firstOrNull { it.id == channelId }
-                recentChannelIds = (listOf(channelId) + recentChannelIds.filterNot { it == channelId })
-                    .take(AppPreferences.MAX_RECENT_CHANNELS)
-                scope.launch {
-                    recentChannelIds = if (played != null) {
-                        PlaybackUxPolicy.persistSuccessfulChannelPlayback(preferences, played)
-                    } else {
-                        preferences.saveLastChannelId(channelId)
-                        preferences.recordRecentChannel(channelId)
-                    }
-                }
+                rememberPlayedChannel(channelId)
                 if (!updateCheckScheduled) {
                     updateCheckScheduled = true
                     // 出画约 2 秒后做一次轻量更新检查（不打断播放）。
@@ -337,6 +336,8 @@ class MainActivity : AppCompatActivity() {
                     activeChannel?.let { beginHubFeedback(it, request) }
                 }
             },
+            onPlaybackStable = localRouteHealth::recordStable,
+            onSourceAttemptFailed = { request, _ -> localRouteHealth.recordFailure(request) },
             onNativeSourceFailed = { request, kind ->
                 if (request.hubUrlKey != null && request.hubUrlKey == activeFeedbackUrlKey) {
                     feedbackCollector.recordNativeFailure(kind)
@@ -606,7 +607,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 showFullscreen()
             }
-            Screen.SUBSCRIPTIONS -> settingsPanel.showSettings()
+            Screen.SUBSCRIPTIONS, Screen.HUB -> settingsPanel.showSettings()
             Screen.UPDATE -> settingsPanel.showSettings()
             Screen.ADVANCED -> settingsPanel.showSettings()
             Screen.FULLSCREEN -> showMainMenu()
@@ -957,6 +958,7 @@ class MainActivity : AppCompatActivity() {
         if (!::coordinator.isInitialized) return
         val selection = coordinator.currentSelectionToken()?.takeIf { it.channelId == channelId } ?: return
         if (!candidateRefreshThrottle.shouldRefresh(SystemClock.elapsedRealtime())) return
+        val generation = hubStore.generation
         scope.launch {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -973,7 +975,7 @@ class MainActivity : AppCompatActivity() {
             val fresh = withContext(Dispatchers.IO) {
                 runCatching { repository.playbackRequests(channel.id) }.getOrNull()
             } ?: return@launch
-            if (fresh.isNotEmpty() && coordinator.updateCandidates(selection, fresh)) {
+            if (generation == hubStore.generation && fresh.isNotEmpty() && coordinator.updateCandidates(selection, fresh)) {
                 currentAttemptRouteSnapshots = (currentAttemptRouteSnapshots + PlaybackUxPolicy.routeSnapshots(fresh)).distinct()
             }
         }
@@ -984,6 +986,7 @@ class MainActivity : AppCompatActivity() {
         val route = request.hubRoute ?: return
         val urlKey = request.hubUrlKey ?: return
         activeFeedbackUrlKey = urlKey
+        activeFeedbackQueues = HubFeedbackQueues.get(this)
         feedbackCollector.begin(
             com.kantv.app.diagnostics.FeedbackSessionKey(
                 channelId = channel.tvgId ?: channel.id,
@@ -997,9 +1000,30 @@ class MainActivity : AppCompatActivity() {
     /** 结束采集并入队；失败立即上报、成功延迟聚合（不占前台）。 */
     private fun finishHubFeedback() {
         activeFeedbackUrlKey = null
+        val queues = activeFeedbackQueues
+        activeFeedbackQueues = null
         val result = feedbackCollector.finish() ?: return
-        HubFeedbackQueues.get(this).results.enqueue(result)
+        // 结算时可能已换址，始终归入起播时的服务队列。
+        queues?.results?.enqueue(result)
         com.kantv.app.diagnostics.HubFeedbackUploadWorker.schedule(this)
+    }
+
+    private fun rememberPlayedChannel(channelId: String) {
+        // 断开期间旧 Hub 流可能刚出首帧，不能在清理完成后重新写回已移除的频道。
+        if (disconnectingHub && coordinator.activeRequest()?.routeSourceKind == RouteSourceKind.HUB) return
+        val played = activeChannel?.takeIf { it.id == channelId } ?: channels.firstOrNull { it.id == channelId }
+        recentChannelIds = (listOf(channelId) + recentChannelIds.filterNot { it == channelId })
+            .take(AppPreferences.MAX_RECENT_CHANNELS)
+        val previous = viewingWrite
+        viewingWrite = scope.launch {
+            previous?.join()
+            recentChannelIds = if (played != null) {
+                PlaybackUxPolicy.persistSuccessfulChannelPlayback(preferences, played)
+            } else {
+                preferences.saveLastChannelId(channelId)
+                preferences.recordRecentChannel(channelId)
+            }
+        }
     }
 
     private suspend fun restoreLastChannel(expectedScreen: Screen = Screen.FULLSCREEN) {
@@ -1386,10 +1410,98 @@ class MainActivity : AppCompatActivity() {
         override fun reportBadSource() = nativeDiagnostics.reportBadSource()
     }
 
+    private fun changeHub(progress: String, onStatus: (String) -> Unit, action: suspend () -> Unit) {
+        if (hubChangeInProgress) {
+            onStatus("正在处理家庭服务，请稍候")
+            return
+        }
+        hubChangeInProgress = true
+        onStatus(progress)
+        scope.launch {
+            try {
+                catalogPreparation.join()
+                action()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                onStatus("家庭服务设置未完成，请检查设备存储后重试")
+            } finally {
+                hubChangeInProgress = false
+            }
+        }
+    }
+
+    private suspend fun refreshAfterHubChange(endpointChanged: Boolean, message: String) {
+        foregroundHubSyncJob?.cancel()
+        if (activityStarted) startForegroundHubHeartbeat()
+        val latest = withContext(Dispatchers.IO) {
+            com.kantv.app.catalog.ChannelDirectory.ordered(repository.observeChannels().first())
+        }
+        channels = latest
+        val active = latest.firstOrNull { it.id == activeChannelId }
+        val oldHubPlaying = endpointChanged && coordinator.activeRequest()?.routeSourceKind == RouteSourceKind.HUB
+        if (activeChannelId != null && (active == null || oldHubPlaying)) {
+            cancelFailureOrchestration(clearPendingFallback = true)
+            pendingPlayOnStart = null
+            previousChannelIdForFallback = null
+            activeChannelId = null
+            activeChannel = null
+            stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
+            coordinator.stop()
+        } else if (active != null && endpointChanged) {
+            // 保持正在播放的自建线路，同时移除已断开服务的后备候选。
+            val selection = coordinator.currentSelectionToken()
+            if (selection != null) {
+                val requests = withContext(Dispatchers.IO) { repository.playbackRequests(active.id) }
+                coordinator.updateCandidates(selection, requests)
+            }
+        }
+        refreshRecentsAndFavoritesCache()
+        settingsPanel.refreshChannelListSummary()
+        when {
+            screen == Screen.HUB && activeChannelId != null -> settingsPanel.showHub(message)
+            screen == Screen.HUB || (screen == Screen.FULLSCREEN && activeChannelId == null) ||
+                (screen == Screen.CONTROLS && activeChannelId == null) -> {
+                showCurrentChannelList()
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            }
+            screen == Screen.CHANNELS -> browsePanel.updateChannelsInPlace()
+        }
+    }
+
     private val settingsHost = object : SettingsOverlayPanel.Host {
         override val defaultPlaylistMode get() = this@MainActivity.defaultPlaylistMode
         override val channelCount get() = channels.size
         override val isHubConfigured get() = HubWiring.isHubConfigured(this@MainActivity)
+        override val hubEndpoint get() = HubConfig.read(this@MainActivity).endpoint
+        override val hubHasStoredToken get() = HubConfig.read(this@MainActivity).hasStoredToken
+        override val hubConfigSource get() = HubConfig.read(this@MainActivity).source
+
+        override fun connectHub(rawEndpoint: String, tokenUpdate: HubTokenUpdate, onStatus: (String) -> Unit) {
+            changeHub("正在验证家庭服务…", onStatus) {
+                val result = HubWiring.connectAndSync(this@MainActivity, rawEndpoint, tokenUpdate, repository)
+                val message = hubPairingResultText(result)
+                if (result is HubPairingResult.Connected) {
+                    refreshAfterHubChange(result.endpointChanged, message)
+                } else {
+                    onStatus(message)
+                }
+            }
+        }
+
+        override fun disconnectHub(onStatus: (String) -> Unit) {
+            changeHub("正在断开家庭服务…", onStatus) {
+                disconnectingHub = true
+                try {
+                    viewingWrite?.join()
+                    HubWiring.disconnect(this@MainActivity, repository)
+                    refreshAfterHubChange(endpointChanged = true, message = "已断开家庭服务")
+                } finally {
+                    disconnectingHub = false
+                }
+            }
+        }
+
         override val hubLastSuccessAtMs get() = if (::hubStore.isInitialized) hubStore.state().lastSuccessAtMs else 0L
         override val hubStatus get() = if (::hubStore.isInitialized) hubStore.state().status else com.kantv.app.catalog.HubSubscriptionStatus.NEVER_FETCHED
 
@@ -1398,6 +1510,7 @@ class MainActivity : AppCompatActivity() {
             screen = when (page) {
                 SettingsOverlayPanel.Page.SETTINGS -> Screen.SETTINGS
                 SettingsOverlayPanel.Page.SUBSCRIPTIONS -> Screen.SUBSCRIPTIONS
+                SettingsOverlayPanel.Page.HUB -> Screen.HUB
                 SettingsOverlayPanel.Page.UPDATE -> Screen.UPDATE
                 SettingsOverlayPanel.Page.ADVANCED -> Screen.ADVANCED
             }
@@ -1685,6 +1798,7 @@ class MainActivity : AppCompatActivity() {
         MENU,
         SETTINGS,
         SUBSCRIPTIONS,
+        HUB,
         UPDATE,
         ADVANCED,
     }

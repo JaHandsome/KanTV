@@ -1,6 +1,7 @@
 package com.kantv.app.playback
 
 import com.kantv.app.CatalogSourceSelectionResult
+import com.kantv.app.catalog.FakeSharedPreferences
 import com.kantv.app.selectCatalogSource
 import com.kantv.app.ui.ManualSourceSelection
 import org.junit.Assert.assertEquals
@@ -10,6 +11,72 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    @Test fun firstFrameAndFrozenVideoNeverPromoteButStableMovingPicturesDo() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        var now = 0L
+        val store = LocalRouteHealthStore(FakeSharedPreferences()) { now }
+        val requests = listOf(request("tv"), request("tv", "second"))
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { now }, onStateChanged = {}, onFirstFrame = {},
+            onPlaybackStable = store::recordStable,
+        )
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        assertEquals(requests, store.order(requests))
+        now = 60_000L
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests, store.order(requests))
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000))
+        now += 60_000L
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests, store.order(requests))
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        repeat(60) {
+            now += 1_000L
+            engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, now * 1_000))
+        }
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests.reversed(), store.order(requests))
+        coordinator.selectManualSource(requests.first())
+        assertEquals(requests.first(), engine.playedRequests.last())
+    }
+
+    @Test fun attemptFailureIncludesAutomaticSwitchTerminalAndCooldownButNeverManualOrInPlaceRetry() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val attempts = mutableListOf<PlaybackRequest>()
+        val feedback = mutableListOf<PlaybackRequest>()
+        val first = request("tv")
+        val last = request("tv", "second")
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onSourceAttemptFailed = { source, _ -> attempts += source },
+            onNativeSourceFailed = { source, _ -> feedback += source },
+        )
+        coordinator.select(listOf(first, last))
+        assertTrue(coordinator.switchToNextSource())
+        assertTrue(attempts.isEmpty())
+        coordinator.select(listOf(first, last))
+        repeat(2) { engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403)) }
+        assertEquals(listOf(first, last), attempts)
+        assertEquals(listOf(first), feedback)
+        coordinator.selectManualSource(first)
+        repeat(2) {
+            engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 503))
+            scheduler.runNext()
+        }
+        assertEquals(2, attempts.size)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 503))
+        assertEquals(listOf(first, last, first), attempts)
+        assertEquals(listOf(first), feedback)
+    }
+
     @Test fun midPlaybackFailureIsSettledBeforeStartingTheNextSource() {
         val engine = FakeEngine()
         val first = request("one").copy(hubUrlKey = "a".repeat(40), hubRoute = "hls-ts")
