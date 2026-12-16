@@ -277,6 +277,60 @@ class TestEnsureFresh(FingerprintCase):
 
 # --------------------------- ingest url_hash 兜底 ---------------------------
 class TestIngestHashFallback(FingerprintCase):
+    def test_rotation_to_orphan_url_preserves_survivor_history_and_rest_of_batch(self):
+        self.use_list(OLD_LIST)
+        self.disc.ingest([dict(url=u, name='CCTV1') for u in (TVB_A, TVB_B)], 'test')
+        survivor, orphan = self.db.query('SELECT id FROM sources ORDER BY id')
+        self.db.execute("UPDATE sources SET status='active', last_verified=? WHERE id=?",
+                        ('2025-01-01T00:00:00Z', survivor['id']))
+        self.db.execute("INSERT INTO verifications(source_id,ts,result) VALUES (?,?,'fail')",
+                        (orphan['id'], utcnow()))
+        self.use_list(NEW_LIST)
+        self.assertEqual(schema.ensure_url_keys_fresh(self.db, self.cfg.settings)['collisions'], 1)
+        other = dict(url='https://media.example.invalid/other.m3u8', name='CCTV2')
+        for url, new in ((TVB_B, 1), (TVB_B, 0), (TVB_A, 0)):
+            with self.subTest(url=url):
+                self.assertEqual(self.disc.ingest([dict(url=url, name='CCTV1'), other], 'test'),
+                                 (new, 2-new, 0))
+                win, lose, extra = self.db.query('SELECT * FROM sources ORDER BY id')
+                self.assertEqual((win['id'], win['url'], win['status'], win['last_verified']),
+                                 (survivor['id'], url, 'active', '2025-01-01T00:00:00Z'))
+                self.assertEqual((lose['id'], lose['url_key'], lose['status']),
+                                 (orphan['id'], None, COLLISION_ORPHAN_STATUS))
+                self.assertEqual(extra['url'], other['url'])
+                for row in (win, lose, extra):
+                    self.assertEqual(row['url_hash'], urlkey.url_hash(row['url']))
+        self.assertEqual(self.db.query_one('SELECT source_id FROM verifications')['source_id'],
+                         orphan['id'])
+
+    def test_conflicting_non_orphan_owner_is_not_overwritten(self):
+        self.use_list(NEW_LIST)
+        self.disc.ingest([dict(url=TVB_A, name='CCTV1')], 'test')
+        owner = self._insert_stale_row(TVB_B, '0' * 40)
+        other = 'https://media.example.invalid/other.m3u8'
+        self.assertEqual(self.disc.ingest([dict(url=TVB_B, name='CCTV1', drm='widevine'),
+                                           dict(url=other, name='CCTV2')], 'test'), (1, 1, 0))
+        first, second, third = self.db.query('SELECT * FROM sources ORDER BY id')
+        self.assertEqual((first['url'], first['drm']), (TVB_A, None))
+        self.assertEqual((second['id'], second['url'], second['url_key']), (owner, TVB_B, '0' * 40))
+        self.assertEqual(third['url'], other)
+
+    def test_narrower_rules_split_orphan_and_stale_survivor_in_one_batch(self):
+        plain = TVB_A.split('?')[0]
+        entries = [dict(url=url, name='CCTV1') for url in (plain, TVB_A)]
+        self.use_list(OLD_LIST)
+        self.disc.ingest(entries, 'test')
+        before = self.db.query('SELECT id, url, url_hash, url_key FROM sources ORDER BY id')
+        self.use_list(NEW_LIST)
+        schema.ensure_url_keys_fresh(self.db, self.cfg.settings)
+        self.assertEqual(self.row()['status'], COLLISION_ORPHAN_STATUS)
+        # 名单收窄，尚未全表重建。签名行的旧身份键此时属于无签名行。
+        self.use_list(OLD_LIST)
+        self.assertEqual(self.disc.ingest(entries, 'test'), (0, 2, 0))
+        self.assertEqual(self.db.query('SELECT id, url, url_hash, url_key FROM sources ORDER BY id'), before)
+        self.assertEqual([r['status'] for r in self.db.query('SELECT status FROM sources')],
+                         ['candidate', 'candidate'])
+
     def _insert_stale_row(self, url, stale_key):
         now = utcnow()
         self.db.execute(

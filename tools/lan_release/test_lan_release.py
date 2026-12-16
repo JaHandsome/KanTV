@@ -207,6 +207,41 @@ class ManifestParsingTests(_Harness):
 # ---------------------------------------------------------------------------
 
 
+class SigningCertTests(unittest.TestCase):
+    signer_output = "Signer #1 certificate SHA-256 digest: " + _FAKE_CERT.upper()
+    keytool_output = "SHA256: " + ":".join(["AA"] * 32)
+
+    def test_apksigner_failure_or_missing_digest_never_uses_keytool(self):
+        for code, output in ((1, self.signer_output), (1, ""), (0, "")):
+            with (self.subTest(code=code, output=output),
+                  mock.patch.object(lan_release, "find_build_tool", return_value="apksigner"),
+                  mock.patch.object(lan_release, "_find_keytool", return_value="keytool"),
+                  mock.patch.object(lan_release, "_run") as run):
+                run.side_effect = [mock.Mock(returncode=code, stdout=output, stderr=""),
+                                   mock.Mock(returncode=0, stdout=self.keytool_output, stderr="")]
+                with self.assertRaises(lan_release.ToolchainError):
+                    lan_release.extract_signing_cert_sha256("test.apk")
+                run.assert_called_once_with(["apksigner", "verify", "--print-certs", "test.apk"])
+
+    def test_keytool_requires_success_even_with_digest(self):
+        with (mock.patch.object(lan_release, "find_build_tool", return_value=None),
+              mock.patch.object(lan_release, "_find_keytool", return_value="keytool"),
+              mock.patch.object(lan_release, "_run") as run):
+            run.return_value = mock.Mock(returncode=1, stdout="", stderr=self.keytool_output)
+            with self.assertRaises(lan_release.ToolchainError):
+                lan_release.extract_signing_cert_sha256("test.apk")
+            run.return_value = mock.Mock(returncode=0, stdout=self.keytool_output, stderr="")
+            self.assertEqual(lan_release.extract_signing_cert_sha256("test.apk"), _FAKE_CERT)
+
+    def test_verified_apksigner_digest_is_normalized(self):
+        with (mock.patch.object(lan_release, "find_build_tool", return_value="apksigner"),
+              mock.patch.object(lan_release, "_find_keytool") as keytool,
+              mock.patch.object(lan_release, "_run") as run):
+            run.return_value = mock.Mock(returncode=0, stdout=self.signer_output, stderr="")
+            self.assertEqual(lan_release.extract_signing_cert_sha256("test.apk"), _FAKE_CERT)
+            keytool.assert_not_called()
+
+
 class VerifyRejectionTests(_Harness):
     def _verify(self, **kwargs):
         return lan_release.run_verify(self.dir, **kwargs)

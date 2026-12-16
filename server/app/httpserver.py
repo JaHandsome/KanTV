@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """HttpServer：订阅 HTTP 服务（P0-5 + P1-E/G + 枢纽 Hub）。
 
-- ThreadingHTTPServer（请求线程**非 daemon** + block_on_close），只读
-  data/output/ 下的原子替换产物。停机时 server_close() 会 join 已进入的
-  handler，保证主库在在途请求结束前不被关闭；
+- ThreadingHTTPServer，只读 data/output/ 下的原子替换产物。停机时限时排空，
+  超时中断在途连接，确认 handler 退出才允许关闭主库；
 - 静态路由：GET /live.m3u /live.media3.json（支持 ETag/If-None-Match 304 与可选 gzip），
   状态端点 /healthz /api/status /status，未知 404（已退役旧 TVBox /live.txt 与 /tvbox_lives_snippet.json）；
 - 枢纽四路由（HUB_CONTRACT_V1 v1.1，见 docs/HUB_CONTRACT_V1.md）：
@@ -20,6 +19,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import threading
 import time
 import traceback
@@ -89,31 +89,94 @@ def _accepts_gzip(header_value):
     return False
 
 
+class _DeadlineWriter(io.BufferedIOBase):
+    """从首次写响应头开始计时。每次 sendall 仅可使用剩余预算。"""
+
+    def __init__(self, sock, timeout):
+        self._sock = sock
+        self._timeout = timeout
+        self._deadline = None
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        view = memoryview(data).cast('B')
+        for offset in range(0, len(view), 65536):
+            now = time.monotonic()
+            if self._deadline is None:
+                self._deadline = now + self._timeout
+            remaining = self._deadline - now
+            if remaining <= 0:
+                raise ConnectionError('HTTP response deadline expired')
+            try:
+                self._sock.settimeout(remaining)
+                self._sock.sendall(view[offset:offset + 65536])
+            except OSError as exc:
+                # 写入超时可能已发出部分响应，不能转为读超时再发 408。
+                raise ConnectionError('HTTP response interrupted') from exc
+        return len(view)
+
+
 class _BoundedHTTPServer(ThreadingHTTPServer):
     """接受请求先取槽再建线程；超额连接立即关闭，不产生等待线程。"""
 
     max_requests = 32
     request_timeout = 15.0
+    response_timeout = 15.0
+    drain_timeout = 3.0
+    abort_timeout = 1.0
+    # 请求线程由下方条件变量限时排空，禁止 server_close 或解释器再次无限 join。
+    daemon_threads = True
+    block_on_close = False
 
     def __init__(self, *args, **kwargs):
         self._request_slots = threading.BoundedSemaphore(self.max_requests)
+        self._active_requests = set()
+        self._drained = threading.Condition()
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        with self._drained:
+            self._active_requests.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._request_slots.release()
+            self._request_done(request)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._request_done(request)
+
+    def _request_done(self, request):
+        with self._drained:
+            self._active_requests.remove(request)
             self._request_slots.release()
+            if not self._active_requests:
+                self._drained.notify_all()
+
+    def drain_requests(self):
+        """停止接收后调用。先让正常请求完成，再唤醒阻塞在读写上的请求。"""
+        with self._drained:
+            if self._drained.wait_for(lambda: not self._active_requests, self.drain_timeout):
+                return
+            pending = tuple(self._active_requests)
+        for request in pending:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # 正常收尾可能已先关闭此连接
+            request.close()
+        with self._drained:
+            if not self._drained.wait_for(lambda: not self._active_requests, self.abort_timeout):
+                # 非网络操作仍在运行时不能提前关闭共享主库。
+                raise TimeoutError('HTTP handlers did not drain after socket shutdown')
 
 
 def _make_handler(output_dir, status_provider=None, hub_provider=None):
@@ -131,6 +194,15 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
             self.rfile = io.BufferedReader(_DeadlineReader(
                 self.connection.makefile('rb', 0), self.connection,
                 deadline, self.server.request_timeout))
+            self.wfile.close()
+            self.wfile = _DeadlineWriter(self.connection, self.server.response_timeout)
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                # 包括标准库解析请求或 send_error 时对端断开。
+                self.close_connection = True
 
         def do_HEAD(self):
             """HEAD 复用 GET 的路由与响应头（不写 body）。
@@ -343,9 +415,12 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
             if code != 304:
                 # 304 不得带 body（部分客户端会把带 body 的 304 当 200 处理）
                 self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            if code != 304 and body and not getattr(self, '_head_only', False):
-                self.wfile.write(body)
+            try:
+                self.end_headers()
+                if code != 304 and body and not getattr(self, '_head_only', False):
+                    self.wfile.write(body)
+            except ConnectionError:
+                self.close_connection = True
 
         def log_request(self, code='-', size='-'):
             if isinstance(code, HTTPStatus):
@@ -378,11 +453,9 @@ class HttpServer(object):
         self.httpd = _BoundedHTTPServer(
             (http['host'], int(http['port'])),
             _make_handler(cfg.output_dir, status_provider, hub_provider))
-        # 关键（停机竞态）：daemon 请求线程不会被 server_close() join，主库可能
-        # 在在途 handler 仍访问它时被关闭。改为非 daemon + block_on_close，交给
-        # stdlib 正常生命周期：server_close() 关闭监听后 join 全部在途 handler。
-        self.httpd.daemon_threads = False
-        self.httpd.block_on_close = True
+        self.httpd.timeout = .25
+        self._accept_stopped = threading.Event()
+        self._accept_stopped.set()
         # 幂等收尾：只允许一个调用者执行 shutdown/server_close，其余等待同一次完成。
         self._shutdown_lock = threading.Lock()
         self._shutdown_started = False
@@ -392,41 +465,38 @@ class HttpServer(object):
     def serve_forever(self):
         log.info('HTTP 订阅服务启动: %s (输出目录 %s, 状态页 /status, 枢纽 /api/hub/v1/*)',
                  self.cfg.http_base(), self.cfg.output_dir)
-        self.httpd.serve_forever()
+        # BaseServer.shutdown() 在 serve_forever 尚未开始时会无限等待。
+        # 用有超时的 handle_request 轮询，并与停机线程互斥登记接收循环。
+        with self._shutdown_lock:
+            if self._shutdown_started:
+                return
+            self._accept_stopped.clear()
+        try:
+            while not self._shutdown_started:
+                self.httpd.handle_request()
+        finally:
+            self._accept_stopped.set()
 
     def shutdown(self):
-        """优雅停机（须从非 serve_forever 线程调用）。
-
-        顺序：httpd.shutdown() 停止接收并等 serve_forever 退出 ->
-        httpd.server_close() 关闭监听 socket 并 join 已进入的 handler。
-        daemon_threads=False + block_on_close=True 是 stdlib 语义，故本方法
-        返回即代表在途请求已结束。
-
-        幂等：并发/重复调用只真正收尾一次，其余调用阻塞至同一次收尾完成。
-        """
+        """限时停止接收并排空在途请求。并发/重复调用共享同一收尾结果。"""
         with self._shutdown_lock:
             starter = not self._shutdown_started
             if starter:
                 self._shutdown_started = True
         if not starter:
-            self._shutdown_complete.wait()
+            if not self._shutdown_complete.wait(2 + self.httpd.drain_timeout + self.httpd.abort_timeout):
+                raise TimeoutError('HTTP shutdown did not complete')
             if self._shutdown_error is not None:
                 raise self._shutdown_error
             return
-        error = None
         try:
-            self.httpd.shutdown()
-        except Exception as e:  # noqa: BLE001 - 记录并传播，禁止未排空时关闭主库
-            error = e
-            log.error('HTTP shutdown 异常', exc_info=True)
+            stopped = self._accept_stopped.wait(1.0)
+            self.httpd.server_close()
+            self.httpd.drain_requests()
+            if not stopped:
+                raise TimeoutError('HTTP accept loop did not stop')
+        except Exception as exc:
+            self._shutdown_error = exc
+            raise
         finally:
-            try:
-                self.httpd.server_close()
-            except Exception as e:  # noqa: BLE001
-                if error is None:
-                    error = e
-                log.error('HTTP server_close 异常', exc_info=True)
-            self._shutdown_error = error
             self._shutdown_complete.set()
-        if error is not None:
-            raise error

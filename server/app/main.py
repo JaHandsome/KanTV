@@ -15,6 +15,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,14 +56,14 @@ def finalize_resources(scheduler, http, db, join_timeout=EXIT_JOIN_TIMEOUT):
     """退出收尾（顺序即契约，抽为可测 helper，避免测试运行真正 main）。
 
     1) 通知调度器停止，并立即启动 HTTP 收尾（停止接收）；
-    2) 等待 HTTP 在途 handler 全部结束（`HttpServer.shutdown()` 幂等，无论
-       信号 worker 是否已在收尾，本调用都会阻塞到在途请求结束）；
-    3) 等待调度器线程退出（其自持连接在线程末关闭）；
+    2) HTTP 限时排空在途 handler，未确认排空时抛错并保留主库；
+    3) 用余下的退出预算等待调度器线程退出（其自持连接在线程末关闭）；
     4) 最后关闭主库（StatusProvider / Hub / HTTP handler 共用该连接）。
     """
+    deadline = time.monotonic() + join_timeout
     scheduler.stop()
     http.shutdown()
-    scheduler.join(timeout=join_timeout)
+    scheduler.join(timeout=max(0, deadline - time.monotonic()))
     db.close()
 
 

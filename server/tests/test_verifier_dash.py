@@ -182,7 +182,10 @@ class TestProbeDash(unittest.TestCase):
 
     def test_expect_none_only_mp4protection_is_cenc_unknown(self):
         """未走清单：只有 mp4protection -> cenc-unknown，不得判 clearkey。"""
-        r = probe_dash(_dash_net(MPD_ONLY_PROT), 'http://x/v.mpd', None)
+        net = _dash_net(MPD_ONLY_PROT)
+        # 此清单的 Representation id 为 v，初始化片路径与 MPD_DYN 不同。
+        net.responses['http://x/v/i'] = (200, fmp4_video(), 'video/mp4')
+        r = probe_dash(net, 'http://x/v.mpd', None)
         self.assertTrue(r['alive'])
         self.assertEqual(r['drm'], 'cenc-unknown')
         self.assertNotEqual(r['drm'], 'clearkey')
@@ -245,6 +248,26 @@ class TestFetchExFallback(unittest.TestCase):
 
 # --------------------------- probe_m3u8 302 base 修复 ---------------------------
 class TestProbeM3u8RedirectBase(unittest.TestCase):
+    def test_mixed_fmp4_keeps_strongest_sample_protection(self):
+        for method, fmt, enc, drm in [('SAMPLE-AES-CTR', 'widevine', 'cenc', 'widevine'),
+                                      ('SAMPLE-AES', 'playready', 'cbcs', 'playready'),
+                                      ('SAMPLE-AES', 'identity', 'sample-aes', '')]:
+            with self.subTest(method=method, fmt=fmt):
+                media = ('#EXTM3U\n#EXT-X-MAP:URI="init"\n'
+                         f'#EXT-X-KEY:METHOD={method},KEYFORMAT="{fmt}",URI="k"\n#EXTINF:1,\na\n'
+                         '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k"\n#EXTINF:1,\nb\n'
+                         '#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nc\n')
+                net = DashNet({'http://x/live.m3u8': (200, media.encode(), ''),
+                               'http://x/init': (200, fmp4_video(), ''),
+                               **{'http://x/' + name: (200, fragment(i), '') for i, name in enumerate('abc')}})
+                result = probe_m3u8(net, 'http://x/live.m3u8', None)
+                self.assertEqual(result['sample_count'], 3)
+                self.assertEqual((result['encryption'], result['drm'], result['keyformat']),
+                                 (enc, drm, fmt))
+                self.assertEqual(result['key_present'], not drm)
+                self.assertEqual(classify_verdict(result, {'version': '1', 'caps': {}})[0],
+                                 'need_key' if drm else 'need_client_cap')
+
     def test_segment_base_uses_final_url(self):
         """请求 URL 与最终 URL 不同：分片 URL 必须基于 final_url 拼接（否则 403）。"""
         media = (b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.ts\n')

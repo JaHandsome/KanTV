@@ -82,7 +82,7 @@ _SEQ_ARTIFACTS = ('live.media3.json', 'live.m3u')
 # `app.delivery._LINE_COLS` / `collect_deliverable_lines`（builder/hub 单份实现）。
 
 
-def parse_caps(raw):
+def parse_caps(raw, *, schema=None):
     """`caps` 查询参数 -> 已声明能力集合。
 
     - 逗号分隔，可重复、可含空白；大小写不敏感（契约写的是小写枚举）。
@@ -92,13 +92,23 @@ def parse_caps(raw):
       设备端黑屏（最难远程诊断的故障）。契约 §5.1 未定义缺省语义，本实现取保守侧，
       已记入 HUB_CONTRACT_CHANGELOG（D7）待两端冻结。
     """
-    out = set()
-    for part in str(raw or '').split(','):
-        p = part.strip().lower()
-        if p and p in delivery.CAPS_ENUM:
+    out, unknown = set(), set()
+    parts = raw if isinstance(raw, (set, frozenset)) else str(raw or '').split(',')
+    for part in parts:
+        p = str(part).strip().lower()
+        if p in delivery.CAPS_ENUM:
             out.add(p)
-        elif p:
-            log.info('hub: 忽略未知 caps %r（契约 §5.1 向前兼容）', p)
+        elif p and len(unknown) < 8:
+            # 仅用有限前缀去重；即使已满，也必须继续识别后面的合法能力。
+            unknown.add(p[:32])
+    try:
+        mismatch = schema is not None and int(schema) != HUB_SCHEMA
+    except (TypeError, ValueError):
+        mismatch = False
+    if unknown or mismatch:
+        # 未鉴权的自由文本可能本身就是令牌，只记录计数与协议差异。
+        log.info('hub: unknown_caps=%s schema_mismatch=%s', '8+' if len(unknown) == 8 else len(unknown),
+                 mismatch)
     return out
 
 
@@ -220,11 +230,10 @@ class Hub(object):
         故此处**现场补算**（与服务端权威实现同一函数，绝不另写一套算法）。
         客户端因此永远不会进入"本地兜底计算 url_key"的分支 —— 那条分支才是
         两端 url_key 分歧的来源（v1 的实际教训）。
-        行内 `url` 为空 -> **不投递**（无法播放，也无从补算），并记 log。
+        行内 `url` 为空 -> **不投递**（无法播放，也无从补算）。装配期间不逐行写日志。
         """
         url = (row.get('url') or '').strip()
         if not url:
-            log.warning('hub: 线路 url 为空，不投递 (channel=%s)', row.get('k'))
             return None
         route = media3_deliverable_route(row.get('container'), row.get('encryption'),
                                          row.get('drm'), url)
@@ -236,8 +245,6 @@ class Hub(object):
             st, _ch = self._cfg_snapshot()
             params = urlkey.resolve_signed_params(url, st)
             url_key = urlkey.url_key(url, params)
-            log.info('hub: url_key 缺失或非法，已现场补算 channel=%s url_key=%s',
-                     row.get('k'), url_key)
         entry = {
             'route': route,
             'url': url,
@@ -341,21 +348,9 @@ class Hub(object):
         故对"客户端声明更高 schema"只记日志、仍返回自身 v1 载荷（契约 §5.2 的
         拒绝应用动作在客户端侧）。
         """
+        caps_set = frozenset(parse_caps(caps, schema=schema))
         with self.cfg.lock:
-            caps_set, _ = self._subscription_args(caps, schema, client, app)
             return self._build_subscription(caps_set, *self._seq_and_generated_at())
-
-    @staticmethod
-    def _subscription_args(caps, schema, client, app):
-        caps_set = frozenset(caps if isinstance(caps, (set, frozenset)) else parse_caps(caps))
-        try:
-            req_schema = int(schema) if schema is not None else None
-        except (TypeError, ValueError):
-            req_schema = None
-        if req_schema is not None and req_schema != HUB_SCHEMA:
-            log.info('hub: 客户端声明 hub_schema=%s（服务端=%d）client=%s app=%s',
-                     req_schema, HUB_SCHEMA, _log_field(client), _log_field(app))
-        return caps_set, req_schema
 
     def _build_subscription(self, caps_set, seq, generated_at):
         """使用同一代配置快照组装订阅载荷。"""
@@ -494,13 +489,13 @@ class Hub(object):
         配对新 routes[].url_key），若中途变更则有限重试；缓存键按可投递修订指纹隔离，
         不受 playback_reports / health_checks / req_schema 抖动影响。
         """
+        caps_set = frozenset(parse_caps(caps, schema=schema))
         max_retries = 3
         prev_snap = getattr(self._local, 'snapshot', None)
         body = etag = seq = None
         try:
             for attempt in range(max_retries + 1):
                 with self.cfg.lock:
-                    caps_set, _req_schema = self._subscription_args(caps, schema, client, app)
                     # 保留当前配置的强引用，防止热加载后旧对象释放、id 被复用。
                     settings, channels = self.cfg.settings, self.cfg.channels
                     output_dir = self.cfg.output_dir
@@ -582,8 +577,6 @@ class Hub(object):
                         continue
                     # 有限重试仍遇持续热重载：在 cfg.lock 下原子装配一次（不写缓存），保证语义一致。
                     with self.cfg.lock:
-                        caps_set, _req_schema = self._subscription_args(
-                            caps, schema, client, app)
                         settings, channels = self.cfg.settings, self.cfg.channels
                         output_dir = self.cfg.output_dir
                         self._local.snapshot = (settings, channels)

@@ -399,15 +399,19 @@ class TestRedirectHandlerDeadline(unittest.TestCase):
         self.assertLessEqual(timeout, 5.0)
 
     def test_all_30x_aliases_share_safe_handler(self):
-        for method in ('http_error_301', 'http_error_303', 'http_error_307'):
+        for method in ('http_error_301', 'http_error_303', 'http_error_307', 'http_error_308'):
             handler, opened = self._make_handler()
-            req = self._request(deadline=time.monotonic() + 5.0)
+            deadline = time.monotonic() + 5.0
+            req = self._request(deadline=deadline)
             fp = _FakeRedirectFP()
             getattr(handler, method)(
                 req, fp, int(method[-3:]), 'redirect', self._headers('/final'))
             self.assertFalse(fp.read_called, method)
             self.assertTrue(fp.closed, method)
             self.assertEqual(len(opened), 1, method)
+            next_req, timeout = opened[0]
+            self.assertEqual(getattr(next_req, netmod._DEADLINE_ATTR), deadline, method)
+            self.assertTrue(0 < timeout <= 5.0, method)
 
     def test_expired_deadline_raises_before_next_hop(self):
         handler, opened = self._make_handler()

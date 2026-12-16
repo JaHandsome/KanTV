@@ -778,6 +778,11 @@ class SourceDiscovery(object):
                 })
                 seen[uk] = rec
 
+        # 查重与交换 URL 必须使用同一写事务，保证两个唯一键的持有者不会中途改变。
+        with self.db.transaction() as conn:
+            return self._ingest_sources(conn, seen, origins, now, blocked)
+
+    def _ingest_sources(self, conn, seen, origins, now, blocked):
         # 2) 批量查重：url_key 主匹配 + url_hash 兜底匹配（P0-2 方案 C）。
         #    url_hash 兜底兜住「名单变更后存量行 url_key 陈旧」：url 字面未变时新行
         #    INSERT OR IGNORE 会被 uq_sources_url 静默吞掉（行冻结），兜底命中后按
@@ -793,7 +798,7 @@ class SourceDiscovery(object):
             hchunk = hashes[i:i + 500]
             marks = ','.join(['?'] * len(chunk))
             hmarks = ','.join(['?'] * len(hchunk))
-            for row in self.db.query(
+            for row in conn.execute(
                     'SELECT * FROM sources'
                     ' WHERE url_key IN (%s) OR url_hash IN (%s)' % (marks, hmarks),
                     chunk + hchunk):
@@ -802,16 +807,40 @@ class SourceDiscovery(object):
                 if row['url_hash'] not in by_hash:
                     by_hash[row['url_hash']] = row
 
+        # 名单收窄后，字面匹配可能要归还本批另一条记录的身份键。先沿这条链
+        # 腾出旧键，避免同一行既被当作幸存者，又按字面匹配刷新第二次。
+        stale_ids = []
+        unmatched = [uk for uk in seen if uk not in existing]
+        while unmatched:
+            owner = by_hash.get(seen[unmatched.pop()]['url_hash'])
+            if owner is None or owner['url_key'] not in seen:
+                continue
+            stale_key = owner['url_key']
+            if existing.pop(stale_key, None) is not None:
+                stale_ids.append((owner['id'],))
+                unmatched.append(stale_key)
+        if stale_ids:
+            conn.executemany('UPDATE sources SET url_key=NULL WHERE id=?', stale_ids)
+
         # 3) 清单声明作为一个快照刷新；无媒体声明的普通发现不覆盖探测事实。
         to_insert, to_touch, to_refresh, to_invalidate = [], [], [], []
+        orphan_urls = []
         to_unfreeze_basic, to_unfreeze_reverify = [], []
         deliverable_changed = False
         new = dup = 0
         for uk, rec in seen.items():
-            old = existing.get(uk) or by_hash.get(rec['url_hash'])
+            owner = by_hash.get(rec['url_hash'])
+            old = existing.get(uk) or owner
             if old is not None:
                 dup += 1
                 sid = old['id']
+                if owner is not None and owner['id'] != sid:
+                    if owner['url_key'] is not None or owner['status'] != COLLISION_ORPHAN_STATUS:
+                        # 另一独立身份仍持有字面 URL，不串用其媒体事实或撤销其验证。
+                        to_touch.append((now, sid))
+                        continue
+                    # 同一物理源的两个签名互换。保留孤儿 id、历史、NULL 身份和字面哈希。
+                    orphan_urls.append((old['url'], old['url_hash'], old['url_observed_at'], owner['id']))
                 same_origin = old['origin'] == rec['origin']
                 url_rotated = old['url'] != rec['url']
                 # 旧内联密钥确证清单所有权；该声明撤销时完整清理一次。
@@ -868,64 +897,72 @@ class SourceDiscovery(object):
                 new += 1
         self._last_ingest_changed = deliverable_changed
         # 媒体快照、验证失效与线路撤回须同一事务，避免中间态被投递。
-        with self.db.transaction() as conn:
-            if not deliverable_changed:
-                self.db.mark_non_deliverable()
-            if to_insert:
-                conn.executemany(
-                    'INSERT OR IGNORE INTO sources'
-                    '(url, url_hash, url_key, key_source, channel_name, channel_key, origin,'
-                    ' status, av, score, first_seen, last_seen, url_observed_at,'
-                    ' container, encryption, drm, keyformat, kid, drm_key, caps_required,'
-                    ' profile)'
-                    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', to_insert)
-            if to_touch:
-                conn.executemany(
-                    'UPDATE sources SET last_seen=? WHERE id=?', to_touch)
-            if to_refresh:
-                conn.executemany(
-                    'UPDATE sources SET last_seen=?, url=?, url_hash=?, url_key=?, key_source=?,'
-                    ' url_observed_at=?, origin=?, container=?, encryption=?, drm=?, keyformat=?, kid=?,'
-                    ' drm_key=?, caps_required=?, profile=? WHERE id=?', to_refresh)
-            if to_unfreeze_basic:
-                conn.executemany(
-                    'UPDATE sources SET backoff_until=NULL, dead_backoff_until=NULL, '
-                    'fail_streak=0 WHERE id=?', [(sid,) for sid in to_unfreeze_basic])
-            if to_unfreeze_reverify:
-                conn.executemany(
-                    "UPDATE sources SET status='candidate', dead_since=NULL, "
-                    'dead_backoff_until=NULL, backoff_until=NULL, fail_streak=0, ok_streak=0, '
-                    'last_verified=NULL, media_verified_at=NULL, '
-                    "verdict_reason=CASE WHEN verdict_reason='expired' THEN NULL ELSE verdict_reason END "
-                    'WHERE id=?', [(sid,) for sid in to_unfreeze_reverify])
-                conn.executemany(
-                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
-                    "OR key='reverify_after:' || ?",
-                    [(sid, sid, sid) for sid in to_unfreeze_reverify])
-            if to_invalidate:
-                conn.executemany(
-                    "UPDATE sources SET status=CASE WHEN status='blacklisted' THEN status "
-                    "ELSE 'candidate' END, av=NULL, last_verified=NULL, verdict_reason=NULL, "
-                    "media_verified_at=NULL,quality_tier=NULL,quality_label=NULL,width=NULL,height=NULL,"
-                    "fps=NULL,bitrate_kbps=NULL,video_codec=NULL,audio_codec=NULL,has_audio=NULL,"
-                    "ttfb_ms=NULL,backoff_until=NULL,dead_backoff_until=NULL WHERE id=?",
-                    [(sid,) for sid in to_invalidate])
-                conn.executemany('DELETE FROM lineups WHERE source_id=?',
-                                [(sid,) for sid in to_invalidate])
-                conn.executemany(
-                    "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
-                    "OR key='reverify_after:' || ?",
-                    [(sid, sid, sid) for sid in to_invalidate])
-            conn.executemany("""
-                INSERT INTO source_origins(source_id,origin,first_seen,last_seen)
-                SELECT id,?,?,? FROM sources WHERE url_key=?
-                ON CONFLICT(source_id,origin) DO UPDATE SET last_seen=excluded.last_seen""",
-                [(origin, now, now, uk) for uk, origin in origins])
-            conn.executemany("""UPDATE sources SET status='unsupported',verdict_reason='ipv6_disabled'
-                                WHERE url_key=? AND status!='blacklisted'""",
-                             [(uk,) for uk, rec in seen.items() if rec['_ipv6_disabled']])
-            conn.executemany("""UPDATE sources SET channel_key=? WHERE url_key=? AND channel_key=''""",
-                             [(rec['channel_key'], uk) for uk, rec in seen.items() if rec['channel_key']])
+        if not deliverable_changed:
+            self.db.mark_non_deliverable()
+        if to_insert:
+            conn.executemany(
+                'INSERT OR IGNORE INTO sources'
+                '(url, url_hash, url_key, key_source, channel_name, channel_key, origin,'
+                ' status, av, score, first_seen, last_seen, url_observed_at,'
+                ' container, encryption, drm, keyformat, kid, drm_key, caps_required,'
+                ' profile)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', to_insert)
+        if to_touch:
+            conn.executemany(
+                'UPDATE sources SET last_seen=? WHERE id=?', to_touch)
+        if orphan_urls:
+            # url_hash 为 UNIQUE NOT NULL。事务内先临时移出 SHA-1 值域，刷新后再归还旧 URL。
+            conn.executemany("UPDATE sources SET url_hash='swap:' || id WHERE id=?",
+                             [(item[-1],) for item in orphan_urls])
+        if to_refresh:
+            conn.executemany(
+                'UPDATE sources SET last_seen=?, url=?, url_hash=?, url_key=?, key_source=?,'
+                ' url_observed_at=?, origin=?, container=?, encryption=?, drm=?, keyformat=?, kid=?,'
+                ' drm_key=?, caps_required=?, profile=? WHERE id=?', to_refresh)
+        if orphan_urls:
+            conn.executemany('UPDATE sources SET url=?, url_hash=?, url_observed_at=? WHERE id=?',
+                             orphan_urls)
+        if to_unfreeze_basic:
+            conn.executemany(
+                'UPDATE sources SET backoff_until=NULL, dead_backoff_until=NULL, '
+                'fail_streak=0 WHERE id=?', [(sid,) for sid in to_unfreeze_basic])
+        if to_unfreeze_reverify:
+            conn.executemany(
+                "UPDATE sources SET status='candidate', dead_since=NULL, "
+                'dead_backoff_until=NULL, backoff_until=NULL, fail_streak=0, ok_streak=0, '
+                'last_verified=NULL, media_verified_at=NULL, '
+                "verdict_reason=CASE WHEN verdict_reason='expired' THEN NULL ELSE verdict_reason END "
+                'WHERE id=?', [(sid,) for sid in to_unfreeze_reverify])
+            conn.executemany(
+                "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
+                "OR key='reverify_after:' || ?",
+                [(sid, sid, sid) for sid in to_unfreeze_reverify])
+        if to_invalidate:
+            conn.executemany(
+                "UPDATE sources SET status=CASE WHEN status='blacklisted' THEN status "
+                "ELSE 'candidate' END, av=NULL, last_verified=NULL, "
+                "verdict_reason=CASE WHEN status='blacklisted' AND verdict_reason LIKE 'manual-offline:%' "
+                "THEN verdict_reason END, "
+                "media_verified_at=NULL,quality_tier=NULL,quality_label=NULL,width=NULL,height=NULL,"
+                "fps=NULL,bitrate_kbps=NULL,video_codec=NULL,audio_codec=NULL,has_audio=NULL,"
+                "ttfb_ms=NULL,backoff_until=NULL,dead_backoff_until=NULL WHERE id=?",
+                [(sid,) for sid in to_invalidate])
+            conn.executemany('DELETE FROM lineups WHERE source_id=?',
+                            [(sid,) for sid in to_invalidate])
+            conn.executemany(
+                "DELETE FROM meta WHERE key='slow_retry:' || ? OR key='verify_fail_streak:' || ? "
+                "OR key='reverify_after:' || ?",
+                [(sid, sid, sid) for sid in to_invalidate])
+        conn.executemany("""
+            INSERT INTO source_origins(source_id,origin,first_seen,last_seen)
+            SELECT id,?,?,? FROM sources WHERE url_key=?
+            ON CONFLICT(source_id,origin) DO UPDATE SET last_seen=excluded.last_seen""",
+            [(origin, now, now, uk) for uk, origin in origins])
+        conn.executemany("""UPDATE sources SET status='unsupported',verdict_reason='ipv6_disabled'
+                            WHERE url_key=? AND status!='blacklisted'""",
+                         [(uk,) for uk, rec in seen.items() if rec['_ipv6_disabled']])
+        conn.executemany("""UPDATE sources SET channel_key=? WHERE url_key=? AND channel_key=''""",
+                         [(rec['channel_key'], uk) for uk, rec in seen.items() if rec['channel_key']])
         return new, dup, blocked
 
     def import_seed(self):

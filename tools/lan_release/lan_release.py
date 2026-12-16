@@ -434,21 +434,23 @@ def extract_signing_cert_sha256(apk_path: str) -> str:
     """
 
     apksigner = find_build_tool("apksigner")
-    keytool = _find_keytool()
-    if apksigner is None and keytool is None:
-        raise ToolchainError(
-            "无法提取 APK 签名证书：既没有可用的 apksigner，也没有可用的 keytool；"
-            "请安装 Android build-tools 或 JDK，或手工在 latest.json 的 signingCertSha256 填入真实值后重试"
-        )
-
-    if apksigner:
+    if apksigner is not None:
         result = _run([apksigner, "verify", "--print-certs", apk_path])
+        if result.returncode != 0:
+            raise ToolchainError("apksigner 验签失败，拒绝使用该 APK")
         match = re.search(r"certificate SHA-256 digest:\s*([0-9A-Fa-f]{64})", result.stdout + result.stderr)
         if match:
             return match.group(1).lower()
-
-    if keytool:
+    else:
+        keytool = _find_keytool()
+        if keytool is None:
+            raise ToolchainError(
+                "无法提取 APK 签名证书：既没有可用的 apksigner，也没有可用的 keytool；"
+                "请安装 Android build-tools 或 JDK，或手工在 latest.json 的 signingCertSha256 填入真实值后重试"
+            )
         result = _run([keytool, "-printcert", "-jarfile", apk_path])
+        if result.returncode != 0:
+            raise ToolchainError("keytool 读取签名证书失败，拒绝使用该 APK")
         match = re.search(r"SHA256:\s*((?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})", result.stdout + result.stderr)
         if match:
             return match.group(1).replace(":", "").lower()

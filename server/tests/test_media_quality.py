@@ -189,6 +189,26 @@ class TestQuality(unittest.TestCase):
         self.assertIn(ROOT+'s3', net.calls)
         self.assertEqual((gate.acquire.call_count, gate.release.call_count), (1, 1))
 
+    def test_dash_init_failure_preserves_quality_and_counts_only_transport_for_circuit(self):
+        net = FakeNet()
+        net.data['live.mpd'] = DYNAMIC_MPD
+        row = self.activate(ROOT+'live.mpd', container='dash', encryption='cenc',
+                            drm='clearkey', key_present=True)
+        net.data['v'] = TimeoutError()
+        result = probe(net, row['url'])
+        self.assertFalse(result['alive'])
+        self.assertEqual((result['verdict_reason'], result['why']), ('init_undetermined', 'TimeoutError'))
+        self.assertTrue(Verifier._should_circuit_open([(row, result, 1)] * 3))
+        net.data['v'] = HTTPError(ROOT, 404, 'missing', {}, None)
+        result = probe(net, row['url'])
+        self.assertFalse(result['alive'])
+        self.assertEqual(result['code'], 404)
+        self.assertFalse(Verifier._should_circuit_open([(row, result, 1)] * 3))
+        self.assertEqual(self.verifier.record(row, result, 1), 'abnormal')
+        after = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
+        for field in ('quality_tier', 'width', 'height', 'media_verified_at', 'score'):
+            self.assertEqual(after[field], row[field], field)
+
     def test_short_wait_advances_both_dash_tracks_without_refetch(self):
         from datetime import datetime
 
@@ -705,6 +725,18 @@ class TestQuality(unittest.TestCase):
         embedded.data['master'] = net.data['master']
         self.assertTrue(probe_m3u8(embedded, ROOT+'master', None)['has_audio'])
         self.assertNotIn(ROOT+'sound', embedded.calls)
+
+    def test_protected_audio_with_plain_tail_cannot_pass_as_plain_video(self):
+        net = FakeNet(audio=False)
+        net.data['master'] = MASTER.replace(b'FRAME-RATE=50', b'AUDIO="main",FRAME-RATE=50') + (
+            b'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",URI="sound"\n')
+        net.data['sound'] = (b'#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,KEYFORMAT="widevine"\n'
+                             b'#EXTINF:1,\nsa\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nsb\n')
+        for i, name in enumerate(('sa', 'sb')):
+            net.data[name] = make_ts_video(video=False, marker=i)
+        result = probe_m3u8(net, ROOT+'master', None)
+        self.assertEqual((result['encryption'], result['drm']), ('cenc', 'widevine'))
+        self.assertEqual(classify_verdict(result, {}, {'require_audio': False})[0], 'need_key')
 
     def test_downgrades_are_not_deliverable(self):
         for reason, options in [('audio_only', dict(video=False)), ('no_audio', dict(audio=False)),

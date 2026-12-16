@@ -25,6 +25,7 @@ from offline_fixtures import write_test_config  # noqa: E402
 from offline_fixtures import HD_MEDIA
 from app.config import Config                     # noqa: E402
 from app.db import Database, iso_plus_hours, utcnow  # noqa: E402
+from app.discovery import SourceDiscovery
 from app.verifier import Verifier                 # noqa: E402
 
 
@@ -177,6 +178,31 @@ class TestBlacklistRecheck(_Base):
     STALE = 'http://203.0.113.9/live/jade.m3u8'        # 不命中任何现行规则
     STALE2 = 'http://203.0.113.10/live/jade2.m3u8'
     RULED = 'http://live.264788.xyz/x.m3u8'            # 命中 rules.json 现行域名
+
+    def test_manual_offline_survives_rediscovery_and_does_not_consume_quota(self):
+        disc = SourceDiscovery(self.cfg, self.db, None)
+        entry = dict(url=self.STALE, name='CCTV1', score=100)
+        disc.ingest([entry], 'test')
+        marker = 'manual-offline: broken'
+        self.db.execute("UPDATE sources SET status='blacklisted', verdict_reason=?, last_verified=?",
+                        (marker, iso_plus_hours(-720)))
+        insert_source(self.db, self.STALE2, status='blacklisted', score=1)
+        for change in ({}, {'container': 'hls', 'encryption': 'aes128'}):
+            with self.subTest(change=change):
+                disc.ingest([dict(entry, **change)], 'test')
+                row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
+                self.assertEqual((row['status'], row['verdict_reason']), ('blacklisted', marker))
+                self.assertEqual([r['url'] for r in self.v._select_blacklist_recheck(1)],
+                                 [self.STALE2])
+
+    def test_offline_during_probe_wins_over_late_success(self):
+        sid = insert_source(self.db, self.STALE)
+        snapshot = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+        self.db.execute("UPDATE sources SET status='blacklisted', verdict_reason='manual-offline: bad' "
+                        "WHERE id=?", (sid,))
+        self.v.record(snapshot, dict(HD_MEDIA, alive=True, av='video', container='hls'), 1)
+        self.assertEqual(self.db.query_one('SELECT status, verdict_reason FROM sources WHERE id=?', (sid,)),
+                         dict(status='blacklisted', verdict_reason='manual-offline: bad'))
 
     def test_stale_selected_ruled_and_orphan_skipped(self):
         old = iso_plus_hours(-24 * 30)

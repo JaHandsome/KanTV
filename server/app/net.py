@@ -498,7 +498,7 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
             timeout = _tighten_timeout(req.timeout, remaining)
         return self.parent.open(new, timeout=timeout)
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_302
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class NetClient(object):

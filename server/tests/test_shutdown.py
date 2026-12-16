@@ -8,20 +8,25 @@
 - 入口收尾顺序：`finalize_resources()` 先停调度、再等 HTTP 在途请求，
   最后才关闭主库（helper 直接可测，不运行真正 main）。
 """
+import io
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
+from functools import partial
+from unittest.mock import Mock, patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app import main as main_module          # noqa: E402
-from app.httpserver import HttpServer        # noqa: E402
+from app.httpserver import HttpServer, _BoundedHTTPServer, _make_handler  # noqa: E402
 
 # 负向断言宽限：必须大于 serve_forever 默认 poll_interval(0.5s)，让退化行为
 # （daemon 线程未被 join）有机会过早返回而被捕获。
@@ -52,6 +57,114 @@ class _BlockingStatus(object):
         self.release.wait(10)
         self.done.set()
         return 200, {'status': 'ok'}
+
+
+class TestResponseDeadline(unittest.TestCase):
+    def request(self, send, method=b'GET'):
+        raw = method + b' /api/hub/v1/subscription HTTP/1.0\r\n\r\n'
+        sock = Mock()
+        sock.makefile.side_effect = lambda *args: io.BytesIO(raw)
+        sock.sendall.side_effect = send
+        server = Mock(request_timeout=15.0, response_timeout=1.0)
+        hub = Mock()
+        hub.subscription_response.return_value = (200, {}, b'x' * (512 * 1024))
+        _make_handler('', hub_provider=hub)(sock, ('local', 1), server)
+        return sock
+
+    def test_headers_and_chunks_share_one_nonrenewable_deadline(self):
+        now = 0.0
+
+        def slow_send(data):
+            nonlocal now
+            now += .4
+
+        with patch('app.httpserver.time.monotonic', side_effect=lambda: now):
+            sock = self.request(slow_send)
+        writes = [bytes(c.args[0]) for c in sock.sendall.call_args_list]
+        self.assertTrue(writes[0].startswith(b'HTTP/1.0 200'))
+        self.assertEqual(len(writes), 3)
+        self.assertTrue(all(0 < len(b) <= 65536 and b == b'x' * len(b) for b in writes[1:]))
+        for timeout, expected in zip(sock.settimeout.call_args_list[-3:], (1.0, .6, .2), strict=True):
+            self.assertAlmostEqual(timeout.args[0], expected)
+
+    def test_partial_response_never_retries_with_408_or_500(self):
+        for error in (TimeoutError(), BrokenPipeError(), ConnectionResetError()):
+            with self.subTest(error=error), patch('app.httpserver.log.error') as logged:
+                sock = self.request([None, error, None, None])
+                self.assertEqual(sock.sendall.call_count, 2)
+                logged.assert_not_called()
+        # 标准库 send_error 的响应头也通过相同写入器。
+        self.assertEqual(self.request(BrokenPipeError(), b'UNKNOWN').sendall.call_count, 1)
+
+
+class TestSocketPairDrain(unittest.TestCase):
+    """不绑定或监听端口。用连通的 Unix 套接字让实际 sendall 阻塞。"""
+
+    def setUp(self):
+        self.hub = Mock()
+        self.hub.subscription_response.return_value = (200, {}, b'x' * (2 * 1024 * 1024))
+        with (patch.object(_BoundedHTTPServer, 'max_requests', 1),
+              patch('app.httpserver._BoundedHTTPServer', partial(_BoundedHTTPServer, bind_and_activate=False))):
+            self.server = HttpServer(_Cfg(''), hub_provider=self.hub)
+        self.httpd = self.server.httpd
+        self.addCleanup(self.httpd.server_close)
+        self.peer, self.client = socket.socketpair()
+        self.addCleanup(self.peer.close)
+        self.addCleanup(self.client.close)
+        self.peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        self.client.settimeout(2)
+
+    def start_response(self):
+        self.client.sendall(b'GET /api/hub/v1/subscription HTTP/1.0\r\n\r\n')
+        self.httpd.process_request(self.peer, ('local', 1))
+        self.assertTrue(self.client.recv(256).startswith(b'HTTP/1.0 200'))
+        self.assertFalse(self.httpd._request_slots.acquire(False))
+
+    def test_slow_reader_releases_only_request_slot(self):
+        self.httpd.response_timeout = .15
+        self.start_response()
+        self.assertTrue(self.httpd._request_slots.acquire(timeout=2))
+        self.httpd._request_slots.release()
+        self.assertEqual(self.peer.fileno(), -1)
+
+    def test_shutdown_timeout_on_stuck_provider_keeps_db_open(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def enabled():
+            entered.set()
+            return release.wait(5)
+
+        self.hub.enabled.side_effect = enabled
+        self.httpd.drain_timeout = self.httpd.abort_timeout = .05
+        self.client.sendall(b'GET /api/hub/v1/subscription HTTP/1.0\r\n\r\n')
+        self.httpd.process_request(self.peer, ('local', 1))
+        db = Mock()
+        try:
+            self.assertTrue(entered.wait(2))
+            with self.assertRaises(TimeoutError):
+                main_module.finalize_resources(Mock(), self.server, db)
+            db.close.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                self.server.shutdown()
+        finally:
+            release.set()
+            self.assertTrue(self.httpd._request_slots.acquire(timeout=2))
+            self.httpd._request_slots.release()
+
+    def test_shutdown_interrupts_blocked_write_before_scheduler_join_and_db_close(self):
+        self.httpd.response_timeout = 30
+        self.httpd.drain_timeout = .1
+        self.start_response()
+        scheduler, db = Mock(), Mock()
+        db.close.side_effect = lambda: self.assertEqual(self.peer.fileno(), -1)
+        start = time.monotonic()
+        main_module.finalize_resources(scheduler, self.server, db)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertFalse(self.httpd._active_requests)
+        scheduler.join.assert_called_once()
+        self.assertLess(scheduler.join.call_args.kwargs['timeout'], main_module.EXIT_JOIN_TIMEOUT)
+        db.close.assert_called_once()
+        self.server.shutdown()
 
 
 class TestShutdownDrainsInflight(unittest.TestCase):

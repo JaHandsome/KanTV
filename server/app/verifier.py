@@ -783,6 +783,9 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             elif not audio.get('alive') or (audio.get('has_audio') and audio.get('sample_count', 0) < 2):
                 out.setdefault('verdict_reason', 'incomplete_samples')
                 out['audio_incomplete'] = True
+            if audio.get('sample_count'):
+                # 独立音轨的保护也约束整条线路，即使配置允许无音轨视频。
+                out.update(_strongest_hls_facts((out, audio)))
     if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
         # Admission for protected HLS must pass the key and capability gates first.
         out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
@@ -801,6 +804,17 @@ def _hls_key_facts(key):
                 key_present=bool(enc == 'sample-aes' and key.get('uri')))
 
 
+_HLS_PROTECTION = {'': 0, 'aes128': 1, 'sample-aes': 2, 'cenc': 3, 'cbcs': 3}
+
+
+def _strongest_hls_facts(facts):
+    """保护方式、DRM 和 KEYFORMAT 必须来自同一分片，弱保护的密钥不能替强保护放行。"""
+    strongest = max(facts, key=lambda f: (_HLS_PROTECTION[f['encryption']], bool(f['keyformat'])))
+    present = all(f['key_present'] for f in facts if f['encryption'] == strongest['encryption'])
+    return dict(encryption=strongest['encryption'], drm=strongest['drm'],
+                keyformat=strongest['keyformat'], key_present=present)
+
+
 def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     settings = _settings_from_net(net)
     if not pl.startswith(b'#EXTM3U') or b'#EXT-X-STREAM-INF' in pl:
@@ -812,7 +826,8 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     segs = kv['segs']
     if not segs:
         return {'alive': False, 'why': '媒体列表无分片'}
-    out = dict(alive=True, container='hls', kid='', **_hls_key_facts(kv['keys'][-1]))
+    window = [_hls_key_facts(key) for key in kv['keys'][-3:]]
+    out = dict(alive=True, container='hls', kid='', **_strongest_hls_facts(window))
     durations, target_ms, _ = parse_media_playlist(text)
     size = throughput_max_bytes(settings)
     probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
@@ -828,19 +843,19 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     samples = []
     infos = []
     failure = None
-    expected = min(3, len(segs))
-    for idx in range(len(segs)-expected, len(segs)):
+    sampled_facts = []
+    expected = len(window)
+    for idx, facts in enumerate(window, start=len(segs)-expected):
         key = kv['keys'][idx]
-        facts = _hls_key_facts(key)
         enc = facts['encryption']
         aes = None
         if enc == 'aes128':
             try:
                 aes = _resolve_aes(net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
             except Exception as exc:
-                return dict(out, **facts, **_fail_result(exc), verdict_reason='key_unreachable')
+                return dict(out, **_fail_result(exc), verdict_reason='key_unreachable')
             if not aes:
-                return dict(out, **facts, alive=False, why='key_unreachable', verdict_reason='key_unreachable')
+                return dict(out, alive=False, why='key_unreachable', verdict_reason='key_unreachable')
             facts['key_present'] = True
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
@@ -862,13 +877,18 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
         except Exception as exc:
             failure = _fail_result(exc)
             continue
-        out.update(facts)
+        sampled_facts.append(facts)
         samples.append(measurement)
         if not info:
             continue
         infos.append(info)
     if not samples and failure:
         return dict(out, **failure)
+    sampled = _strongest_hls_facts(sampled_facts)
+    if _HLS_PROTECTION[sampled['encryption']] < _HLS_PROTECTION[out['encryption']]:
+        # 仅弱保护片段取样成功，不能凭这些片段准入整条线路。
+        out['verdict_reason'] = 'incomplete_samples'
+    out.update(sampled)
     if not infos:
         reason = 'encrypted_unverified' if out['encryption'] == 'aes128' else 'audio_only'
         out.update(av='未判定', has_video=False, verdict_reason=reason)
@@ -877,8 +897,8 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
         out.update(min(infos, key=lambda s: s.get('height') or 65536))
         out['has_audio'] = all(i.get('has_audio') for i in infos)
         out['has_video'] = all(i.get('has_video') for i in infos)
-        if not out['encryption'] and any(i.get('sample_aes') for i in infos):
-            out.update(encryption='sample-aes', key_present=False)
+        if out['encryption'] in ('', 'aes128') and any(i.get('sample_aes') for i in infos):
+            out.update(encryption='sample-aes', keyformat='', key_present=False)
         out['av'] = 'video' if out['has_video'] else 'audio-only'
         out['note'] = out.get('video_codec') or out.get('audio_codec') or ''
         if len(infos) < len(samples):
@@ -1027,7 +1047,7 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings):
             _, init, _, _ = _fetch_ex(net, track['init'], ua, 524288)
         except Exception as exc:
             # MPD 存活与初始化片可达性分开记录。
-            out = {**_fail_result(exc), **out, 'verdict_reason': 'init_undetermined'}
+            out = {**out, **_fail_result(exc), 'verdict_reason': 'init_undetermined'}
             _mark_quality(out, settings.get('quality'))
             return out
         try:
@@ -1311,6 +1331,10 @@ class Verifier(object):
         profile 仍由 delivery_profile 派生（media3-json），不会漂移成 active/direct；
         能力门禁（caps_required）也基于同一份有效事实。失败探针不得清空 provenance。
         """
+        # 探测期间可能已由 offline_lines 手工下线。写事务内复核，迟到结果不得覆盖。
+        if conn.execute("SELECT 1 FROM sources WHERE id=? AND status='blacklisted' "
+                        "AND verdict_reason LIKE 'manual-offline:%'", (source['id'],)).fetchone():
+            return None
         now = utcnow()
         alive = bool(result.get('alive'))
         av = result.get('av')
@@ -1521,13 +1545,14 @@ class Verifier(object):
                         new_status = 'active' if qualified else 'candidate'
                         new_profile = delivery_profile(r.get('encryption'), r.get('drm'))
                         new_reason = None
-                        promoted += int(bool(qualified))
                     else:
                         new_status, new_profile = 'drm', 'unsupported-drm'
                         new_reason = 'caps:' + missing
-                conn.execute(
-                    'UPDATE sources SET status=?, profile=?, verdict_reason=? WHERE id=?',
+                updated = conn.execute(
+                    "UPDATE sources SET status=?, profile=?, verdict_reason=? WHERE id=? AND status='drm'",
                     (new_status, new_profile, new_reason, r['id']))
+                if new_status == 'active':
+                    promoted += updated.rowcount
         if scanned:
             log.info('能力门禁重判: 扫描 %d 条 drm 源, 提升 %d 条', scanned, promoted)
         return {'scanned': scanned, 'promoted': promoted}
@@ -1712,7 +1737,8 @@ class Verifier(object):
             marks = ','.join('?' * len(chunk))
             for row in self.db.query(
                     'SELECT * FROM sources WHERE id IN (%s)' % marks, tuple(chunk)):
-                full[row['id']] = row
+                if row['status'] == 'candidate':  # 两次查询间可能手工下线
+                    full[row['id']] = row
         return [full[i] for i in picked if i in full]
 
     def _rule_blocked(self, url):
@@ -1734,7 +1760,7 @@ class Verifier(object):
         永不复审（全库 3027 个拉黑源中 666 个已不命中现行规则；翡翠台 5 个此类源
         实测 2 个当前可播且吞吐优于首发线）。复核走 record() 既有六分类：ok 即
         转 active 复出；fail 保持 blacklisted 并记退避，不反复打扰。仍命中现行
-        规则的不复核（尊重现行规则）；channel_key='' 的不复核（不参与输出，复核
+        规则或手工下线的不复核；channel_key='' 的不复核（不参与输出，复核
         纯浪费预算，孤儿清理会按期回收）。配额独立于 verify_batch：候选按日滚动
         即饱和批次，若只放低优层级永远轮不到。
         """
@@ -1747,6 +1773,7 @@ class Verifier(object):
         # 等整行读出来；配额内的少数再按原顺序取整行（record/probe 需要）。
         rows = self.db.query(
             "SELECT id, url FROM sources WHERE status='blacklisted' AND channel_key != '' "
+            "AND COALESCE(verdict_reason, '') NOT LIKE 'manual-offline:%' "
             'AND (last_verified IS NULL OR last_verified < ?) '
             'AND (backoff_until IS NULL OR backoff_until < ?) '
             'ORDER BY score DESC, last_verified ASC',
@@ -1764,7 +1791,8 @@ class Verifier(object):
             chunk = picked[i:i + 500]
             marks = ','.join('?' * len(chunk))
             for row in self.db.query(
-                    'SELECT * FROM sources WHERE id IN (%s)' % marks, tuple(chunk)):
+                    f"SELECT * FROM sources WHERE id IN ({marks}) AND status='blacklisted' "
+                    "AND COALESCE(verdict_reason, '') NOT LIKE 'manual-offline:%'", tuple(chunk)):
                 full[row['id']] = row
         return [full[i] for i in picked if i in full]
 
@@ -1776,7 +1804,7 @@ class Verifier(object):
         results 为已收集的 ``(row, result, dur_ms)`` 列表，且仅应在"本批计划结果
         全部正常收齐且未超时"时调用（run() 负责该完整性门禁）。返回 True 当且仅当：
         样本 >=3、全部 ``alive=False``，且每条失败原因为传输层异常
-        （``result['verdict_reason']`` 优先，否则 ``result['why']``，见
+        （初始化片抓取失败看底层 why，其余优先看 verdict_reason，见
         app.throughput.is_transport_reason）。任一 HTTP 状态 / HTML 错误页 / 协议内容
         失败（含 reason 缺失）或任一条存活即拒绝熔断。
         """
@@ -1786,6 +1814,8 @@ class Verifier(object):
             if result.get('alive'):
                 return False
             reason = result.get('verdict_reason') or result.get('why')
+            if reason == 'init_undetermined' and result.get('code') is None:
+                reason = result.get('why')
             if not is_transport_reason(reason):
                 return False
         return True

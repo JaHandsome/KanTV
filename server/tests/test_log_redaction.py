@@ -74,6 +74,12 @@ class TestRedactUrl(unittest.TestCase):
         self.assertEqual(safe, '"GET /live.m3u HTTP/1.1" 200 -')
         self.assertNotIn(SECRET, safe)
 
+    def test_quoted_caps_cannot_escape_query_redaction(self):
+        for quote in ("'", '"'):
+            message = '"GET /api/hub/v1/subscription?caps=x,' + quote + SECRET + ' HTTP/1.1" 200 -'
+            self.assertEqual(redact_access_message(message),
+                             '"GET /api/hub/v1/subscription HTTP/1.1" 200 -')
+
     def test_access_line_control_character_drops_forged_tail(self):
         """请求行中间的控制字符会截断 \\S 匹配，后面的伪造行和 query 不能留下。"""
         for control in ('\r', '\n', '\x00', '\x0b', '\x7f', '\x85', '\xa0'):

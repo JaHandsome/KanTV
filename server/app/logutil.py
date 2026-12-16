@@ -111,8 +111,8 @@ _REQUEST_TARGET = re.compile(
     r'"((?:GET|HEAD|POST|PUT|DELETE|OPTIONS|PATCH)\s+)(\S+)',
     re.IGNORECASE,
 )
-# 在空格、单引号、双引号处停下，避免把后面的 HTTP 版本或 %r 的引号吃掉。
-_QUERY_OR_FRAGMENT = re.compile(r'[?#][^ \'"]*')
+# 引号也可能是查询值的一部分，不能让引号后的令牌漏入访问日志。
+_QUERY_OR_FRAGMENT = re.compile(r'[?#][^ ]*')
 
 
 def redact_request_target(target):
@@ -151,4 +151,4 @@ def redact_access_message(message):
     def replace(match):
         return '"%s%s' % (match.group(1), redact_request_target(match.group(2)))
 
-    return _REQUEST_TARGET.sub(replace, text, count=1)
+    return _REQUEST_TARGET.sub(replace, text, count=1)[:512]

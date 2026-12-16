@@ -472,6 +472,18 @@ class TestClassifyEncryption(unittest.TestCase):
 class TestAesHlsFixture(unittest.TestCase):
     """AC-1.1：AES-128 加密 HLS fixture 解出 video 且 encryption='aes128'。"""
 
+    def test_plain_tail_cannot_clear_aes128_or_its_key(self):
+        pl = (b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin",KEYFORMAT="identity"\n'
+              b'#EXTINF:1,\nvideo.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nslate.ts\n')
+        net = FakeNet({'http://x/live.m3u8': (200, pl, ''),
+                       'http://x/key.bin': (200, KEY16, ''),
+                       'http://x/video.ts': (200, _cbc_encrypt(make_ts_video(), KEY16, bytes(16)), ''),
+                       'http://x/slate.ts': (200, make_ts_video(marker=2), '')})
+        result = probe_m3u8(net, 'http://x/live.m3u8', None)
+        self.assertEqual(result['sample_count'], 2)
+        self.assertEqual((result['encryption'], result['keyformat'], result['key_present']),
+                         ('aes128', 'identity', True))
+
     def test_aes128_encrypted_segment_detected_as_video(self):
         plain = make_ts_video()
         ct = _cbc_encrypt(plain, KEY16, bytes(16))     # media_seq 0 + idx 0 -> IV=0

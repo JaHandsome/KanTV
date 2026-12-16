@@ -120,6 +120,13 @@ class TestRouteOf(unittest.TestCase):
 
 
 class TestParseCaps(unittest.TestCase):
+    def test_unknown_caps_deduplicated_without_logging_raw_values(self):
+        with self.assertLogs('hub', level='INFO') as logs:
+            self.assertEqual(parse_caps('new,NEW,new,token=hidden,HLS-TS'), {'hls-ts'})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('unknown_caps=2', logs.output[0])
+        self.assertNotIn('hidden', logs.output[0])
+
     def test_子集与空白(self):
         self.assertEqual(parse_caps('hls-ts, flv'), {'hls-ts', 'flv'})
         self.assertEqual(parse_caps('HLS-TS'), {'hls-ts'})
@@ -1445,6 +1452,31 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_caps_flood_parsed_and_logged_once_outside_lock_even_on_reload(self):
+        caps = ('https://media.example.invalid/?token=hidden,\r\nhidden\x00,'
+                + 'x' * 4096 + ',' + 'z,' * 29000 + ',a,b,c,d,e,f,g,h,i,HLS-TS')
+        for build in (self.hub.subscription_response, self.hub.build_subscription):
+            messages = []
+
+            def log(fmt, *args):
+                self.assertFalse(self.cfg.lock._is_owned())
+                messages.append(fmt % args)
+
+            def parse(*args, **kwargs):
+                self.assertFalse(self.cfg.lock._is_owned())
+                return parse_caps(*args, **kwargs)
+
+            with (self.subTest(build=build.__name__), patch('app.hub.log.info', log),
+                  patch('app.hub.parse_caps', side_effect=parse) as parsed,
+                  patch.object(self.hub, '_cfg_generation', side_effect=range(10))):
+                response = build(caps=caps, schema='9' * 1000, client='token=hidden', app='hidden')
+                body = response if isinstance(response, dict) else json.loads(response[2])
+                self.assertTrue(any(c['routes'] for c in body['channels']))
+                parsed.assert_called_once()
+                self.assertEqual(len(messages), 1)
+                self.assertLess(len(messages[0].encode()), 256)
+                self.assertNotRegex(messages[0], r'hidden|https:|token|[\r\n\x00]')
 
     def test_feedback_and_health_checks_do_not_invalidate_subscription_cache(self):
         with patch.object(self.hub, '_line_rows', wraps=self.hub._line_rows) as read:
