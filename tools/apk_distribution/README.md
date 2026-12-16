@@ -1,8 +1,8 @@
 # APK 许可与重组合材料
 
-本目录说明公开 APK 的运行时告知、Gecko 完整源码入口和 FFmpeg 重组合工具。它不上传 APK、不读取正式签名材料，也不改变播放实现或依赖版本。`0.2.41-rc1` / versionCode `54` 的公开测试版下载与精确源码身份见 [APK 发布说明](../../docs/APK_RELEASE.md)；只下载匹配设备 ABI 的一个 APK，要求 Android 8.0 / API 26 或更新版本。应用无需 NAS，可在设置内选择已适配的官网频道或导入自己有权使用的 M3U；不支持任意网页自动解析，也不承诺所有频道。NAS 是可选额外服务，见[部署说明](../../server/deploy/README.md)。
+本目录说明公开 APK 的运行时告知和 FFmpeg 重组合工具。它不上传 APK、不读取正式签名材料，也不改变播放实现或依赖版本。历史公开测试版 `0.2.41-rc1`（versionCode `54`）的下载与精确源码身份见 [APK 发布说明](../../docs/APK_RELEASE.md)。当前主分支已移除 GeckoView 与内置官网频道，要求 Android 8.0 / API 26 或更新版本；客户端可独立导入自己有权使用的 M3U，或在应用内运行期配对可选的 NAS 家庭服务，见[部署说明](../../server/deploy/README.md)。
 
-`third_party/apk-runtime/runtime-components.json` 基于实际 `releaseRuntimeClasspath`，记录 **78 个 Maven 制品和 1 个本地 FFmpeg AAR**，含精确版本、SHA256、POM 声明及原始告知的来源条目。Gradle 冲突解决后的版本才是清单依据，例如 core 解析为 1.17.0、Kotlin stdlib 为 2.2.21；不能用 build.gradle 中的直接声明替代。清单覆盖全部解析输入，不声称 R8 最终保留每个类。插件、KSP 和测试依赖不属于 APK runtime 范围。
+`third_party/apk-runtime/runtime-components.json` 基于实际 `releaseRuntimeClasspath`，记录 **67 个 Maven 制品和 1 个本地 FFmpeg AAR**（全部 Maven 制品为 Apache-2.0，本地 FFmpeg AAR 为 Apache-2.0 / LGPL-2.1-or-later），含精确版本、SHA256、POM 声明及原始告知的来源条目。Gradle 冲突解决后的版本才是清单依据，例如 core 解析为 1.16.0、Kotlin stdlib 为 2.2.10；不能用 build.gradle 中的直接声明替代。清单覆盖全部解析输入，不声称 R8 最终保留每个类。插件、KSP 和测试依赖不属于 APK runtime 范围。
 
 ## 重新核对
 
@@ -30,19 +30,11 @@ python3 tools/apk_distribution/prepare_notices.py \
 
 `--output` 必须是新目录。去掉 `--check` 仅生成候选材料，不覆盖已审材料；审核后将生成目录复制到 `third_party/apk-runtime/`，将其中两个 runtime 索引与 `notices/` 分别复制到 `app/src/main/assets/licenses/` 和其 `runtime-notices/`。完整 POM 原件供复查并继承父 POM 的许可，例如 Guava；APK 内用 JSON 索引绑定该证据。新增/未知许可、Gecko revision 漂移或未审核的本地依赖会失败。
 
-`third_party/apk-supplemental.json` 绑定原始 POM/制品没有带全的补充许可原文。Google 四个 Play services 制品的 POM 声明为 Android SDK License，保留其 Google SDK 原文及 AAR 自带 third_party_licenses，不称它们为 Apache。Google 源文含适用第三方许可的例外；应用自身 MIT 不附加禁止 LGPL 修改调试的条款。此为材料及条款对应核查，不作一般法律保证，也不单独再分发 Google AAR。
+`third_party/apk-supplemental.json` 绑定原始 POM/制品没有带全的补充许可原文（Apache-2.0、FFmpeg LGPL-2.1 及运行时说明）。应用自身 MIT 不附加禁止 LGPL 修改调试的条款。
 
-## Gecko 完整源码
+## Gecko 完整源码（已退役）
 
-`geckoview` 与 `geckoview-exoplayer2` 的精确版本为 `146.0.20251217121356`，POM `<scm><tag>` 与 AAR 内 `assets/omni.ja!/chrome/toolkit/content/global/buildconfig.html` 一致锁定 `86bb7f6af6312ba3c0161085f854bcdff68f1a91`。Mozilla 官方 `FIREFOX_146_0_1_RELEASE` tag 指向同一提交。**这里应取 Firefox 146.0.1 完整源包，不是按 Maven 主版本猜测 Firefox 146.0，也不是仅取 sources.jar。**
-
-```sh
-curl --fail --location --output firefox-146.0.1.source.tar.xz \
-  https://archive.mozilla.org/pub/firefox/releases/146.0.1/source/firefox-146.0.1.source.tar.xz
-python3 -c 'import hashlib; from pathlib import Path; assert hashlib.file_digest(Path("firefox-146.0.1.source.tar.xz").open("rb"), "sha256").hexdigest() == "e9678a0e8473923953e1dc312c37919068623b6aa20adade16266049258191eb"'
-```
-
-本次已实际下载完整 648,938,528 字节官方源包并核对 SHA256，来源记录见 `third_party/geckoview-source.json`。该校验值来自 Mozilla 官方 [SHA256SUMS](https://archive.mozilla.org/pub/firefox/releases/146.0.1/SHA256SUMS)，不是签名验证；[提交与 release tag](https://hg.mozilla.org/releases/mozilla-release/json-rev/FIREFOX_146_0_1_RELEASE) 可交叉核对。未修改 GeckoView；完整 MPL 原文及 Gecko 随包原始 `license.html` 都在 APK assets 内。hg 的按提交 archive 链接本次返回 403，不将其作为可用下载入口。每次正式 APK 发出前仍应重验完整源包可取性与 hash；推荐在同一发行材料中保留该官方原包副本，以免只依赖第三方服务可用性。
+当前主分支已移除 `geckoview`、`geckoview-exoplayer2` 及其传递引入的 Google Play services 组件，运行时不再包含 MPL-2.0 或 Android SDK License 组件。历史 `0.2.41-rc1` 发行快照的对应 Gecko 源码校验信息保留在对应发行 tag 附件中。
 
 ## FFmpeg r2 与可执行 APK 重组合
 

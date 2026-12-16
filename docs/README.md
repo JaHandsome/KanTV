@@ -9,8 +9,8 @@
 | [CONFIGURATION.md](CONFIGURATION.md) | 客户端构建环境（JDK 17 / API 36 / Build-Tools 36.0.0）、ABI 选择、实例配对与排障 |
 | [APK_RELEASE.md](APK_RELEASE.md) | 公开测试版 APK 身份、从干净提交准备发行包与家庭稳定入口边界 |
 | [PLAYBACK_STABILITY.md](PLAYBACK_STABILITY.md) | `0.2.40`（v53）播放稳定基线、真机对照约束与禁止增加监测负担约定（基线文件哈希见 [PLAYBACK_STABLE_SOURCE_V53.json](PLAYBACK_STABLE_SOURCE_V53.json)） |
-| [OFFICIAL_WEBSITES.md](OFFICIAL_WEBSITES.md) | 内置官网频道目录使用说明、支持站点与限制 |
-| [HUB_CLIENT.md](HUB_CLIENT.md) | 枢纽客户端落地（`hub_schema=2`）、`url_key` 门禁与回流边界 |
+| [OFFICIAL_WEBSITES.md](OFFICIAL_WEBSITES.md) | 官网网页频道退役与升级清理说明 |
+| [HUB_CLIENT.md](HUB_CLIENT.md) | 枢纽客户端落地（`hub_schema=2`）、运行期配对、`url_key` 门禁与回流边界 |
 | [lan-update-rollout-checklist.md](lan-update-rollout-checklist.md) | 局域网双 ABI 候选准备、真机验收与受控切换检查清单 |
 | [FFMPEG_DEFAULT_20261015.md](FFMPEG_DEFAULT_20261015.md) | 默认可复现 FFmpeg r2 制品身份、SHA256 与构建记录（候选复现记录见 [FFMPEG_REPRODUCIBLE_CANDIDATE_20261015.md](FFMPEG_REPRODUCIBLE_CANDIDATE_20261015.md)） |
 | [REVIEW_REMEDIATION_20261015.md](REVIEW_REMEDIATION_20261015.md) | 2026-10-15 公开化审查整改记录 |
