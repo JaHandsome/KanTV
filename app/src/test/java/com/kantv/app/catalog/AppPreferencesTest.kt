@@ -134,6 +134,25 @@ class AppPreferencesTest {
         assertEquals(emptyList<String>(), store.favoriteChannelIds())
     }
 
+    @Test fun hubReplacementsPreserveLastChannelAndListOrderWithoutDuplicateIds() = runTest {
+        val prefs = FakeSharedPreferences()
+        val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })
+        val canonical = HubChannelIdentity.internalId("east")
+        val channel = ChannelEntity(canonical, 2, "east", "东区台", null, null, "", "hub:east")
+        store.saveLastChannelId("one")
+        for (id in listOf("one", "another", "two", canonical, "last")) {
+            store.recordRecentChannel(id)
+            store.toggleFavoriteChannel(id)
+        }
+        val replacements = mapOf("one" to channel, "two" to channel)
+        repeat(2) { store.replaceHubChannelIds(replacements) }
+        assertEquals(canonical, store.lastChannelId())
+        assertEquals(listOf(canonical, "another", "last"), store.favoriteChannelIds())
+        assertEquals(listOf("last", canonical, "another"), store.recentChannelIds())
+        val movedAgain = channel.copy(id = "changed")
+        assertEquals(movedAgain, store.resolveLastChannel(listOf(movedAgain)))
+    }
+
     @Test fun resolveLastChannelSurvivesPrimaryIdMigrationViaChannelIdentity() = runTest {
         val prefs = FakeSharedPreferences()
         val store = AppPreferences({ prefs }, { temporaryFolder.root.resolve("missing") })

@@ -24,6 +24,7 @@ class CatalogRepository(
     private val hubRoutes: HubRouteRegistry? = null,
     /** 服务端下发的别名表（契约 §1.1）；用于把第三方导入归因到服务端 channel_id。 */
     private val aliasTableProvider: (() -> ChannelAliasTable?)? = null,
+    private val preferences: AppPreferences? = null,
 ) : HubCatalogSink {
     private val dao = database.catalogDao()
 
@@ -37,16 +38,13 @@ class CatalogRepository(
      * The identity-safe variant dedupe always runs afterwards, so pre-existing duplicates converge on
      * every entry point and every source and the earliest position survive.
      */
-    suspend fun ensureOfficialWebChannels(): Int = database.withTransaction {
+    suspend fun ensureOfficialWebChannels(): Int = updateCatalog {
         val snapshot = snapshot()
         val candidateUrls = OfficialWebChannelCatalog.pages.mapTo(hashSetOf()) { it.url }.apply {
             addAll(OfficialWebChannelCatalog.retiredOfficialUrls)
         }
         val installedUrls = OfficialWebChannelCatalog.installedPages.mapTo(hashSetOf()) { it.url }
-        val retained = snapshot.retained().mapNotNull { row ->
-            val sources = retainInstallableOfficialSources(row.sources, candidateUrls, installedUrls)
-            row.copy(sources = sources).takeIf { sources.isNotEmpty() }
-        }
+        val retained = snapshot.retainedForOfficialUpdate(candidateUrls, installedUrls)
         val cursor = MergeCursor(retained)
         val firstNewPosition = cursor.nextPosition
         OfficialWebChannelCatalog.installedPages.forEach { page ->
@@ -67,7 +65,7 @@ class CatalogRepository(
         mergeWebLivePages(OfficialWebsiteCatalog.canonicalSelection(pages))
 
     private suspend fun mergeWebLivePages(pages: List<SupportedWebLivePage>): List<ChannelEntity> =
-        database.withTransaction {
+        updateCatalog {
             val snapshot = snapshot()
             val cursor = MergeCursor(snapshot.rows.toList())
             val selected = pages.map { cursor.merge(webPageRow(it, cursor.nextPosition)) }
@@ -119,7 +117,7 @@ class CatalogRepository(
         if (ready == null || importableChannels.isEmpty()) {
             return CatalogImportResult.Rejected(preparation.summary)
         }
-        return database.withTransaction {
+        return updateCatalog {
             val currentPlaylist = dao.playlist()
             val snapshot = snapshot()
             val shouldSeed = DefaultPlaylistSeedingPolicy.shouldSeed(
@@ -128,7 +126,7 @@ class CatalogRepository(
                 hasSubscriptions = dao.subscriptions().isNotEmpty(),
                 hasNonOfficialSources = snapshot.rows.any { row -> row.sources.any { !it.official } },
             )
-            if (!shouldSeed) return@withTransaction CatalogImportResult.Preserved(preparation.summary)
+            if (!shouldSeed) return@updateCatalog CatalogImportResult.Preserved(preparation.summary)
             val counts = applySnapshot(
                 snapshot = snapshot,
                 channels = importableChannels,
@@ -170,45 +168,9 @@ class CatalogRepository(
         subscription: HubSubscription,
         startedAtMs: Long,
     ): CatalogImportResult {
-        val groupTitles = subscription.groups.associate { it.id to it.title }
-        val importable = subscription.channels.filter { it.channelId.isNotBlank() }
-        val outcome = database.withTransaction {
-            val snapshot = snapshot()
-            val cursor = MergeCursor(snapshot.retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)))
-            var sourceCount = 0
-            importable.forEach { hubChannel ->
-                val incoming = hubChannel.routes
-                    .filter { HubRouteSelector.supports(it.route, HubCaps.declared) }
-                    .filter { it.route != HubRouteType.WEB_EMBED }
-                    .map { route ->
-                        CatalogSource(
-                            route.url,
-                            emptyMap(),
-                            official = false,
-                            owners = setOf(HUB_SUBSCRIPTION_OWNER),
-                        )
-                    }
-                cursor.merge(
-                    ChannelVariantInput(
-                        id = HubChannelIdentity.internalId(hubChannel.channelId),
-                        position = cursor.nextPosition,
-                        tvgId = hubChannel.channelId,
-                        name = hubChannel.display,
-                        groupTitle = hubChannel.groupId?.let { groupTitles[it] },
-                        logoUrl = hubChannel.logo,
-                        sources = incoming,
-                        identityKey = HubChannelIdentity.identityKey(hubChannel.channelId),
-                    ),
-                    fromHub = true,
-                )
-                sourceCount += incoming.size
-            }
-            // 兜底来源已被移除、且没有服务端线路的频道不再保留空壳。
-            // 例外：本次订阅中的枢纽频道即使没有线路也要保留（服务端 coverage=missing），
-            // 它是用户可见的频道条目，播放时由「服务端 fallback / 本地官网内嵌目录」兜底。
-            val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
-            val current = cursor.populated(hubPlaceholderIds)
-            save(snapshot.changes(current, aliasTableProvider?.invoke()))
+        return updateCatalog {
+            val (changes, result) = snapshot().applyHubSubscription(subscription)
+            save(changes)
             val previousPlaylist = dao.playlist()
             dao.savePlaylist(
                 PlaylistEntity(
@@ -220,13 +182,8 @@ class CatalogRepository(
                     mode = previousPlaylist?.mode,
                 ),
             )
-            CatalogImportResult.Imported(
-                summary = ImportSummary(importable.size, 0, emptySet()),
-                channelCount = current.size,
-                sourceCount = sourceCount,
-            )
+            result
         }
-        return outcome
     }
 
     suspend fun import(
@@ -262,15 +219,15 @@ class CatalogRepository(
                 } else CatalogImportResult.Rejected(preparation.summary)
             }
         }
-        val outcome = database.withTransaction {
+        val outcome = updateCatalog {
             val previousSubscription = subscriptionId?.let { dao.subscription(it) }
             // A worker never creates a subscription incidentally; only an explicit successful
             // user import may do that.
             if (!userInitiated && subscriptionId != null && previousSubscription == null) {
-                return@withTransaction null
+                return@updateCatalog null
             }
             if (previousSubscription != null && refreshStartedAtMs < previousSubscription.lastAttemptAtMs) {
-                return@withTransaction null
+                return@updateCatalog null
             }
             val previousPlaylist = dao.playlist()
             val counts = applySnapshot(
@@ -322,7 +279,7 @@ class CatalogRepository(
             ?: ChannelIdentity.resolveChannelId(channel.tvgName, aliases)
     }
 
-    private suspend fun applySnapshot(
+    private suspend fun CatalogUpdate.applySnapshot(
         snapshot: CatalogSnapshot,
         channels: List<PlaylistChannel>,
         owner: String,
@@ -359,7 +316,7 @@ class CatalogRepository(
                 ),
             )
         }
-        val current = cursor.populated()
+        val current = cursor.populated(if (HUB_SUBSCRIPTION_OWNER in removeOwners) emptySet() else null)
         val changes = snapshot.changes(current, aliases)
         save(changes)
         // Bundled seeding reports saved totals. User imports historically report pre-dedupe totals.
@@ -367,7 +324,7 @@ class CatalogRepository(
         else current.size to current.sumOf { it.sources.size }
     }
 
-    suspend fun dedupeNameVariants(): Boolean = database.withTransaction {
+    suspend fun dedupeNameVariants(): Boolean = updateCatalog {
         val snapshot = snapshot()
         val changes = snapshot.changes(snapshot.rows, aliasTableProvider?.invoke())
         save(changes)
@@ -376,9 +333,23 @@ class CatalogRepository(
 
     private suspend fun snapshot() = CatalogSnapshot(dao.allChannels(), secretBox::decrypt, secretBox::encrypt)
 
-    private suspend fun save(changes: CatalogChanges) {
-        for (ids in changes.removedIds.chunked(900)) dao.deleteChannelsByIds(ids)
-        if (changes.changed.isNotEmpty()) dao.insertChannels(changes.changed)
+    // SharedPreferences is outside Room. Publish id replacements only after a successful commit.
+    private suspend fun <T> updateCatalog(block: suspend CatalogUpdate.() -> T): T {
+        val update = CatalogUpdate()
+        val result = database.withTransaction { update.block() }
+        if (update.hubReplacements.isNotEmpty()) preferences?.replaceHubChannelIds(update.hubReplacements)
+        return result
+    }
+
+    private inner class CatalogUpdate {
+        var hubReplacements: Map<String, ChannelEntity> = emptyMap()
+            private set
+
+        suspend fun save(changes: CatalogChanges) {
+            for (ids in changes.removedIds.chunked(900)) dao.deleteChannelsByIds(ids)
+            if (changes.changed.isNotEmpty()) dao.insertChannels(changes.changed)
+            hubReplacements = changes.hubReplacements
+        }
     }
 
     suspend fun playbackRequests(channelId: String): List<PlaybackRequest> {
@@ -454,7 +425,6 @@ class CatalogRepository(
         const val HUB_ORIGIN = "hub://subscription"
         // This is provenance only. It is not a subscription identifier and never contains the
         // address from which the release asset was originally obtained.
-        const val BUNDLED_DEFAULT_OWNER = "apk-bundled-default"
         const val BUNDLED_DEFAULT_ORIGIN = "bundled://apk-default"
         val FIXED_SUBSCRIPTION_FAILURES = setOf(
             "SUBSCRIPTION_MISSING", "IMPORT_REJECTED", "IMPORT_PRESERVED", "PLAYLIST_TOO_LARGE",
@@ -464,6 +434,55 @@ class CatalogRepository(
 }
 
 private const val HUB_SUBSCRIPTION_OWNER = "hub-subscription"
+private const val BUNDLED_DEFAULT_OWNER = "apk-bundled-default"
+
+/** The transaction's catalogue mutation, independent of Room and playlist metadata. */
+internal fun CatalogSnapshot.applyHubSubscription(
+    subscription: HubSubscription,
+): Pair<CatalogChanges, CatalogImportResult.Imported> {
+    val groupTitles = subscription.groups.associate { it.id to it.title }
+    val importable = subscription.channels.filter { it.channelId.isNotBlank() }
+    val cursor = MergeCursor(retained(setOf(HUB_SUBSCRIPTION_OWNER, BUNDLED_DEFAULT_OWNER)))
+    var sourceCount = 0
+    importable.forEach { hubChannel ->
+        val incoming = hubChannel.routes
+            .filter { HubRouteSelector.supports(it.route, HubCaps.declared) }
+            .filter { it.route != HubRouteType.WEB_EMBED }
+            .map { route ->
+                CatalogSource(
+                    route.url,
+                    emptyMap(),
+                    official = false,
+                    owners = setOf(HUB_SUBSCRIPTION_OWNER),
+                )
+            }
+        cursor.merge(
+            ChannelVariantInput(
+                id = HubChannelIdentity.internalId(hubChannel.channelId),
+                position = cursor.nextPosition,
+                tvgId = hubChannel.channelId,
+                name = hubChannel.display,
+                groupTitle = hubChannel.groupId?.let { groupTitles[it] },
+                logoUrl = hubChannel.logo,
+                sources = incoming,
+                identityKey = HubChannelIdentity.identityKey(hubChannel.channelId),
+            ),
+            fromHub = true,
+        )
+        sourceCount += incoming.size
+    }
+    // 兜底来源已被移除、且没有服务端线路的频道不再保留空壳。
+    // 例外：本次订阅中的枢纽频道即使没有线路也要保留（服务端 coverage=missing），
+    // 它是用户可见的频道条目，播放时由「服务端 fallback / 本地官网内嵌目录」兜底。
+    val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
+    val current = cursor.populated(hubPlaceholderIds)
+    // The shared alias cache is published only after the transaction succeeds.
+    return changes(current, subscription.aliasTable()) to CatalogImportResult.Imported(
+        summary = ImportSummary(importable.size, 0, emptySet()),
+        channelCount = current.size,
+        sourceCount = sourceCount,
+    )
+}
 
 internal fun buildCatalogPlaybackRequests(
     channel: ChannelEntity,
@@ -543,6 +562,14 @@ private fun inferMimeType(url: String): String? {
         path.endsWith(".ts") -> "video/mp2t"
         else -> null
     }
+}
+
+internal fun CatalogSnapshot.retainedForOfficialUpdate(
+    candidateUrls: Set<String>,
+    installedUrls: Set<String>,
+): List<ChannelVariantInput> = retained().mapNotNull { row ->
+    val sources = retainInstallableOfficialSources(row.sources, candidateUrls, installedUrls)
+    row.copy(sources = sources).takeIf { it.shouldRetain() }
 }
 
 internal fun retainInstallableOfficialSources(

@@ -1,5 +1,7 @@
 package com.kantv.app.epg
 
+import com.kantv.app.catalog.ChannelAliasStore
+import com.kantv.app.catalog.ChannelAliasTable
 import com.kantv.app.util.Hashing
 import com.kantv.app.util.cacheValidator
 import com.kantv.app.util.openableHttpUrl
@@ -41,6 +43,7 @@ class DefaultEpgRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val freshForMs: Long = 6 * 60 * 60 * 1000L,
     private val retryCooldownMs: Long = RETRY_COOLDOWN_MS,
+    private val aliasTableProvider: () -> ChannelAliasTable = { ChannelAliasTable.EMPTY },
 ) : EpgRepository {
     private val cacheRoot = File(cacheDir, "epg")
     private val loadMutex = Mutex()
@@ -61,8 +64,10 @@ class DefaultEpgRepository(
         /** 进程级共享实例：XMLTV 解析结果只缓存一份（宿主与频道浮层不再各持一份大缓存）。 */
         fun shared(context: android.content.Context): DefaultEpgRepository =
             shared ?: synchronized(this) {
+                val app = context.applicationContext
                 shared ?: DefaultEpgRepository(
-                    context.applicationContext.filesDir,
+                    app.filesDir,
+                    aliasTableProvider = { ChannelAliasStore.of(app).current() },
                 ).also { shared = it }
             }
     }
@@ -84,7 +89,7 @@ class DefaultEpgRepository(
                     }
                 }
             }
-            val uniqueChannels = channels.distinctBy { it.channelId }
+            val uniqueChannels = withHubAliases(channels.distinctBy { it.channelId })
             val signature = channelSignature(uniqueChannels)
             memoryEntry?.takeIf { memory ->
                 !forceRefresh && memory.channelSignature == signature &&
@@ -93,6 +98,20 @@ class DefaultEpgRepository(
             val guide = loadSources(uniqueChannels, forceRefresh, nowMs)
             memoryEntry = MemoryGuide(signature, guide)
             guide
+        }
+    }
+
+    // All hosts share this IO path. Resolve aliases before signing the guide so a new
+    // alias table can rematch the cached feed without another download.
+    private fun withHubAliases(channels: List<EpgChannelRef>): List<EpgChannelRef> {
+        if (channels.none { it.hubChannelId != null }) return channels
+        val table = aliasTableProvider()
+        if (table.aliases.isEmpty()) return channels
+        val names = table.aliases.filter { table.channelIdForAlias(it.name) == it.channelId }
+            .groupBy({ it.channelId }, { it.name })
+        return channels.map { channel ->
+            val aliases = channel.hubChannelId?.let(names::get) ?: return@map channel
+            channel.copy(aliases = channel.aliases + aliases)
         }
     }
 
@@ -425,7 +444,13 @@ private data class SourceGuide(
 private fun channelSignature(channels: List<EpgChannelRef>): String = channels
     .sortedBy { it.channelId }
     .joinToString("\u001E") { channel ->
-        listOf(channel.channelId, channel.tvgId.orEmpty(), channel.name, channel.identityKey.orEmpty())
+        listOf(
+            channel.channelId,
+            channel.tvgId.orEmpty(),
+            channel.name,
+            channel.identityKey.orEmpty(),
+            channel.hubChannelId.orEmpty(),
+        )
             .plus(channel.aliases.sorted())
             .joinToString("\u001F")
     }

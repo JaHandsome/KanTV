@@ -1,10 +1,30 @@
 package com.kantv.app.epg
 
+import com.kantv.app.catalog.ChannelEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class EpgChannelMatcherTest {
+    @Test fun hubEntityUsesKnownServiceIdentityAndKeepsItsLocalId() {
+        val channel = ChannelEntity("local", 0, "provider", "CCTV-1 综合", null, null, "", "hub:provider")
+        val ref = channel.toEpgChannelRef()
+        assertEquals("local", ref.channelId)
+        assertEquals("cctv-1", ref.identityKey)
+        assertNull(channel.copy(name = "未知频道").toEpgChannelRef().identityKey)
+        assertEquals("custom", channel.copy(identityKey = "custom").toEpgChannelRef().identityKey)
+    }
+
+    @Test fun rawHubIdentityOutranksNameButYieldsToExactTvgId() {
+        val hub = EpgChannelRef("hub", "provider", "CCTV-1 综合", identityKey = "hub:provider")
+        val byName = EpgChannelRef("name", null, "中央电视台1", identityKey = "custom")
+        val exact = EpgChannelRef("exact", "CCTV1", "其他")
+        val feed = XmlTvChannel("中央电视台1", emptySet())
+        assertEquals(hub, EpgChannelMatcher.prepare(listOf(byName, hub))(feed))
+        assertEquals(exact, EpgChannelMatcher.prepare(listOf(hub, exact))(feed))
+        assertNull(EpgChannelMatcher.prepare(listOf(hub, hub.copy(channelId = "second", identityKey = "hub:other")))(feed))
+    }
+
     @Test fun tvgIdOutranksAnotherChannelsDisplayName() {
         val byName = EpgChannelRef("name", "other", "Feed-1")
         val exact = EpgChannelRef("exact", "Feed-1", "其他")

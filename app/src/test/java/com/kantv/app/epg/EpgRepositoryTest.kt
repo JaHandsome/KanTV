@@ -1,5 +1,8 @@
 package com.kantv.app.epg
 
+import com.kantv.app.catalog.ChannelAlias
+import com.kantv.app.catalog.ChannelAliasTable
+import com.kantv.app.catalog.ChannelEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -13,6 +16,33 @@ import java.util.Properties
 
 class EpgRepositoryTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
+
+    @Test fun onlyUnambiguousHubAliasesRematchTheCachedFeed() = runTest {
+        val client = FakeClient(mutableListOf(modified(xml("区域台", "新闻"))))
+        val alias = ChannelAlias("区域台", "station")
+        var table = ChannelAliasTable.from(listOf(alias, alias.copy(channelId = "other")), emptyList())
+        val repository = DefaultEpgRepository(
+            cacheDir = temporaryFolder.newFolder(),
+            sourceUrls = listOf("primary"),
+            client = client,
+            ioDispatcher = Dispatchers.Unconfined,
+            aliasTableProvider = { table },
+        )
+        val row = ChannelEntity("local", 0, "custom", "主频道", null, null, "", "hub:station")
+        val hub = row.toEpgChannelRef().copy(aliases = setOf("原别名"))
+        val local = row.copy(id = "other", identityKey = null, tvgId = "station").toEpgChannelRef()
+        val channels = listOf(hub, local)
+        assertTrue(repository.load(channels, nowMs = 1_000L).schedules.isEmpty())
+
+        table = ChannelAliasTable.from(listOf(alias), emptyList())
+        val guide = repository.load(channels, nowMs = 2_000L)
+        assertEquals(setOf(hub.channelId), guide.schedules.keys)
+        assertEquals(setOf("原别名", "区域台"), guide.schedules.getValue(hub.channelId).channel.aliases)
+        table = ChannelAliasTable.EMPTY
+        assertTrue(repository.load(channels, nowMs = 3_000L).schedules.isEmpty())
+        assertEquals(1, client.calls.size)
+        assertEquals(1, repository.parseCount)
+    }
 
     @Test fun removesOnlyNestedLegacyCacheOnFirstLoad() = runTest {
         val files = temporaryFolder.newFolder()

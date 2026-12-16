@@ -70,6 +70,7 @@ internal object HubWiring {
         secretBox(context),
         aliasTableProvider = { ChannelAliasStore.of(context.applicationContext).current() },
         hubRoutes = routeRegistry(context),
+        preferences = AppPreferences(context.applicationContext),
     )
 
     fun store(context: Context): HubSubscriptionStore =

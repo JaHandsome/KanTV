@@ -1,10 +1,18 @@
 package com.kantv.app.update
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AutomaticUpdateAttemptTest {
     private val manifest = LanReleaseManifest(
@@ -17,6 +25,88 @@ class AutomaticUpdateAttemptTest {
         signingCertSha256 = "b".repeat(64),
         publishedAt = "2026-12-16T10:00:00Z",
     )
+
+    @Test fun blockingInstallLeavesCallerFreeAndKeepsAutomaticAttemptBusyThroughResultDelivery() = runBlocking {
+        val attempt = AutomaticUpdateAttempt()
+        val caller = Thread.currentThread()
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        var completed = false
+        val job = launch {
+            attempt.runIfIdle {
+                val result = LanUpdateManager.submitInstall(
+                    canSubmit = {
+                        assertSame(caller, Thread.currentThread())
+                        true
+                    },
+                    submit = {
+                        assertEquals(
+                            "kantv-lan-update",
+                            Thread.currentThread().name.substringBefore(" @coroutine#"),
+                        )
+                        entered.complete(Unit)
+                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                        InstallSubmission.Submitted
+                    },
+                )
+                assertSame(caller, Thread.currentThread())
+                assertEquals(InstallSubmission.Submitted, result)
+                assertFalse(attempt.begin())
+                completed = true
+            }
+        }
+        try {
+            withTimeout(5_000L) { entered.await() }
+            assertFalse(completed)
+            attempt.runIfIdle { error("overlapping automatic attempt") }
+        } finally {
+            release.countDown()
+        }
+        job.join()
+        assertTrue(completed)
+        assertTrue(attempt.begin())
+    }
+
+    @Test fun lostForegroundAndNewPlaybackBothBlockSubmissionOnReturnFromDownload() = runBlocking {
+        val caller = Thread.currentThread()
+        suspend fun trySubmit(foreground: Boolean, playing: Boolean): String? {
+            var reason: String? = null
+            val result = LanUpdateManager.submitInstall(
+                canSubmit = {
+                    assertSame(caller, Thread.currentThread())
+                    reason = LanUpdateManager.automaticInstallDeferral(manifest, foreground, playing)
+                    reason == null
+                },
+                submit = { error("deferred APK must not reach PackageInstaller") },
+            )
+            assertNull(result)
+            return reason
+        }
+        assertEquals("发现新版本 0.2.44；应用回到前台后自动安装", trySubmit(false, false))
+        assertEquals("新版本 0.2.44 已下载；停止播放后自动安装", trySubmit(true, true))
+        assertNull(LanUpdateManager.automaticInstallDeferral(manifest, foreground = true, playbackActive = false))
+    }
+
+    @Test fun manualInstallSkipsClosedActivityAndReturnsFailuresToTheCaller() = runBlocking {
+        val caller = Thread.currentThread()
+        assertNull(LanUpdateManager.submitInstall({ false }) { error("activity closed") })
+        val result = LanUpdateManager.submitInstall({ true }) {
+            assertTrue(Thread.currentThread() !== caller)
+            InstallSubmission.Failed
+        }
+        assertSame(caller, Thread.currentThread())
+        assertEquals(InstallSubmission.Failed, result)
+    }
+
+    @Test fun exceptionalCompletionReleasesTheAutomaticAttempt() = runBlocking {
+        val attempt = AutomaticUpdateAttempt()
+        val failure = IllegalStateException("failure")
+        val thrown = runCatching {
+            attempt.runIfIdle { throw failure }
+        }.exceptionOrNull()
+        assertSame(failure, thrown)
+        assertTrue(attempt.begin())
+    }
 
     @Test fun playbackDeferralAfterDownloadAllowsNextForegroundAttempt() {
         val attempt = AutomaticUpdateAttempt()

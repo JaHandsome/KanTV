@@ -146,7 +146,7 @@ class PlaybackFeedbackCollector(
         watching = true
         watchingSinceMs = nowMs
         // 画面已经开始过：回到前台时以此刻为基准，重新观察是否推进。
-        if (pictureStarted && lastProgressAtMs == null) lastProgressAtMs = nowMs
+        if (pictureStarted) lastProgressAtMs = nowMs
     }
 
     /**
@@ -171,10 +171,11 @@ class PlaybackFeedbackCollector(
      */
     fun onPictureProgress(nowMs: Long = this.nowMs()) {
         if (session == null || ended) return
+        // 事件计数覆盖整个附着期，冻结时钟只在首帧后的观看窗口内运行。
         progressEvents++
-        val previous = lastProgressAtMs
-        if (previous != null && watching && nowMs > previous) closeFreezeSegment(previous, nowMs)
-        lastProgressAtMs = if (pictureStarted) nowMs else null
+        if (!watching || !pictureStarted) return
+        lastProgressAtMs?.let { previous -> if (nowMs > previous) closeFreezeSegment(previous, nowMs) }
+        lastProgressAtMs = nowMs
     }
 
     /** 只统计达到阈值的段；不足 6 秒的抖动整段丢弃（保守下限）。 */
@@ -188,11 +189,11 @@ class PlaybackFeedbackCollector(
     }
 
     fun onFirstFrame(nowMs: Long = this.nowMs()) {
-        if (session == null || firstFrameMs != null) return
+        if (session == null || ended || firstFrameMs != null) return
         firstFrameMs = (nowMs - startedAtMs).coerceAtLeast(0L)
         // 冻结基准从首帧开始：此前的等待属于"起播"，不记为冻结。
         pictureStarted = true
-        lastProgressAtMs = nowMs
+        lastProgressAtMs = if (watching) nowMs else null
     }
 
     /** 一次停帧开始；同一段停帧重复调用只记一次。 */
@@ -236,24 +237,27 @@ class PlaybackFeedbackCollector(
     fun finish(nowMs: Long = this.nowMs()): PlaybackFeedbackResult? {
         val current = session ?: return null
         if (ended) return null
-        ended = true
         onStallEnded(nowMs)
         // 收口：把"在看"窗口与未闭合的冻结段一起结算（段长按"画面恢复推进"或本附着结束计）。
-        if (watching) {
-            activeMs += (nowMs - watchingSinceMs).coerceAtLeast(0L)
-            watching = false
-        }
-        lastProgressAtMs?.let { start -> if (nowMs > start) closeFreezeSegment(start, nowMs) }
-        lastProgressAtMs = null
+        if (watching) onWatchingStopped(nowMs)
+        ended = true
         val channelId = current.channelId?.takeIf { it.isNotBlank() } ?: return null
         if (current.urlKey.isBlank()) return null
 
         val playSeconds = ((nowMs - startedAtMs) / 1_000L).coerceAtLeast(0L)
         val activeSeconds = (activeMs / 1_000L).coerceAtLeast(0L)
-        val freezeSeconds = (freezeMs / 1_000L).coerceAtMost(activeSeconds).coerceAtLeast(0L)
-        val freezeLongestSeconds = (freezeLongestMs / 1_000L)
-            .coerceAtMost(freezeSeconds)
-            .coerceAtLeast(0L)
+        // 墙钟回拨时，可用观看时长可能短于已结算的冻结段。时长与段数必须一起收窄。
+        val freezeSeconds = (freezeMs / 1_000L).coerceAtMost(activeSeconds)
+            .takeIf { it >= FeedbackFreezeContract.THRESHOLD_SECONDS } ?: 0L
+        val segments = minOf(
+            freezeSegments.toLong(),
+            freezeSeconds / FeedbackFreezeContract.THRESHOLD_SECONDS,
+        ).toInt()
+        val freezeLongestSeconds = (freezeLongestMs / 1_000L).coerceAtMost(freezeSeconds)
+        val longSegments = minOf(
+            freezeLongSegments.toLong(),
+            freezeSeconds / FeedbackFreezeContract.LONG_THRESHOLD_SECONDS,
+        ).toInt()
         val outcome = when {
             failReason != null -> FeedbackOutcome.FAIL
             // 有停帧但最终出画：partial。没有停帧且已出画：ok。
@@ -278,9 +282,9 @@ class PlaybackFeedbackCollector(
             observedAt = HubTimestamps.iso8601(startedAtMs, zoneOffsetMinutes()),
             activeSeconds = activeSeconds,
             freezeSeconds = freezeSeconds,
-            freezeSegments = freezeSegments,
+            freezeSegments = segments,
             freezeLongestSeconds = freezeLongestSeconds,
-            freezeLongSegments = freezeLongSegments,
+            freezeLongSegments = longSegments,
             pictureProgressEvents = progressEvents,
             freezeMeasured = true,
         )

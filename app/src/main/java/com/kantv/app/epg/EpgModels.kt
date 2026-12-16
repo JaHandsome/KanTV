@@ -2,6 +2,7 @@ package com.kantv.app.epg
 
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelIdentity
+import com.kantv.app.catalog.HubChannelIdentity
 import com.kantv.app.playback.PlaybackRequest
 
 data class EpgChannelRef(
@@ -10,13 +11,19 @@ data class EpgChannelRef(
     val name: String,
     val aliases: Set<String> = emptySet(),
     val identityKey: String? = null,
+    /** Look up server aliases separately from the service identity used by XMLTV. */
+    val hubChannelId: String? = HubChannelIdentity.serverChannelId(identityKey),
 )
+
+internal fun epgIdentityKey(identityKey: String?, tvgId: String?, name: String): String? =
+    identityKey?.takeUnless(HubChannelIdentity::isAuthoritative) ?: ChannelIdentity.knownKey(tvgId, name)
 
 fun ChannelEntity.toEpgChannelRef(): EpgChannelRef = EpgChannelRef(
     channelId = id,
     tvgId = tvgId,
     name = name,
-    identityKey = identityKey ?: ChannelIdentity.knownKey(tvgId, name),
+    identityKey = epgIdentityKey(identityKey, tvgId, name),
+    hubChannelId = HubChannelIdentity.serverChannelId(identityKey),
 )
 
 enum class EpgProgrammeState { PAST, CURRENT, FUTURE }

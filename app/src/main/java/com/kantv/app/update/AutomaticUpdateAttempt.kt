@@ -27,6 +27,15 @@ internal class AutomaticUpdateAttempt {
         inFlight.set(false)
     }
 
+    suspend fun runIfIdle(flow: suspend () -> Unit) {
+        if (!begin()) return
+        try {
+            flow()
+        } finally {
+            finish()
+        }
+    }
+
     fun retryWhenForeground() {
         reserved.set(false)
     }

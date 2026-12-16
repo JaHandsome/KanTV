@@ -92,9 +92,9 @@ class ChannelVariantMergerTest {
         )
         assertEquals(1, merges.size)
         val merge = merges.single()
-        assertEquals("hub-a", merge.keep.id)
+        assertEquals(HubChannelIdentity.internalId("cctv1"), merge.keep.id)
         assertEquals("hub:cctv1", merge.keep.identityKey)
-        assertEquals(listOf("hub-b"), merge.removeIds)
+        assertEquals(listOf("hub-a", "hub-b"), merge.removeIds)
         assertEquals(2, merge.keep.sources.size)
     }
 
@@ -164,9 +164,9 @@ class ChannelVariantMergerTest {
 
         assertEquals(1, merges.size)
         val merge = merges.single()
-        assertEquals("hub-a", merge.keep.id)
+        assertEquals(HubChannelIdentity.internalId("cctv5"), merge.keep.id)
         assertEquals("hub:cctv5", merge.keep.identityKey)
-        assertEquals(listOf("legacy"), merge.removeIds)
+        assertEquals(listOf("hub-a", "legacy"), merge.removeIds)
         assertEquals(2, merge.keep.sources.size)
     }
 
@@ -185,12 +185,12 @@ class ChannelVariantMergerTest {
         val merge = ChannelVariantMerger.plan(
             listOf(
                 input("legacy", 3, "CCTV-5", "http://a/legacy"),
-                input("hub-later", 30, "CCTV5", "http://b/hub", identityKey = "hub:cctv5"),
+                input(HubChannelIdentity.internalId("cctv5"), 30, "CCTV5", "http://b/hub", identityKey = "hub:cctv5"),
             ),
             identityOf = resolve,
         ).single()
 
-        assertEquals("hub-later", merge.keep.id)
+        assertEquals(HubChannelIdentity.internalId("cctv5"), merge.keep.id)
         assertEquals(3, merge.keep.position)
         assertEquals("hub:cctv5", merge.keep.identityKey)
         assertEquals(listOf("legacy"), merge.removeIds)
@@ -200,7 +200,7 @@ class ChannelVariantMergerTest {
     @Test fun `a unique conservative known identity can bridge an old official row to one hub row`() {
         val inputs = listOf(
             input("official", 1, "CCTV-5 体育", "http://a/official", identityKey = "cctv-5", official = true),
-            input("hub", 30, "CCTV5", "http://b/hub", identityKey = "hub:CCTV5"),
+            input(HubChannelIdentity.internalId("CCTV5"), 30, "CCTV5", "http://b/hub", identityKey = "hub:CCTV5"),
             input("plus", 31, "CCTV5+", "http://c/plus", identityKey = "hub:CCTV5+"),
         )
         val bridge = KnownHubIdentityBridge.uniqueMappings(inputs)
@@ -211,7 +211,7 @@ class ChannelVariantMergerTest {
         }
 
         val merge = merges.single()
-        assertEquals("hub", merge.keep.id)
+        assertEquals(HubChannelIdentity.internalId("CCTV5"), merge.keep.id)
         assertEquals(1, merge.keep.position)
         assertEquals("hub:CCTV5", merge.keep.identityKey)
         assertEquals(listOf("official"), merge.removeIds)

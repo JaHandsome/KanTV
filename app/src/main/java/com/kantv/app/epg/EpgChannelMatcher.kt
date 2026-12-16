@@ -70,7 +70,7 @@ internal object EpgChannelMatcher {
                     channel.tvgId?.let(::normalise)?.takeIf { it.isNotEmpty() }?.let { key ->
                         byTvg.getOrPut(key) { mutableListOf() }.add(index)
                     }
-                    val identity = channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name)
+                    val identity = epgIdentityKey(channel.identityKey, channel.tvgId, channel.name)
                     if (identity != null) byIdentity.getOrPut(identity) { mutableListOf() }.add(index)
                     (channel.aliases + channel.name).forEach { alias ->
                         byName.getOrPut(normalise(alias)) { mutableListOf() }.add(index)

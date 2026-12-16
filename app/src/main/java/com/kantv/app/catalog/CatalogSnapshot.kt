@@ -41,13 +41,25 @@ internal class CatalogSnapshot(
         aliases: ChannelAliasTable?,
         dedupe: Boolean = true,
     ): CatalogChanges {
-        val final = current.associateByTo(linkedMapOf()) { it.id }
-        val plans = if (dedupe && final.size > 1) planVariants(final.values.toList(), aliases) else emptyList()
+        // Plan before indexing by primary key. A local known key and the incoming Hub
+        // channel_id may hash to the same id while still occupying different cursor buckets.
+        val inputs = current.toList()
+        val plans = if (dedupe && inputs.size > 1) planVariants(inputs, aliases) else emptyList()
+        val final = inputs.associateByTo(linkedMapOf()) { it.id }
         for ((keep, removeIds) in plans) {
             removeIds.forEach(final::remove)
-            final[keep.id] = keep.copy(
-                identityKey = keep.identityKey ?: final.getValue(keep.id).identityKey,
-            )
+            final[keep.id] = keep
+        }
+        if (dedupe) {
+            // A previous alias merge may have left just one row under a local id.
+            for (row in final.values.toList()) {
+                val serverId = HubChannelIdentity.serverChannelId(row.identityKey) ?: continue
+                val canonical = HubChannelIdentity.internalId(serverId)
+                if (row.id == canonical) continue
+                check(canonical !in final) { "Conflicting Hub channel identities" }
+                final.remove(row.id)
+                final[canonical] = row.copy(id = canonical)
+            }
         }
         val changed = mutableListOf<ChannelEntity>()
         val saved = final.mapValues { (id, merged) ->
@@ -70,8 +82,25 @@ internal class CatalogSnapshot(
                 identityKey = row.identityKey,
             ).also(changed::add)
         }
+        val removedIds = stored.keys.filterNot(final::containsKey)
+        val hubReplacements = buildMap {
+            for ((keep, removeIds) in plans) {
+                if (!HubChannelIdentity.isAuthoritative(keep.identityKey)) continue
+                for (id in removeIds) {
+                    if (id in stored && id !in saved) put(id, saved.getValue(keep.id))
+                }
+            }
+            // A Hub refresh may have already replaced the old id in MergeCursor.
+            for (id in removedIds) {
+                val key = stored.getValue(id).identityKey
+                val serverId = HubChannelIdentity.serverChannelId(key) ?: continue
+                val replacement = saved[HubChannelIdentity.internalId(serverId)] ?: continue
+                if (replacement.identityKey == key) put(id, replacement)
+            }
+        }
         return CatalogChanges(
-            removedIds = stored.keys.filterNot(final::containsKey),
+            removedIds = removedIds,
+            hubReplacements = hubReplacements,
             changed = changed,
             saved = saved,
             sourceCount = final.values.sumOf { it.sources.size },
@@ -85,19 +114,32 @@ internal class CatalogSnapshot(
     ): List<ChannelVariantMerge> {
         // Only bridge unambiguous known services to an authoritative hub identity.
         val knownHubIdentities = KnownHubIdentityBridge.uniqueMappings(inputs)
-        return ChannelVariantMerger.plan(inputs) { input ->
-            input.identityKey?.takeIf { HubChannelIdentity.isAuthoritative(it) }
+        val identitiesById = mutableMapOf<String, String?>()
+        // Never overwrite a different service when a canonical id is already occupied.
+        fun recordIdentity(id: String, identity: String?) {
+            check(id !in identitiesById || identitiesById[id] == identity) { "Conflicting channel identities" }
+            identitiesById[id] = identity
+        }
+        val plans = ChannelVariantMerger.plan(inputs) { input ->
+            val identity = input.identityKey?.takeIf(HubChannelIdentity::isAuthoritative)
                 ?: (ChannelIdentity.resolveChannelId(input.tvgId, aliases)
                     ?: ChannelIdentity.resolveChannelId(input.name, aliases))
                     ?.let(HubChannelIdentity::identityKey)
                 ?: ChannelIdentity.knownKey(input.tvgId, input.name)?.let(knownHubIdentities::get)
                 ?: ChannelVariantMerger.defaultIdentity(input)
+            recordIdentity(input.id, identity)
+            identity
         }
+        for ((keep, _) in plans) {
+            if (HubChannelIdentity.isAuthoritative(keep.identityKey)) recordIdentity(keep.id, keep.identityKey)
+        }
+        return plans
     }
 }
 
 internal class CatalogChanges(
     val removedIds: List<String>,
+    val hubReplacements: Map<String, ChannelEntity>,
     val changed: List<ChannelEntity>,
     val saved: Map<String, ChannelEntity>,
     val sourceCount: Int,
@@ -124,7 +166,6 @@ internal class MergeCursor(current: List<ChannelVariantInput>) {
         val merged = if (fromHub) {
             // Keep the server's display and use local metadata only for missing fields.
             incoming.copy(
-                id = primary?.id ?: incoming.id,
                 position = primary?.position ?: incoming.position,
                 groupTitle = incoming.groupTitle ?: primary?.groupTitle,
                 logoUrl = incoming.logoUrl ?: primary?.logoUrl,
@@ -149,9 +190,13 @@ internal class MergeCursor(current: List<ChannelVariantInput>) {
 
     fun rows(): List<ChannelVariantInput> = buckets.values.flatten()
 
-    fun populated(placeholderIds: Set<String> = emptySet()): List<ChannelVariantInput> =
-        rows().filter { it.sources.isNotEmpty() || it.id in placeholderIds }
+    /** Only a full Hub replacement supplies an explicit (possibly empty) membership set. */
+    fun populated(placeholderIds: Set<String>? = null): List<ChannelVariantInput> =
+        rows().filter { it.shouldRetain(placeholderIds) }
 }
+
+internal fun ChannelVariantInput.shouldRetain(placeholderIds: Set<String>? = null): Boolean =
+    sources.isNotEmpty() || (placeholderIds?.contains(id) ?: HubChannelIdentity.isAuthoritative(identityKey))
 
 internal object CatalogSourceCodec {
     private val officialUrls = OfficialWebChannelCatalog.pages.mapTo(hashSetOf()) { it.url }.apply {

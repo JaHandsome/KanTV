@@ -705,6 +705,82 @@ class PlaybackFeedbackTest {
         assertTrue(result.freezeSeconds <= result.activeSeconds)
     }
 
+    private fun assertNoFreeze(result: PlaybackFeedbackResult) {
+        assertEquals(0L, result.freezeSeconds)
+        assertEquals(0, result.freezeSegments)
+        assertEquals(0L, result.freezeLongestSeconds)
+        assertEquals(0, result.freezeLongSegments)
+    }
+
+    @Test fun firstFrameAfterStopRecordsStartupWithoutOpeningAFreeze() {
+        val collector = PlaybackFeedbackCollector()
+        collector.begin(session(), 0L)
+        collector.onWatchingStopped(900L)
+        collector.onFirstFrame(2_000L)
+        val result = requireNotNull(collector.finish(90_000L))
+        assertEquals(2_000L, result.firstFrameMs)
+        assertEquals(0L, result.activeSeconds)
+        assertNoFreeze(result)
+    }
+
+    @Test fun backgroundProgressCountsEventsWithoutExtendingAClosedFreeze() {
+        val collector = PlaybackFeedbackCollector()
+        collector.begin(session(), 0L)
+        collector.onFirstFrame(1_000L)
+        collector.onWatchingStopped(7_000L)
+        collector.onPictureProgress(8_000L)
+        collector.onPictureProgress(60_000L)
+        collector.onWatchingStopped(70_000L)
+        val result = requireNotNull(collector.finish(120_000L))
+        assertEquals(2, result.pictureProgressEvents)
+        assertEquals(7L, result.activeSeconds)
+        assertEquals(6L, result.freezeSeconds)
+        assertEquals(6L, result.freezeLongestSeconds)
+        assertEquals(1, result.freezeSegments)
+        assertEquals(0, result.freezeLongSegments)
+    }
+
+    @Test fun resumedWatchingStartsFreshAfterBackgroundFirstFrameAndProgress() {
+        val collector = PlaybackFeedbackCollector()
+        collector.begin(session(), 0L)
+        collector.onWatchingStopped(2_000L)
+        collector.onFirstFrame(3_000L)
+        collector.onWatchingStarted(80_000L)
+        collector.onPictureProgress(85_999L)
+        collector.onWatchingStopped(86_000L)
+        collector.onPictureProgress(90_000L)
+        collector.onWatchingStarted(160_000L)
+        collector.onWatchingStarted(161_000L)
+        collector.onPictureProgress(166_000L)
+        val result = requireNotNull(collector.finish(211_000L))
+        assertEquals(59L, result.activeSeconds)
+        assertEquals(51L, result.freezeSeconds)
+        assertEquals(2, result.freezeSegments)
+        assertEquals(45L, result.freezeLongestSeconds)
+        assertEquals(1, result.freezeLongSegments)
+    }
+
+    @Test fun clockRollbackBelowThresholdClearsTheWholeFreezeGroup() {
+        val collector = PlaybackFeedbackCollector()
+        collector.begin(session(), 0L)
+        collector.onFirstFrame(0L)
+        collector.onPictureProgress(50_000L)
+        val result = requireNotNull(collector.finish(5_999L))
+        assertEquals(5L, result.activeSeconds)
+        assertNoFreeze(result)
+    }
+
+    @Test fun lateFirstFrameCannotMutateAnEndedSession() {
+        val collector = PlaybackFeedbackCollector()
+        collector.begin(session(), 0L)
+        collector.finish(1_000L)
+        val ended = collector.snapshot()
+        collector.onFirstFrame(2_000L)
+        collector.onPictureProgress(3_000L)
+        assertEquals(ended, collector.snapshot())
+        assertNull(collector.finish(10_000L))
+    }
+
     @Test fun `each attachment carries its own freeze totals`() {
         val collector = PlaybackFeedbackCollector(nowMs = { 0L })
         collector.begin(session(), nowMs = 0L)

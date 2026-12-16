@@ -68,8 +68,8 @@ data class ChannelVariantMerge(val keep: ChannelVariantInput, val removeIds: Lis
  * 有效身份由调用方通过 [identityOf] 注入。调用方可以使用服务端别名表，或使用
  * [KnownHubIdentityBridge] 的封闭已知身份唯一映射；未知显示名绝不参与猜测。
  *
- * 合并后：普通频道保留 position 最靠前的行；枢纽身份组保留真正持有该 `hub:` 身份的行 ID，
- * 但继承组内最靠前的 position，避免合并后频道跳位或丢失枢纽线路注册。显示名取组内最短者，
+ * 普通频道保留 position 最靠前的行；枢纽身份组使用 channel_id 派生的主键，
+ * 继承组内最靠前的 position，避免合并后频道跳位或丢失枢纽线路注册。显示名取组内最短者，
  * 来源做并集（official 优先、owner 保留），元数据字段逐级回填。
  */
 object ChannelVariantMerger {
@@ -85,18 +85,24 @@ object ChannelVariantMerger {
         .mapNotNull { (identity, group) ->
             if (group.size < 2) return@mapNotNull null
             val ordered = group.sortedBy { it.position }
-            val keep = if (HubChannelIdentity.isAuthoritative(identity)) {
-                ordered.firstOrNull { it.identityKey == identity } ?: ordered.first()
+            val hubId = HubChannelIdentity.serverChannelId(identity)?.let(HubChannelIdentity::internalId)
+            val keep = if (hubId != null) {
+                ordered.firstOrNull { it.id == hubId && it.identityKey == identity }
+                    ?: ordered.firstOrNull { it.identityKey == identity }
+                    ?: ordered.first()
             } else {
                 ordered.first()
             }
-            val losers = ordered.filterNot { it.id == keep.id }
+            val survivingId = hubId ?: keep.id
+            // Local and Hub rows can already have the same primary key but different sources.
+            val losers = ordered.filterNot { it === keep }
             val sources = losers.fold(keep.sources) { acc, loser ->
                 CatalogSourceMerge.merge(acc, loser.sources)
             }
             val display = ordered.minByOrNull { it.name.length } ?: keep
             ChannelVariantMerge(
                 keep = keep.copy(
+                    id = survivingId,
                     position = ordered.first().position,
                     name = display.name,
                     tvgId = keep.tvgId ?: losers.firstNotNullOfOrNull { it.tvgId },
@@ -108,7 +114,7 @@ object ChannelVariantMerger {
                     // later import would no longer match this merged row.
                     identityKey = identity.removePrefix(KNOWN_IDENTITY_PREFIX),
                 ),
-                removeIds = losers.map { it.id },
+                removeIds = ordered.map { it.id }.distinct().filterNot { it == survivingId },
             )
         }
 

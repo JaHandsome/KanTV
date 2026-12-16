@@ -46,12 +46,29 @@ class AppPreferences internal constructor(
     /** 保存上次观看频道及其规范身份，供频道主键迁移（如官网页 -> 枢纽 ID）后仍能自动恢复。 */
     suspend fun saveLastChannel(channel: ChannelEntity) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val identity = effectiveIdentity(channel)
-            val knownKey = ChannelIdentity.knownKey(channel.tvgId, channel.name)
-            migratedPreferences().edit(commit = true) {
-                putString(LAST_CHANNEL, channel.id)
-                if (identity == null) remove(LAST_CHANNEL_IDENTITY) else putString(LAST_CHANNEL_IDENTITY, identity)
-                if (knownKey == null) remove(LAST_CHANNEL_KNOWN_KEY) else putString(LAST_CHANNEL_KNOWN_KEY, knownKey)
+            migratedPreferences().edit(commit = true) { putLastChannel(channel) }
+        }
+    }
+
+    private fun SharedPreferences.Editor.putLastChannel(channel: ChannelEntity) {
+        val identity = effectiveIdentity(channel)
+        val knownKey = ChannelIdentity.knownKey(channel.tvgId, channel.name)
+        putString(LAST_CHANNEL, channel.id)
+        if (identity == null) remove(LAST_CHANNEL_IDENTITY) else putString(LAST_CHANNEL_IDENTITY, identity)
+        if (knownKey == null) remove(LAST_CHANNEL_KNOWN_KEY) else putString(LAST_CHANNEL_KNOWN_KEY, knownKey)
+    }
+
+    internal suspend fun replaceHubChannelIds(replacements: Map<String, ChannelEntity>) = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val prefs = migratedPreferences()
+            prefs.edit(commit = true) {
+                prefs.getString(LAST_CHANNEL, null)?.let(replacements::get)?.let { putLastChannel(it) }
+                for (key in listOf(RECENT_CHANNELS, FAVORITE_CHANNELS)) {
+                    val ids = readIdList(prefs, key)
+                    if (ids.any(replacements::containsKey)) {
+                        putString(key, encodeIdList(ids.map { replacements[it]?.id ?: it }.distinct()))
+                    }
+                }
             }
         }
     }

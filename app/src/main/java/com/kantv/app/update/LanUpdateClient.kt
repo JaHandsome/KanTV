@@ -10,7 +10,14 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.edit
 import com.kantv.app.BuildConfig
+import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.util.Hashing
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -368,6 +375,8 @@ object LanUpdateManager {
         Thread(runnable, "kantv-lan-update").apply { isDaemon = true }
     }
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val mainScope by lazy { CoroutineScope(SupervisorJob() + mainHandler.asCoroutineDispatcher().immediate) }
+    private val worker = executor.asCoroutineDispatcher()
     private val automaticAttempt = AutomaticUpdateAttempt()
     private var automaticForegroundActivity = WeakReference<Activity>(null)
 
@@ -402,7 +411,9 @@ object LanUpdateManager {
                 if (!returningFromPermission) automaticAttempt.retryWhenForeground()
                 return@postDelayed
             }
-            runAutomaticUpdate(foreground, returningFromPermission)
+            mainScope.launch {
+                automaticAttempt.runIfIdle { runAutomaticUpdate(foreground, returningFromPermission) }
+            }
         }, if (returningFromPermission) PERMISSION_RETURN_DELAY_MS else AUTOMATIC_INITIAL_DELAY_MS)
     }
 
@@ -413,17 +424,21 @@ object LanUpdateManager {
             val percent = ((received * 100) / total).toInt()
             val text = "正在下载更新… $percent%（${received / (1024 * 1024)} MB / ${total / (1024 * 1024)} MB）"
             mainHandler.post {
+                if (activity.isFinishing || activity.isDestroyed) return@post
                 LanUpdateStatusStore.record(app, text)
                 onProgress.invoke(text)
             }
         }
-        executor.execute {
-            val prepared = prepareArtifact(app, progressReporter)
-            mainHandler.post {
-                if (activity.isFinishing || activity.isDestroyed) return@post
-                val status = when (prepared) {
-                    is PreparedArtifact.Failure -> prepared.message
-                    is PreparedArtifact.Ready -> when (val result = LanPackageInstaller.submit(activity, prepared.file, prepared.manifest)) {
+        mainScope.launch {
+            fun isAlive() = !activity.isFinishing && !activity.isDestroyed
+            val prepared = withContext(worker) { prepareArtifact(app, progressReporter) }
+            val status = when (prepared) {
+                is PreparedArtifact.Failure -> prepared.message
+                is PreparedArtifact.Ready -> {
+                    val result = submitInstall(::isAlive) {
+                        LanPackageInstaller.submit(activity, prepared.file, prepared.manifest)
+                    } ?: return@launch
+                    when (result) {
                         is InstallSubmission.NeedsUnknownSourcesPermission -> {
                             activity.startActivity(result.intent)
                             "请允许“看电视”安装应用，然后返回再次选择安装更新"
@@ -432,26 +447,37 @@ object LanUpdateManager {
                         InstallSubmission.Failed -> "无法启动安装，请稍后重试"
                     }
                 }
-                LanUpdateStatusStore.record(app, status)
-                callback(status)
             }
+            if (!isAlive()) return@launch
+            LanUpdateStatusStore.record(app, status)
+            callback(status)
         }
     }
 
-    private fun runAutomaticUpdate(activity: Activity, returningFromPermission: Boolean) {
-        if (!automaticAttempt.begin()) return
+    /** Called on the main handler. Only the blocking PackageInstaller work leaves it. */
+    internal suspend fun submitInstall(
+        canSubmit: () -> Boolean,
+        submit: () -> InstallSubmission,
+    ): InstallSubmission? {
+        if (!canSubmit()) return null
+        val result = withContext(worker) { submit() }
+        // Permission UI may no longer be safe when the package manager returns.
+        if (result is InstallSubmission.NeedsUnknownSourcesPermission && !canSubmit()) return null
+        return result
+    }
+
+    private suspend fun runAutomaticUpdate(activity: Activity, returningFromPermission: Boolean) {
         val app = activity.applicationContext
-        if (returningFromPermission && !activity.packageManager.canRequestPackageInstalls()) {
-            automaticAttempt.finish()
+        if (returningFromPermission && !app.packageManager.canRequestPackageInstalls()) {
             setPermissionPending(app, false)
             LanUpdateStatusStore.record(app, "未获得安装应用权限；可在设置中手动再次安装更新")
             return
         }
         if (returningFromPermission) setPermissionPending(app, false)
-        executor.execute {
-            val outcome = executeAutomaticFlow(
+        val outcome = withContext(worker) {
+            executeAutomaticFlow(
                 checkManifest = { checkManifestBlocking(app) },
-                isPlaybackActive = com.kantv.app.playback.PlaybackActivityFlag::isActive,
+                isPlaybackActive = PlaybackActivityFlag::isActive,
                 downloadAndVerify = { manifest ->
                     downloadAndVerifyManifest(app, manifest) { received, total ->
                         val percent = ((received * 100) / total).toInt()
@@ -462,68 +488,70 @@ object LanUpdateManager {
                     }
                 },
             )
-            mainHandler.post {
-                automaticAttempt.finish()
-                when (outcome) {
-                    is AutomaticFlowOutcome.UpToDate -> {
-                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
-                    }
-                    is AutomaticFlowOutcome.Failed -> {
-                        automaticAttempt.retryWhenForeground()
-                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
-                    }
-                    is AutomaticFlowOutcome.DeferredForPlayback -> {
-                        automaticAttempt.retryWhenForeground()
-                        LanUpdateStatusStore.record(app, outcome.statusText, System.currentTimeMillis())
-                    }
-                    is AutomaticFlowOutcome.ReadyToInstall -> {
-                        if (!isForeground(activity)) {
+        }
+        val status = when (outcome) {
+            is AutomaticFlowOutcome.UpToDate -> outcome.statusText
+            is AutomaticFlowOutcome.Failed -> {
+                automaticAttempt.retryWhenForeground()
+                outcome.statusText
+            }
+            is AutomaticFlowOutcome.DeferredForPlayback -> {
+                automaticAttempt.retryWhenForeground()
+                outcome.statusText
+            }
+            is AutomaticFlowOutcome.ReadyToInstall -> {
+                val result = submitInstall(
+                    canSubmit = {
+                        val reason = automaticInstallDeferral(
+                            outcome.manifest,
+                            foreground = isForeground(activity),
+                            playbackActive = PlaybackActivityFlag.isActive(),
+                        )
+                        if (reason != null) {
                             automaticAttempt.retryWhenForeground()
-                            LanUpdateStatusStore.record(
-                                app,
-                                "发现新版本 ${outcome.manifest.versionName}；应用回到前台后自动安装",
-                                System.currentTimeMillis(),
-                            )
-                            return@post
+                            LanUpdateStatusStore.record(app, reason, System.currentTimeMillis())
                         }
-                        if (com.kantv.app.playback.PlaybackActivityFlag.isActive()) {
-                            automaticAttempt.retryWhenForeground()
-                            LanUpdateStatusStore.record(
-                                app,
-                                "新版本 ${outcome.manifest.versionName} 已下载；停止播放后自动安装",
-                                System.currentTimeMillis(),
-                            )
-                            return@post
-                        }
-                        val status = when (val result = LanPackageInstaller.submit(activity, outcome.file, outcome.manifest)) {
-                            is InstallSubmission.NeedsUnknownSourcesPermission -> {
-                                if (returningFromPermission) {
-                                    setPermissionPending(app, false)
-                                    "未获得安装应用权限；将在下次回到前台时自动重试"
-                                } else {
-                                    setPermissionPending(app, true)
-                                    if (runCatching { activity.startActivity(result.intent) }.isSuccess) {
-                                        "请允许“看电视”安装应用；返回后将自动继续"
-                                    } else {
-                                        setPermissionPending(app, false)
-                                        "无法打开系统安装授权页；将在下次回到前台时自动重试"
-                                    }
-                                }
-                            }
-                            InstallSubmission.Submitted -> {
+                        reason == null
+                    },
+                    submit = { LanPackageInstaller.submit(activity, outcome.file, outcome.manifest) },
+                ) ?: return
+                when (result) {
+                    is InstallSubmission.NeedsUnknownSourcesPermission -> {
+                        if (returningFromPermission) {
+                            setPermissionPending(app, false)
+                            "未获得安装应用权限；将在下次回到前台时自动重试"
+                        } else {
+                            setPermissionPending(app, true)
+                            if (runCatching { activity.startActivity(result.intent) }.isSuccess) {
+                                "请允许“看电视”安装应用；返回后将自动继续"
+                            } else {
                                 setPermissionPending(app, false)
-                                "新版本已就绪，请在系统提示中确认安装"
-                            }
-                            InstallSubmission.Failed -> {
-                                setPermissionPending(app, false)
-                                "无法启动安装，当前版本保持不变"
+                                "无法打开系统安装授权页；将在下次回到前台时自动重试"
                             }
                         }
-                        LanUpdateStatusStore.record(app, status, System.currentTimeMillis())
+                    }
+                    InstallSubmission.Submitted -> {
+                        setPermissionPending(app, false)
+                        "新版本已就绪，请在系统提示中确认安装"
+                    }
+                    InstallSubmission.Failed -> {
+                        setPermissionPending(app, false)
+                        "无法启动安装，当前版本保持不变"
                     }
                 }
             }
         }
+        LanUpdateStatusStore.record(app, status, System.currentTimeMillis())
+    }
+
+    internal fun automaticInstallDeferral(
+        manifest: LanReleaseManifest,
+        foreground: Boolean,
+        playbackActive: Boolean,
+    ): String? = when {
+        !foreground -> "发现新版本 ${manifest.versionName}；应用回到前台后自动安装"
+        playbackActive -> "新版本 ${manifest.versionName} 已下载；停止播放后自动安装"
+        else -> null
     }
 
     internal sealed interface AutomaticFlowOutcome {
