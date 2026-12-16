@@ -11,11 +11,11 @@ import java.util.concurrent.TimeUnit
 class PlaybackActivityFlagTest {
     @After fun reset() = PlaybackActivityFlag.clearForTest()
 
-    @Test fun lateGeckoStopCannotClearNativePlayback() {
-        PlaybackActivityFlag.acquire("official_web:1")
+    @Test fun lateOwnerStopCannotClearNativePlayback() {
+        PlaybackActivityFlag.acquire("previous:1")
         PlaybackActivityFlag.acquire("native_playback")
         PlaybackActivityFlag.acquire("native_playback")
-        PlaybackActivityFlag.release("official_web:1")
+        PlaybackActivityFlag.release("previous:1")
         assertTrue(PlaybackActivityFlag.isActive())
         PlaybackActivityFlag.release("native_playback")
         assertFalse(PlaybackActivityFlag.isActive())
@@ -28,14 +28,14 @@ class PlaybackActivityFlagTest {
         try {
             List(count) { index ->
                 pool.submit {
-                    val owner = "official_web:$index"
+                    val owner = "previous:$index"
                     PlaybackActivityFlag.acquire(owner)
                     barrier.await(5, TimeUnit.SECONDS)
                     if (index != 0) PlaybackActivityFlag.release(owner)
                 }
             }.forEach { it.get(10, TimeUnit.SECONDS) }
             assertTrue(PlaybackActivityFlag.isActive())
-            PlaybackActivityFlag.release("official_web:0")
+            PlaybackActivityFlag.release("previous:0")
             assertFalse(PlaybackActivityFlag.isActive())
         } finally {
             pool.shutdownNow()

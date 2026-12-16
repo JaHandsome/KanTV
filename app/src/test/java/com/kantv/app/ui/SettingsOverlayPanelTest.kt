@@ -1,5 +1,8 @@
 package com.kantv.app.ui
 
+import com.kantv.app.catalog.HubConfigSource
+import com.kantv.app.catalog.HubEndpointError
+import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
 import com.kantv.app.catalog.PlaylistRefreshSummary
@@ -25,10 +28,65 @@ class SettingsOverlayPanelTest {
         "请先在设置中添加 M3U 固定网址",
     )
 
-    @Test fun topLevelSettingsHasThreeFamilyItems() {
-        assertEquals(listOf("频道列表", "软件更新", "高级管理"), settingsTopLevelItems())
+    @Test fun topLevelSettingsIncludesFamilyService() {
+        assertEquals(listOf("频道列表", "家庭服务", "软件更新", "高级管理"), settingsTopLevelItems())
         assertEquals("频道列表 · 共 88 台", channelListButtonLabel(88))
         assertEquals("频道列表", channelListButtonLabel(0))
+    }
+
+    @Test fun familyServiceEntryShowsConnectionStateWithoutJargon() {
+        assertEquals("家庭服务 · 已连接", familyServiceButtonLabel(true))
+        assertEquals("家庭服务 · 未连接", familyServiceButtonLabel(false))
+        assertEquals("已连接", familyServiceStatusLabel(HubConfigSource.USER))
+        assertEquals("应用内置", familyServiceStatusLabel(HubConfigSource.BUNDLED))
+        assertEquals("未连接", familyServiceStatusLabel(HubConfigSource.NONE))
+        assertEquals("●", familyServiceStatusDot(HubConfigSource.USER))
+        assertEquals("○", familyServiceStatusDot(HubConfigSource.NONE))
+    }
+
+    @Test fun familyServiceStatusLineShowsAddressAndFeedbackState() {
+        assertEquals(
+            "hub.local:8420 · 播放反馈已开启",
+            familyServiceDetailText(HubConfigSource.USER, "hub.local:8420", hasToken = true),
+        )
+        assertEquals(
+            "192.168.1.10:8420 · 播放反馈未开启",
+            familyServiceDetailText(HubConfigSource.BUNDLED, "192.168.1.10:8420", hasToken = false),
+        )
+        assertEquals(
+            "尚未填写服务地址",
+            familyServiceDetailText(HubConfigSource.NONE, "  ", hasToken = false),
+        )
+        listOf(
+            familyServiceButtonLabel(true),
+            familyServiceButtonLabel(false),
+            familyServiceDetailText(HubConfigSource.USER, "hub.local:8420", true),
+            familyServiceDetailText(HubConfigSource.NONE, "", false),
+            HUB_ADDRESS_HINT,
+            settingsTopLevelItems().joinToString(" "),
+        ).forEach { text ->
+            forbiddenPrimaryJargon.forEach { jargon ->
+                assertFalse("family service copy leaked '$jargon': $text", text.contains(jargon))
+            }
+        }
+    }
+
+    @Test fun connectedEmptyServiceExplainsWhyThereAreNoChannels() {
+        val connected = HubPairingResult.Connected(endpointChanged = true, hasStoredToken = false)
+        val empty = hubPairingResultText(connected, hasChannels = false)
+        assertEquals("家庭服务已连接，当前暂无可播频道", empty)
+        forbiddenPrimaryJargon.forEach { assertFalse(empty.contains(it)) }
+        assertEquals("家庭服务已连接，频道已同步", hubPairingResultText(connected, hasChannels = true))
+    }
+
+    @Test fun pairingExplainsCleartextAndDistinguishesNetworkAndProtocolFailures() {
+        val endpointError = HubPairingResult.InvalidEndpoint(HubEndpointError.CLEARTEXT_PUBLIC_HOST)
+        assertTrue(hubPairingResultText(endpointError).contains("HTTPS"))
+        assertTrue(hubPairingResultText(HubPairingResult.InvalidToken).contains("32"))
+        assertTrue(hubPairingResultText(HubPairingResult.Timeout).contains("超时"))
+        assertTrue(hubPairingResultText(HubPairingResult.Unreachable).contains("网络"))
+        assertTrue(hubPairingResultText(HubPairingResult.NotHub).contains("订阅"))
+        assertTrue(hubPairingResultText(HubPairingResult.SchemaUnsupported(3)).contains("更新应用"))
     }
 
     @Test fun softwareUpdateBadgeReflectsAvailableVersion() {
@@ -135,7 +193,7 @@ class SettingsOverlayPanelTest {
             defaultPlaylistMode = "BUNDLED",
         )
         assertTrue(nonHub.contains("内置频道列表"))
-        assertTrue(nonHub.contains("高级管理"))
+        assertEquals("当前共 80 台 · 使用内置频道列表", nonHub)
 
         listOf(synced, nonHub).forEach { text ->
             forbiddenPrimaryJargon.forEach { jargon ->

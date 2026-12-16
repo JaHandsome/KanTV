@@ -88,13 +88,12 @@ class CatalogSnapshotTest {
         assertEquals(count, changes.saved.getValue("new").position)
     }
 
-    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndNativePriority() {
+    @Test fun ownerRemovalAndHubBridgePreservePositionOwnershipAndSourceOrder() {
         val canonical = HubChannelIdentity.internalId("sports")
-        val official = source("official", "web", official = true)
         val shared = source("shared", "local", "feed")
         val legacy = source("legacy")
         val existing = seed(
-            row("local", 2, official, shared, legacy).copy(name = "CCTV5", identityKey = "cctv-5"),
+            row("local", 2, shared, legacy).copy(name = "CCTV5", identityKey = "cctv-5"),
             row("server", 6, source("stale", "feed")).copy(name = "CCTV-5 体育", identityKey = "hub:sports"),
             row("gone", 9, source("expired", "feed")),
             row("other", 10, source("other", "local")).copy(name = "CCTV5+", identityKey = "cctv-5plus"),
@@ -118,7 +117,7 @@ class CatalogSnapshotTest {
         assertEquals("CCTV5", kept.name)
         assertEquals("hub:sports", kept.identityKey)
         assertEquals(
-            listOf(source("shared", "hub", "local"), source("new", "hub"), legacy, official),
+            listOf(source("shared", "hub", "local"), source("new", "hub"), legacy),
             CatalogSourceCodec.decode(box.decrypt(kept.encryptedRequest)),
         )
     }
@@ -136,6 +135,24 @@ class CatalogSnapshotTest {
         val nextChanges = next.changes(next.rows, aliases = null)
         assertTrue(nextChanges.changed.isEmpty())
         assertEquals(1, box.emptyEncryptions)
+    }
+
+    @Test fun disconnectDiscardsEmptyHubRowsUnlessAnIndependentSourceSurvives() {
+        val user = source("user", "local-import")
+        val oldHub = source("removed", "hub-subscription")
+        val snapshot = box.snapshot(seed(
+            row("removed", 1, oldHub).copy(identityKey = "hub:removed"),
+            row("shared", 2, user, oldHub).copy(identityKey = "hub:shared"),
+            row("missing", 3).copy(identityKey = "hub:missing"),
+        ))
+        box.emptyEncryptions = 0
+        val changes = snapshot.withoutHubSubscription()
+        assertEquals(setOf("shared"), changes.saved.keys)
+        assertEquals(listOf("removed", "missing"), changes.removedIds)
+        val kept = changes.changed.single()
+        assertEquals(2, kept.position)
+        assertEquals(listOf(user), CatalogSourceCodec.decode(box.decrypt(kept.encryptedRequest)))
+        assertEquals(0, box.emptyEncryptions)
     }
 
     @Test fun aliasDedupeReusesCiphertextWhenOnlyMetadataChanges() {
@@ -161,7 +178,7 @@ class CatalogSnapshotTest {
         assertEquals(0, box.encryptions)
     }
 
-    @Test fun officialUpdatePreservesHubPlaceholdersUntilAnExplicitHubRemoval() {
+    @Test fun retiredCleanupPreservesHubPlaceholdersUntilAnExplicitHubRemoval() {
         val payload = """
             {"hub_schema":2,"seq":1,"channels":[
               {"channel_id":"missing","coverage":"missing","routes":[]},
@@ -181,15 +198,15 @@ class CatalogSnapshotTest {
             else channel.copy(encryptedRequest = box.encrypt(CatalogSourceCodec.encode(listOf(retired))))
         } + seed(row("local", 7, retired))
         val snapshot = box.snapshot(rows)
-        val retained = snapshot.retainedForOfficialUpdate(setOf(retired.url), emptySet())
-        val afterUpdate = snapshot.changes(retained, aliases = null)
+        val afterUpdate = RetiredOfficialWebCleanup.changes(snapshot)
         assertEquals(initial.saved.keys, afterUpdate.saved.keys)
         assertEquals(listOf("local"), afterUpdate.removedIds)
         assertEquals(0, afterUpdate.sourceCount)
-        val (empty, _) = box.snapshot(afterUpdate.saved.values.toList())
+        val (empty, removed) = box.snapshot(afterUpdate.saved.values.toList())
             .applyHubSubscription(subscription.copy(channels = emptyList()))
         assertTrue(empty.saved.isEmpty())
         assertEquals(initial.saved.keys, empty.removedIds.toSet())
+        assertEquals(initial.saved.keys, removed.removedIds)
     }
 
     @Test fun m3uImportsAndOwnerRefreshKeepOnlyAuthoritativeEmptyChannels() {
@@ -264,7 +281,7 @@ class CatalogSnapshotTest {
                          "clearkey":{"k":"${"a".repeat(32)}","kid":"${"b".repeat(32)}"},"media":{"label":"1080p"}}]}]}
         """.trimIndent()
         val store = HubSubscriptionStore()
-        val registry = HubRouteRegistry(store, localOfficialPages = emptyList())
+        val registry = HubRouteRegistry(store)
         val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
         val (synced, _) = box.snapshot(listOf(saved)).applyHubSubscription(subscription)
         store.recordSuccess(payload, "v1", 1L, 100L, applied = true)

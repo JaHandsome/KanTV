@@ -155,47 +155,6 @@ class NativePlaybackRecoveryTest {
     }
 
     @Test
-    fun webFallbackEndsNativeStateBeforeLaunchingAndCannotResumeIt() {
-        var launched: RouteSession? = null
-        lateinit var player: PlaybackCoordinator
-        player = PlaybackCoordinator(
-            engineFactory = PlaybackEngineFactory { engine },
-            scheduler = scheduler,
-            diagnostics = diagnostics,
-            elapsedRealtimeMs = { now },
-            onStateChanged = states::add,
-            onFirstFrame = {},
-            onDiagnostic = facts::add,
-            onOfficialWeb = { session, _ ->
-                launched = session
-                assertEquals(PlaybackUiState.Idle, states.last())
-                assertEquals(PlaybackDiagnosticReason.SESSION_ENDED, facts.last().reason)
-                assertEquals(engine.lastSession, facts.last().sessionId)
-                assertEquals(1, facts.last().sourceOrdinal)
-                assertEquals(0, player.sourceCount)
-                assertEquals(0, player.sourceIndex)
-                assertEquals(null, player.activeRequest())
-                assertEquals(null, diagnostics.currentSnapshot())
-            },
-        )
-        player.select(listOf(primary, primary.copy(uri = "https://www.yangshipin.cn/tv/home#kantv-cctv1")))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
-        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-        val web = requireNotNull(launched)
-        assertTrue(player.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
-        assertFalse(player.acceptsNativeDiagnostics(engine.lastSession))
-        player.pause()
-        player.resume()
-        now += 30_000
-        player.sampleGreyScreenEvidence()
-        engine.emit(PlaybackEvent.Ready(engine.lastSession))
-        assertTrue(scheduler.tasks.isEmpty())
-        assertEquals(0, engine.resumeCount)
-        assertEquals(PlaybackUiState.Idle, states.last())
-        assertEquals(PlaybackDiagnosticReason.SESSION_ENDED, facts.last().reason)
-    }
-
-    @Test
     fun refreshingSameUriReplacesAllBackupParametersWithoutInterruptingPlayback() {
         coordinator.select(listOf(primary, backup))
         val changes = listOf(
@@ -280,7 +239,7 @@ internal fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { 
 internal fun <T> withoutAndroidConstructor(type: Class<T>): T {
     val allocator = Class.forName("sun.misc.Unsafe")
     val instance = allocator.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-    return type.cast(allocator.getMethod("allocateInstance", Class::class.java).invoke(instance, type))
+    return requireNotNull(type.cast(allocator.getMethod("allocateInstance", Class::class.java).invoke(instance, type)))
 }
 
 // Feed the real parser and publication logic from memory, with every listed segment already cached.
@@ -288,14 +247,14 @@ internal fun <T> withoutAndroidConstructor(type: Class<T>): T {
 internal fun HlsPrefetchProxy.loadReadyPlaylist(text: String) {
     val parse = javaClass.getDeclaredMethod("parseMediaPlaylist", ByteArray::class.java, URI::class.java)
     parse.isAccessible = true
-    val parsed = parse.invoke(this, text.toByteArray(), URI("https://example.invalid/live"))
+    val parsed = requireNotNull(parse.invoke(this, text.toByteArray(), URI("https://example.invalid/live")))
     field("playlist").set(this, parsed)
     field("running").setBoolean(this, true)
     field("pathToken").set(this, "12345678-1234-4567-8123-123456789abc")
     val entries = field("entries").get(this) as MutableMap<Long, Any>
     val known = field("knownSegments").get(this) as MutableMap<Long, Any>
     val status = javaClass.declaredClasses.single { it.simpleName == "SegmentStatus" }
-    val ready = status.enumConstants.single { it.toString() == "READY" }
+    val ready = requireNotNull(status.enumConstants).single { it.toString() == "READY" }
     val entry = javaClass.declaredClasses.single { it.simpleName == "SegmentEntry" }
         .declaredConstructors.single { it.parameterCount == 4 }.apply { isAccessible = true }
     for (segment in parsed.field("segments").get(parsed) as List<Any>) {

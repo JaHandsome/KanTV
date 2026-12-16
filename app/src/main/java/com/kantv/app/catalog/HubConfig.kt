@@ -1,17 +1,15 @@
 package com.kantv.app.catalog
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.core.content.edit
 import com.kantv.app.BuildConfig
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
 
-/**
- * 枢纽端点与 token 的取值规则。纯函数，便于单测；不含任何 I/O。
- *
- * - 端点来自 `BuildConfig.HUB_DEFAULT_ENDPOINT`（构建期 `KANTV_HUB_ENDPOINT`，缺省为空）。
- * - 回流 token 只来自构建期 `KANTV_HUB_FEEDBACK_TOKEN`，**不得硬编码、不得提交仓库**。
- */
+enum class HubEndpointError { EMPTY, INVALID_FORMAT, CLEARTEXT_PUBLIC_HOST }
+
 object HubEndpointPolicy {
     const val SUBSCRIPTION_PATH = "/api/hub/v1/subscription"
     const val FEEDBACK_PATH = "/api/hub/v1/feedback"
@@ -27,6 +25,58 @@ object HubEndpointPolicy {
         if (uri.port == 0 || uri.port < -1 || uri.port > 65535) return false
         return uri.path.isNullOrEmpty() || uri.path == "/"
     }
+
+    private val pastedPaths = setOf("/live.m3u", "/live.media3.json", "/healthz", "/status", SUBSCRIPTION_PATH)
+    private val localDomains = listOf(".local", ".lan", ".home.arpa", ".ts.net")
+
+    private fun runtimeCandidate(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        val candidate = if ("://" in trimmed) trimmed else "http://$trimmed"
+        val path = runCatching { URI(candidate).rawPath }.getOrNull()
+        return if (path != null && path in pastedPaths) candidate.removeSuffix(path) else candidate
+    }
+
+    fun normalizeRuntimeEndpoint(raw: String): String? = runtimeCandidate(raw).takeIf(::validRuntimeEndpoint)
+
+    fun runtimeEndpointError(raw: String): HubEndpointError? =
+        if (raw.isBlank()) HubEndpointError.EMPTY else endpointError(runtimeCandidate(raw))
+
+    fun validRuntimeEndpoint(value: String?): Boolean = endpointError(value) == null
+
+    private fun endpointError(value: String?): HubEndpointError? {
+        if (value.isNullOrBlank()) return HubEndpointError.EMPTY
+        if (!validEndpoint(value)) return HubEndpointError.INVALID_FORMAT
+        val uri = URI(value)
+        if (uri.rawAuthority.endsWith(':')) return HubEndpointError.INVALID_FORMAT
+        if (uri.scheme.equals("https", ignoreCase = true)) return null
+        val host = uri.host.lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        return if (isLocalHost(host)) null else HubEndpointError.CLEARTEXT_PUBLIC_HOST
+    }
+
+    // URI 已校验语法。只按字面值判断，绝不通过 DNS 推断主机是否内网。
+    private fun isLocalHost(host: String): Boolean {
+        if (':' in host) {
+            val address = host.substringBefore('%')
+            val prefix = address.substringBefore(':').toIntOrNull(16) ?: 0
+            if (prefix in 0xfc00..0xfdff || prefix in 0xfe80..0xfebf) return true
+            return address.substringAfterLast(':').toIntOrNull(16) == 1 &&
+                address.substringBeforeLast(':').all { it == ':' || it == '0' }
+        }
+        if (host.all { it in '0'..'9' || it == '.' }) {
+            val fields = host.split('.')
+            // 拒绝缩写、整数和可能被按八进制解释的地址。
+            if (fields.size != 4 || fields.any { it.length > 1 && it.startsWith('0') }) return false
+            val octets = fields.map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return false }
+            return isPrivateIpv4(octets[0], octets[1])
+        }
+        if ('.' !in host) return !host.matches(Regex("0x[0-9a-f]+"))
+        return localDomains.any(host::endsWith)
+    }
+
+    internal fun isPrivateIpv4(first: Int, second: Int): Boolean =
+        first == 127 || first == 10 || first == 172 && second in 16..31 ||
+            first == 192 && second == 168 || first == 100 && second in 64..127 ||
+            first == 169 && second == 254
 
     /** 契约 §4.2：32–128 字符。 */
     fun validToken(value: String?): Boolean = value?.matches(Regex("[A-Za-z0-9_-]{32,128}")) == true
@@ -61,63 +111,166 @@ object HubEndpointPolicy {
     }
 }
 
-/**
- * 端点与 token 的运行期配置。两者只由构建期注入；未注入有效端点时枢纽静默关闭，
- * 不沿用历史构建保存在偏好中的端点。
- */
-data class HubConfiguration(val endpoint: String, val feedbackToken: String)
+enum class HubConfigSource { USER, BUNDLED, NONE }
 
-object HubConfig {
-    private const val PREFS = "hub_config"
-    private const val DEFAULTS_APPLIED = "build_defaults_applied"
-    private const val DEFAULTS_VERSION_CODE = "build_defaults_version_code"
+sealed interface HubTokenUpdate {
+    data object KeepExisting : HubTokenUpdate
+    class Set(val token: String) : HubTokenUpdate
+    data object Clear : HubTokenUpdate
+}
 
-    fun preferences(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+// 敏感字段不参与自动生成的 toString，也不交给设置页。
+class HubConfiguration(
+    val endpoint: String,
+    val source: HubConfigSource,
+    readToken: () -> String,
+) {
+    // 频道切换、调度与订阅请求只需端点，避免为这些操作解密反馈密钥。
+    internal val feedbackToken: String by lazy(readToken)
+    val hasStoredToken: Boolean get() = feedbackToken.isNotEmpty()
+}
 
-    /**
-     * 把构建期默认端点写进偏好：存储缺失/非法、构建端点或版本号变化时重新应用
-     * （端点只有构建期一个来源，没有用户覆盖概念）。token 不落偏好，始终以构建期值为准。
-     */
-    fun initializeBundledDefaults(context: Context) {
-        val prefs = preferences(context)
-        val default = BuildConfig.HUB_DEFAULT_ENDPOINT
-        if (!shouldReapplyBundledDefaults(
-                defaultsApplied = prefs.getBoolean(DEFAULTS_APPLIED, false),
-                appliedVersionCode = prefs.getInt(DEFAULTS_VERSION_CODE, 0),
-                currentVersionCode = BuildConfig.VERSION_CODE,
-                currentEndpoint = prefs.getString("endpoint", null),
-                defaultEndpoint = default,
-            )) return
-        prefs.edit()
-            .putString("endpoint", default)
-            .putBoolean(DEFAULTS_APPLIED, true)
-            .putInt(DEFAULTS_VERSION_CODE, BuildConfig.VERSION_CODE)
-            .apply()
+class HubConfig internal constructor(
+    private val prefs: SharedPreferences,
+    private val secretBox: SecretBox,
+    private val bundledEndpoint: String = BuildConfig.HUB_DEFAULT_ENDPOINT,
+    private val bundledToken: String = BuildConfig.HUB_DEFAULT_TOKEN,
+) {
+    fun read(): HubConfiguration {
+        // 从同一份快照取地址和密文，避免并发换址时配错密钥。
+        val values = prefs.all
+        val endpoint = values[USER_ENDPOINT] as? String
+        if (endpoint != null && HubEndpointPolicy.validRuntimeEndpoint(endpoint)) {
+            val encrypted = values[USER_TOKEN] as? String
+            return HubConfiguration(endpoint, HubConfigSource.USER) {
+                encrypted?.let {
+                    runCatching { secretBox.decrypt(it) }.getOrNull()?.takeIf(HubEndpointPolicy::validToken)
+                }.orEmpty()
+            }
+        }
+        if (values[DISCONNECTED] == true || !HubEndpointPolicy.validEndpoint(bundledEndpoint)) {
+            return HubConfiguration("", HubConfigSource.NONE) { "" }
+        }
+        return HubConfiguration(bundledEndpoint, HubConfigSource.BUNDLED) {
+            if (values[CLEARED_BUNDLED_TOKEN] == true) "" else bundledToken.takeIf(HubEndpointPolicy::validToken).orEmpty()
+        }
     }
 
-    internal fun shouldReapplyBundledDefaults(
-        defaultsApplied: Boolean,
-        appliedVersionCode: Int,
-        currentVersionCode: Int,
-        currentEndpoint: String?,
-        defaultEndpoint: String,
-    ): Boolean {
-        if (!HubEndpointPolicy.validEndpoint(defaultEndpoint)) return false
-        if (!HubEndpointPolicy.validEndpoint(currentEndpoint)) return true
-        return !defaultsApplied || appliedVersionCode != currentVersionCode || currentEndpoint != defaultEndpoint
+    fun clearFeedbackToken() {
+        val editor = prefs.edit()
+        when (read().source) {
+            HubConfigSource.USER -> editor.remove(USER_TOKEN)
+            HubConfigSource.BUNDLED -> editor.putBoolean(CLEARED_BUNDLED_TOKEN, true)
+            HubConfigSource.NONE -> return
+        }
+        check(editor.commit())
     }
 
-    fun read(context: Context): HubConfiguration {
-        // 通用构建不能因历史偏好而重新访问旧家庭端点；保留偏好，供家庭构建继续使用。
-        if (!HubEndpointPolicy.validEndpoint(BuildConfig.HUB_DEFAULT_ENDPOINT)) return HubConfiguration("", "")
-        initializeBundledDefaults(context)
-        val endpoint = preferences(context).getString("endpoint", null)
-            ?.takeIf(HubEndpointPolicy::validEndpoint)
-            ?: BuildConfig.HUB_DEFAULT_ENDPOINT.takeIf(HubEndpointPolicy::validEndpoint)
-            ?: ""
-        val token = BuildConfig.HUB_DEFAULT_TOKEN.takeIf(HubEndpointPolicy::validToken).orEmpty()
-        return HubConfiguration(endpoint, token)
+    /** 只保留设置页会修改的键，回滚无需读取明文密钥。 */
+    internal fun configurationRollback(): () -> Unit {
+        val previous = prefs.all
+        return {
+            val editor = prefs.edit()
+            for (key in listOf(USER_ENDPOINT, USER_TOKEN, DISCONNECTED, CLEARED_BUNDLED_TOKEN)) {
+                when (val value = previous[key]) {
+                    is String -> editor.putString(key, value)
+                    is Boolean -> editor.putBoolean(key, value)
+                    else -> editor.remove(key)
+                }
+            }
+            check(editor.commit())
+        }
     }
 
-    fun hasValidEndpoint(context: Context): Boolean = HubEndpointPolicy.validEndpoint(read(context).endpoint)
+    internal fun saveUserConfiguration(
+        endpoint: String,
+        tokenUpdate: HubTokenUpdate,
+        beforeCommit: () -> Unit = {},
+    ) {
+        require(HubEndpointPolicy.validRuntimeEndpoint(endpoint))
+        val editor = prefs.edit().putString(USER_ENDPOINT, endpoint).putBoolean(DISCONNECTED, false)
+            .remove(CLEARED_BUNDLED_TOKEN)
+        when (tokenUpdate) {
+            HubTokenUpdate.Clear -> editor.remove(USER_TOKEN)
+            is HubTokenUpdate.Set -> {
+                require(HubEndpointPolicy.validToken(tokenUpdate.token))
+                editor.putString(USER_TOKEN, secretBox.encrypt(tokenUpdate.token))
+            }
+            HubTokenUpdate.KeepExisting -> {
+                // 旧密钥只属于原地址。切换主机、端口或协议时均不得沿用。
+                val previous = read()
+                if (previous.endpoint.trimEnd('/') != endpoint.trimEnd('/')) {
+                    editor.remove(USER_TOKEN)
+                } else if (previous.source == HubConfigSource.BUNDLED) {
+                    if (previous.hasStoredToken) editor.putString(USER_TOKEN, secretBox.encrypt(previous.feedbackToken))
+                    else editor.remove(USER_TOKEN)
+                }
+                // 同一用户端点保持原密文，即使此刻密钥库不可用。
+            }
+        }
+        // 校验、加密全部成功后才允许换址清缓存。
+        beforeCommit()
+        check(editor.commit())
+    }
+
+    fun disconnect() {
+        check(prefs.edit().remove(USER_ENDPOINT).remove(USER_TOKEN)
+            .remove(CLEARED_BUNDLED_TOKEN).putBoolean(DISCONNECTED, true).commit())
+    }
+
+    companion object {
+        private const val USER_ENDPOINT = "user_endpoint"
+        private const val USER_TOKEN = "user_feedback_token_enc"
+        private const val CLEARED_BUNDLED_TOKEN = "user_cleared_bundled_token"
+        private const val DISCONNECTED = "user_disconnected_bundled"
+        private const val PREFS = "hub_config"
+        private const val DEFAULTS_APPLIED = "build_defaults_applied"
+        private const val DEFAULTS_VERSION_CODE = "build_defaults_version_code"
+
+        fun preferences(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        // 只维护历史家庭构建的键。运行期从不据此启用 Hub。
+        fun initializeBundledDefaults(context: Context) {
+            val prefs = preferences(context)
+            val default = BuildConfig.HUB_DEFAULT_ENDPOINT
+            if (!shouldReapplyBundledDefaults(
+                    defaultsApplied = prefs.getBoolean(DEFAULTS_APPLIED, false),
+                    appliedVersionCode = prefs.getInt(DEFAULTS_VERSION_CODE, 0),
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    currentEndpoint = prefs.getString("endpoint", null),
+                    defaultEndpoint = default,
+                )) return
+            prefs.edit {
+                putString("endpoint", default)
+                putBoolean(DEFAULTS_APPLIED, true)
+                putInt(DEFAULTS_VERSION_CODE, BuildConfig.VERSION_CODE)
+            }
+        }
+
+        internal fun shouldReapplyBundledDefaults(
+            defaultsApplied: Boolean,
+            appliedVersionCode: Int,
+            currentVersionCode: Int,
+            currentEndpoint: String?,
+            defaultEndpoint: String,
+        ): Boolean {
+            if (!HubEndpointPolicy.validEndpoint(defaultEndpoint)) return false
+            if (!HubEndpointPolicy.validEndpoint(currentEndpoint)) return true
+            return !defaultsApplied || appliedVersionCode != currentVersionCode || currentEndpoint != defaultEndpoint
+        }
+
+        internal fun of(context: Context) = HubConfig(preferences(context), HubWiring.secretBox(context))
+
+        fun read(context: Context): HubConfiguration {
+            initializeBundledDefaults(context)
+            return of(context).read()
+        }
+
+        fun saveUserConfiguration(context: Context, endpoint: String, tokenUpdate: HubTokenUpdate) =
+            of(context).saveUserConfiguration(endpoint, tokenUpdate)
+
+        fun disconnect(context: Context) = of(context).disconnect()
+
+        fun hasValidEndpoint(context: Context): Boolean = read(context).source != HubConfigSource.NONE
+    }
 }

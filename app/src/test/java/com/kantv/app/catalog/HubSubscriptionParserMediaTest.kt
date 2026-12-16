@@ -58,13 +58,12 @@ class HubSubscriptionParserMediaTest {
         assertEquals("SD", HubRouteMedia(label = "SD", fps = -1, videoCodec = "secret").badgeLabel())
     }
 
-    @Test fun catalogKeepsScoredRouteMetadataWhenOrderingNativeSourcesBeforeOfficialFallback() {
+    @Test fun catalogKeepsScoredRouteMetadataWhenOrderingNativeSources() {
         val channel = channel(
             """{"route":"hls-ts","url":"slower","score":50,"quality":"4k","media":{"label":"4K","fps":50}},
                 {"route":"hls-ts","url":"fast","score":90,"url_key":"key","quality":"1080p","media":{"label":"1080p"}},
                 {"route":"hls-ts","url":"tie","score":90,"quality":"720p"}""",
         )
-        val official = "https://www.yicai.com/tv"
         val plans = HubRouteSelector.plans(channel)
         assertEquals(listOf("fast", "tie", "slower"), plans.map { it.uri })
         val requests = buildCatalogPlaybackRequests(
@@ -75,16 +74,15 @@ class HubSubscriptionParserMediaTest {
                 CatalogSource("cached", emptyMap(), false, owners = setOf("hub-subscription")),
             ),
             plans,
-            official,
         )
-        assertEquals(listOf("slower", "fast", "tie", "local", "cached", official), requests.map { it.uri })
-        assertEquals(listOf("4K · 50fps", "1080p", null, null, null, null), requests.map { it.mediaLabel })
+        assertEquals(listOf("slower", "fast", "tie", "local", "cached"), requests.map { it.uri })
+        assertEquals(listOf("4K · 50fps", "1080p", null, null, null), requests.map { it.mediaLabel })
         assertEquals("key", requests[1].hubUrlKey)
         assertEquals(mapOf("X-Test" to "opaque"), requests[3].requestHeaders)
         assertEquals(
             listOf(
                 RouteSourceKind.HUB, RouteSourceKind.HUB, RouteSourceKind.HUB,
-                RouteSourceKind.M3U, RouteSourceKind.HUB, RouteSourceKind.OFFICIAL_WEB,
+                RouteSourceKind.M3U, RouteSourceKind.HUB,
             ),
             requests.map { it.routeSourceKind },
         )

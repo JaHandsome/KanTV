@@ -43,7 +43,24 @@ class AppPreferences internal constructor(
         }
     }
 
-    /** 保存上次观看频道及其规范身份，供频道主键迁移（如官网页 -> 枢纽 ID）后仍能自动恢复。 */
+    suspend fun removeChannels(ids: Set<String>) = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext
+        synchronized(lock) {
+            val prefs = migratedPreferences()
+            val editor = prefs.edit()
+            if (prefs.getString(LAST_CHANNEL, null) in ids) {
+                editor.remove(LAST_CHANNEL).remove(LAST_CHANNEL_IDENTITY).remove(LAST_CHANNEL_KNOWN_KEY)
+            }
+            for (key in listOf(FAVORITE_CHANNELS, RECENT_CHANNELS)) {
+                val previous = readIdList(prefs, key)
+                val retained = previous.filterNot(ids::contains)
+                if (retained.size != previous.size) editor.putString(key, encodeIdList(retained))
+            }
+            check(editor.commit())
+        }
+    }
+
+    /** 保存上次观看频道及其规范身份，供频道主键迁移后自动恢复。 */
     suspend fun saveLastChannel(channel: ChannelEntity) = withContext(Dispatchers.IO) {
         synchronized(lock) {
             migratedPreferences().edit(commit = true) { putLastChannel(channel) }
@@ -192,7 +209,6 @@ class AppPreferences internal constructor(
     companion object {
         const val MAX_RECENT_CHANNELS = 10
 
-        // The native and web activities can initialize preferences concurrently.
         private val lock = Any()
 
         internal fun effectiveIdentity(channel: ChannelEntity): String? =

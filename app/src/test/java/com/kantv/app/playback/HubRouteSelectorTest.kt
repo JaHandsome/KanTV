@@ -17,7 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 契约 §3.1 的 route → 引擎映射、§3 的兜底顺序，以及 ClearKey 两个源码级坑的回归。
+ * 契约 §3.1 的 route → 引擎映射、以及 ClearKey 两个源码级坑的回归。
  *
  * 全部为纯函数断言：不需要 Android、不需要真实 DRM 会话。
  */
@@ -25,28 +25,29 @@ class HubRouteSelectorTest {
     @Test fun `hls ts and flv go to media3`() {
         val plans = HubRouteSelector.plans(channel(routes = listOf(route(HubRouteType.HLS_TS), route(HubRouteType.FLV))))
         assertEquals(2, plans.size)
-        plans.forEach {
-            assertEquals(HubEngineTarget.MEDIA3, it.target)
-        }
+        assertEquals(listOf("application/x-mpegURL", "video/x-flv"), plans.map { it.mimeType })
     }
 
     @Test fun `hls aes128 goes to media3`() {
         val plan = HubRouteSelector.plans(channel(routes = listOf(route(HubRouteType.HLS_AES128)))).single()
-        assertEquals(HubEngineTarget.MEDIA3, plan.target)
+        assertEquals("application/x-mpegURL", plan.mimeType)
     }
 
     @Test fun `dash clearkey goes to media3 with an explicit keystore plan`() {
         val plan = HubRouteSelector.plans(channel(routes = listOf(route(HubRouteType.DASH_CLEARKEY)))).single()
-        assertEquals(HubEngineTarget.MEDIA3, plan.target)
+        assertEquals("application/dash+xml", plan.mimeType)
         assertTrue(plan.requiresClearKey)
         assertNotNull(plan.clearKey)
         assertNotNull(ClearKeyPlaybackSupport.specFor(plan))
     }
 
-    @Test fun `web embed goes to the webview container`() {
-        val plan = HubRouteSelector.plans(channel(routes = listOf(route(HubRouteType.WEB_EMBED)))).single()
-        assertEquals(HubEngineTarget.WEB_EMBED, plan.target)
-        assertNull(plan.mimeType)
+    @Test fun retiredRoutesCannotBeEnabledEvenByExplicitCaps() {
+        assertEquals(listOf("hls-ts", "hls-aes128", "flv", "dash-clearkey"), HubCaps.declared)
+        val retired = route(HubRouteType.WEB_EMBED)
+        val mislabeled = route(HubRouteType.HLS_TS).copy(url = "https://news.tvb.com/tc/live/83")
+        val channel = channel(routes = listOf(retired, mislabeled))
+        assertTrue(HubRouteSelector.plans(channel, HubCaps.declared + "web-embed").isEmpty())
+        assertEquals(HubRouteType.WEB_EMBED, HubRouteType.from("web-embed"))
     }
 
     @Test fun `unknown route from the server is never used`() {
@@ -95,29 +96,9 @@ class HubRouteSelectorTest {
         assertEquals(listOf(99, 50, 10), ordered.map { it.score })
     }
 
-    @Test fun `fallback order is server fallback then the local official directory`() {
-        val target = channel(
-            routes = emptyList(),
-            fallback = HubFallback("web-embed", "https://news.tvb.com/tc/live/83"),
-        )
-        val steps = HubRouteSelector.fallbackSteps(
-            channel = target,
-            localOfficialPages = listOf("https://tv.cctv.com/live/cctv1/"),
-        )
-        assertEquals(2, steps.size)
-        assertTrue(steps[0] is HubFallbackStep.ServerFallback)
-        assertTrue(steps[1] is HubFallbackStep.LocalOfficialWeb)
-    }
-
-    @Test fun `fallback is skipped when the server declares no fallback`() {
-        val steps = HubRouteSelector.fallbackSteps(channel(routes = emptyList()), emptyList())
-        assertTrue(steps.isEmpty())
-    }
-
-    @Test fun `fallback route outside caps is skipped`() {
-        val target = channel(routes = emptyList(), fallback = HubFallback("hls-ts", "https://example.invalid/live.m3u8"))
-        val steps = HubRouteSelector.fallbackSteps(target, caps = listOf(HubCaps.WEB_EMBED))
-        assertTrue(steps.isEmpty())
+    @Test fun missingCoverageAndServerFallbackYieldNoNativePlan() {
+        val target = channel(emptyList(), fallback = HubFallback("web-embed", "https://news.tvb.com/tc/live/83"))
+        assertTrue(HubRouteSelector.plans(target).isEmpty())
     }
 
     // ---------- ClearKey：两个源码级坑的回归 ----------

@@ -6,7 +6,7 @@ import org.junit.Test
 
 class HubRouteRegistryTest {
     private val store = HubSubscriptionStore()
-    private val registry = HubRouteRegistry(store, localOfficialPages = emptyList())
+    private val registry = HubRouteRegistry(store)
     private val channel = HubChannelIdentity.internalId("news")
 
     @Test fun firstDeferredSubscriptionIsInvisibleToRouting() {
@@ -14,10 +14,9 @@ class HubRouteRegistryTest {
 
         assertNull(registry.subscription())
         assertEquals(emptyList<String>(), registry.plansForInternal(channel).map { it.uri })
-        assertNull(registry.fallbackRouteForInternal(channel))
     }
 
-    @Test fun candidateAndFallbackLookupsStayOnAppliedSnapshotUntilPromotion() {
+    @Test fun candidateLookupsStayOnAppliedSnapshotUntilPromotion() {
         store.recordSuccess(payload(1), "v1", 1L, 100L, applied = true)
         assertVersion(1)
         store.recordSuccess(payload(2), "v2", 2L, 200L, applied = false)
@@ -32,7 +31,7 @@ class HubRouteRegistryTest {
     private fun assertVersion(version: Int) {
         assertEquals(version.toLong(), registry.subscription()?.seq)
         assertEquals("https://example.invalid/$version.m3u8", registry.plansForInternal(channel).single().uri)
-        assertEquals("official-ysp-cctv$version", registry.fallbackRouteForInternal(channel)?.page?.tvgId)
+        assertEquals("web-embed", registry.channelForInternal(channel)?.fallback?.route)
     }
 
     private fun payload(version: Int) = """

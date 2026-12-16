@@ -164,7 +164,7 @@ data class CatalogSource(
 }
 
 object CatalogSourceMerge {
-    /** Official sources are first; URL plus the complete header set is the identity. */
+    /** URL plus the complete header set is the identity. */
     fun merge(existing: List<CatalogSource>, incoming: List<CatalogSource>): List<CatalogSource> =
         (existing + incoming)
             .groupBy { source -> source.url to source.headers.toSortedMap() }
@@ -176,13 +176,12 @@ object CatalogSourceMerge {
                     legacyUnowned = duplicates.any { it.legacyUnowned },
                 )
             }
-            .sortedByDescending { it.official }
 
     fun removeOwner(sources: List<CatalogSource>, owner: String): List<CatalogSource> =
         sources.mapNotNull { source ->
             // Empty owners in storage predate owner tracking.  They are legacy, not evidence
             // that this subscription owns the source.
             if (source.legacyUnowned || source.owners.isEmpty() || owner !in source.owners) source.copy(owners = source.owners - owner)
-            else source.copy(owners = source.owners - owner).takeIf { it.official || it.owners.isNotEmpty() }
+            else source.copy(owners = source.owners - owner).takeIf { it.owners.isNotEmpty() }
         }
 }

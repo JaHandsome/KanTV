@@ -2,7 +2,6 @@ package com.kantv.app.diagnostics
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class StallDetectorTest {
@@ -98,11 +97,10 @@ class StallDetectorTest {
     }
 
     @Test
-    fun nativePageFrameProgressDoesNotReportNoFirstFrame() {
+    fun decodedFrameProgressDoesNotReportNoFirstFrame() {
         val detector = StallDetector()
         detector.start(1, 0)
 
-        // NATIVE_PAGE 没有镜像输出：presentedFrames 保持 -1，网页 frames 持续推进即视为有画面。
         for (second in 0..60 step 3) {
             assertNull(detector.sample(sample(
                 1,
@@ -115,7 +113,7 @@ class StallDetectorTest {
     }
 
     @Test
-    fun nativePageZeroFramesStillReportsNoFirstFrameAtThirtySeconds() {
+    fun zeroFramesStillReportsNoFirstFrameAtThirtySeconds() {
         val detector = StallDetector()
         detector.start(1, 0)
 
@@ -129,11 +127,10 @@ class StallDetectorTest {
     }
 
     @Test
-    fun mirrorInputProgressCannotMaskFrozenTextureOutput() {
+    fun decodedProgressCannotMaskFrozenPresentation() {
         val detector = StallDetector()
         detector.start(1, 0)
 
-        // MIRROR 以 TextureView 输出为权威：网页 frames 增长，但 presentedFrames 不动仍判停滞。
         assertNull(detector.sample(sample(1, 0, frames = 1, presentedFrames = 10)))
         for (second in 3..12 step 3) {
             assertNull(detector.sample(sample(
@@ -149,112 +146,17 @@ class StallDetectorTest {
         )
     }
 
-    @Test fun foregroundRuntimeAndNodeRebuildGetNewFirstFrameWindow() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        assertNull(detector.sample(geckoSample(0, 500, runtime = 1, node = 4)))
-        detector.event(1, DiagnosticEntryKind.BACKGROUND, 3_000)
-        detector.event(1, DiagnosticEntryKind.FOREGROUND, 90_000)
-        assertNull(detector.sample(geckoSample(90_000, -1, runtime = 2, node = 5, ready = 0, paused = true)))
-        assertNull(detector.sample(geckoSample(93_000, 0, runtime = 2, node = 6, ready = 1)))
-        assertNull(detector.sample(geckoSample(99_019, 83, runtime = 2, node = 6)))
-        assertNull(detector.sample(geckoSample(108_000, 200, runtime = 2, node = 6)))
-    }
-
-    @Test fun sameNodeBufferingRetainsPlaybackStallProtection() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        detector.sample(geckoSample(0, 83))
-        assertNull(detector.sample(geckoSample(12_000, 83, ready = 0)))
-        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S,
-            detector.sample(geckoSample(15_000, 83, ready = 0)))
-    }
-
-    @Test fun initialPausedReadyZeroStillHasThirtySecondNoFrameGuard() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        assertNull(detector.sample(geckoSample(0, 0, ready = 0, paused = true)))
-        assertEquals(DiagnosticReportReason.NO_FIRST_FRAME_30S,
-            detector.sample(geckoSample(30_000, 0, ready = 0, paused = true)))
-    }
-
-    @Test fun mediaPauseAndStaleProbeCannotBecomePlaybackFaultOrRecovery() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        detector.sample(geckoSample(0, 83))
-        assertNull(detector.sample(geckoSample(30_000, 83, paused = true)))
-        assertNull(detector.sample(geckoSample(60_000, 83, status = "INSUFFICIENT_STALE_SAMPLE")))
-        assertNull(detector.sample(geckoSample(90_000, 83)))
-        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S,
-            detector.sample(geckoSample(105_000, 83)))
-        assertFalse(madeProgress(geckoSample(0, 1).values,
-            geckoSample(1, 10, status = "INSUFFICIENT_STALE_SAMPLE").values))
-    }
-
     @Test fun menuEventsCannotResumeSuppressedSamples() {
         val detector = StallDetector()
         detector.start(1, 0)
-        detector.sample(geckoSample(0, 1))
-        assertNull(detector.sample(geckoSample(1_000, 1, status = "INSUFFICIENT_STALE_SAMPLE")))
+        detector.sample(sample(1, 0, 1))
+        assertNull(detector.sample(sample(1, 1_000, 1, observationEnabled = false)))
         detector.event(1, DiagnosticEntryKind.MENU_OPEN, 2_000)
         detector.event(1, DiagnosticEntryKind.MENU_CLOSE, 3_000)
-        assertNull(detector.sample(geckoSample(30_000, 1)))
-        assertNull(detector.sample(geckoSample(44_999, 1)))
-        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S, detector.sample(geckoSample(45_000, 1)))
+        assertNull(detector.sample(sample(1, 30_000, 1)))
+        assertNull(detector.sample(sample(1, 44_999, 1)))
+        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S, detector.sample(sample(1, 45_000, 1)))
     }
-
-    @Test fun unavailableInitialProbeStillReportsUnobservedFirstFrameAtThirtySeconds() {
-        for (status in listOf("INSUFFICIENT_NO_SAMPLE", "INSUFFICIENT_STALE_SAMPLE")) {
-            val detector = StallDetector()
-            detector.start(1, 0)
-            assertNull(detector.sample(geckoSample(0, 999, status = status)))
-            assertNull(detector.sample(geckoSample(29_999, 999, status = status)))
-            assertEquals(DiagnosticReportReason.NO_FIRST_FRAME_30S,
-                detector.sample(geckoSample(30_000, 999, status = status)))
-        }
-    }
-
-    @Test fun unavailableNewRuntimeDoesNotResetStartupTimerEverySample() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        detector.sample(geckoSample(0, 83))
-        assertNull(detector.sample(geckoSample(10_000, 83, runtime = 2, status = "INSUFFICIENT_RUNTIME_CHANGED")))
-        assertNull(detector.sample(geckoSample(25_000, 83, runtime = 2, status = "INSUFFICIENT_RUNTIME_CHANGED")))
-        assertEquals(DiagnosticReportReason.NO_FIRST_FRAME_30S,
-            detector.sample(geckoSample(40_000, 83, runtime = 2, status = "INSUFFICIENT_RUNTIME_CHANGED")))
-    }
-
-    @Test fun rebuildWithoutAnyValidProbeStartsItsOwnThirtySecondWindow() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        assertNull(detector.sample(geckoSample(0, -1, runtime = 1, status = "INSUFFICIENT_NO_SAMPLE")))
-        assertNull(detector.sample(geckoSample(20_000, -1, runtime = 2, status = "INSUFFICIENT_NO_SAMPLE")))
-        assertNull(detector.sample(geckoSample(30_000, -1, runtime = 2, status = "INSUFFICIENT_NO_SAMPLE")))
-        assertEquals(DiagnosticReportReason.NO_FIRST_FRAME_30S,
-            detector.sample(geckoSample(50_000, -1, runtime = 2, status = "INSUFFICIENT_NO_SAMPLE")))
-    }
-
-    @Test fun pendingCallbackUsesMeasuredQualityThenChangesCounterBaseline() {
-        val detector = StallDetector()
-        detector.start(1, 0)
-        val quality = geckoSample(0, 200).values.copy(videoTimingSource = "GECKO_RVFC_PENDING")
-        assertNull(detector.sample(OfficialWebDiagnosticSample(1, 0, quality)))
-        val callback = quality.copy(presentedFrames = 2, videoTimingSource = "GECKO_RVFC")
-        assertNull(detector.sample(OfficialWebDiagnosticSample(1, 12_000, callback)))
-        assertNull(detector.sample(OfficialWebDiagnosticSample(1, 26_999, callback)))
-        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S,
-            detector.sample(OfficialWebDiagnosticSample(1, 27_000, callback)))
-    }
-
-    private fun geckoSample(
-        elapsedMs: Long, frames: Long, runtime: Long = 1, node: Long = 1,
-        ready: Int = 4, paused: Boolean = false, status: String = "VALID",
-    ) = OfficialWebDiagnosticSample(1, elapsedMs, DiagnosticPlaybackValues(
-        frames = frames, timeMs = elapsedMs + 564, width = 1280, height = 720,
-        readyState = ready, paused = paused, buffering = ready < 3,
-        webRuntimeGeneration = runtime, nodeGeneration = node,
-        measurement = DiagnosticPlaybackValues.MeasurementEvidence(probeObservationStatus = status),
-    ))
 
     private fun sample(
         sessionId: Long,
@@ -265,7 +167,7 @@ class StallDetectorTest {
         width: Int = 1280,
         height: Int = 720,
         observationEnabled: Boolean = true,
-    ) = OfficialWebDiagnosticSample(
+    ) = DiagnosticSample(
         sessionId = sessionId,
         elapsedMs = elapsedMs,
         values = DiagnosticPlaybackValues(

@@ -167,17 +167,17 @@ class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worke
         if (!DiagnosticUploadConfig.validEndpoint(endpoint) || !DiagnosticUploadConfig.validToken(token)) {
             prefs.edit().putString("status", "上传地址或上传码未配置").apply()
             DiagnosticLedgerHealth.recordUpload(applicationContext, "INVALID_CONFIG",
-                OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                DiagnosticsRecorder.pendingReports(applicationContext).size)
             return uploadAttemptDisposition()
         }
         uploadPendingReports(
-            reports = OfficialWebDiagnosticsRecorder.pendingReports(applicationContext),
+            reports = DiagnosticsRecorder.pendingReports(applicationContext),
             canUpload = { !isStopped && prefs.getBoolean("enabled", false) },
             onOversized = {
                 prefs.edit().putString("status", "报告超出上传大小限制，已保留本机记录").apply()
                 DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_REPORT_TOO_LARGE")
                 DiagnosticLedgerHealth.recordUpload(applicationContext, "HTTP_REJECTED",
-                    OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                    DiagnosticsRecorder.pendingReports(applicationContext).size)
             },
         ) { report ->
             var connection: HttpURLConnection? = null
@@ -208,20 +208,20 @@ class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worke
                 val code = connection.responseCode
                 if (isStopped || !prefs.getBoolean("enabled", false)) return Result.success()
                 if (code in 200..299) {
-                    if (!OfficialWebDiagnosticsRecorder.markUploaded(applicationContext, report)) {
+                    if (!DiagnosticsRecorder.markUploaded(applicationContext, report)) {
                         DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_MOVE_FAILED")
                         DiagnosticLedgerHealth.recordUpload(applicationContext, "MOVE_FAILED",
-                            OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                            DiagnosticsRecorder.pendingReports(applicationContext).size)
                         return uploadAttemptDisposition()
                     }
                     prefs.edit().putString("status", "已上传到 Home NAS").putLong("lastUploadAtMs", System.currentTimeMillis()).apply()
                     DiagnosticLedgerHealth.recordUpload(applicationContext, "SUCCESS",
-                        OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                        DiagnosticsRecorder.pendingReports(applicationContext).size)
                 } else {
                     prefs.edit().putString("status", "NAS 返回 $code，报告已保留").apply()
                     DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_HTTP_$code")
                     DiagnosticLedgerHealth.recordUpload(applicationContext, "HTTP_REJECTED",
-                        OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                        DiagnosticsRecorder.pendingReports(applicationContext).size)
                 }
                 code
             } catch (_: java.io.IOException) {
@@ -229,12 +229,12 @@ class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worke
                 prefs.edit().putString("status", "暂时连不上 NAS，联网后重试").apply()
                 DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_IO_FAILED")
                 DiagnosticLedgerHealth.recordUpload(applicationContext, "RETRY",
-                    OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                    DiagnosticsRecorder.pendingReports(applicationContext).size)
                 return uploadAttemptDisposition()
             } catch (_: Exception) {
                 DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_UNEXPECTED_FAILED")
                 DiagnosticLedgerHealth.recordUpload(applicationContext, "RETRY",
-                    OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
+                    DiagnosticsRecorder.pendingReports(applicationContext).size)
                 return uploadAttemptDisposition()
             } finally {
                 activeConnection = null

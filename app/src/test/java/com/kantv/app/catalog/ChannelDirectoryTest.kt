@@ -13,6 +13,37 @@ class ChannelDirectoryTest {
         )
     }
 
+    @Test fun aliasesRetainServerChannelGroupingAndOrder() {
+        val table = ChannelAliasTable.from(
+            listOf(ChannelAlias("TVB翡翠", "hk-1"), ChannelAlias("翡翠", "hk-1"), ChannelAlias("湖南", "cn-1")),
+            emptyList(),
+        )
+        val index = table.aliases.groupBy({ it.channelId }, { it.name })
+        assertEquals(listOf("TVB翡翠", "翡翠"), index["hk-1"])
+        assertEquals(listOf("湖南"), index["cn-1"])
+        assertEquals("hk-1", table.channelIdForAlias("翡翠"))
+    }
+
+    @Test fun cctvIncludesThemedChannelsAndExcludesCgtnAndRegionalStations() {
+        val sample = listOf(
+            "CCTV-1 综合",
+            "CCTV-5 体育",
+            "CCTV5+",
+            "CCTV-13 新闻",
+            "CCTV-14 少儿",
+            "CCTV-16 奥林匹克",
+            "央视频精选",
+            "CGTN 国际",
+            "广东体育",
+            "无线新闻",
+        )
+        val browseCctv = sample.filter { ChannelDirectory.category(it, null) == "央视" }
+        assertEquals(
+            listOf("CCTV-1 综合", "CCTV-5 体育", "CCTV5+", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-16 奥林匹克", "央视频精选"),
+            browseCctv,
+        )
+    }
+
     @Test fun categoriesFollowChannelNotProvider() {
         assertEquals("卫视", ChannelDirectory.category("广东卫视", "广东荔枝网"))
         assertEquals("卫视", ChannelDirectory.category("广东卫视", "央视频·卫视"))

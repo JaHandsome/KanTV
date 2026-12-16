@@ -23,7 +23,7 @@
 | `catalog/CatalogRepository` | 新增 `applyHubSubscription`，复用既有的 owner/source 合并机制 |
 | `data/M3uPlaylistImporter` | 新增可选的服务端别名表注入；命中即按 `channel_id` 归因，未命中行为不变 |
 | `playback/AdaptivePlaybackEngine` / `Media3PlaybackEngine` | 单内核 Media3 播放引擎（VLC 已于 2026-09-15 移除），承载 HLS / FLV / DASH-ClearKey 线路 |
-| `GeckoMirrorLiveActivity` / `SupportedWebLivePage` | 承载 `web-embed` 与「本地官网内嵌目录」（替代已移除的 `OfficialWebLiveActivity`） |
+| `catalog/HubConfig` / `HubPairingService` | 运行期安全配对家庭服务（局域网明文白名单或 HTTPS，密钥经 `SecretBox` 加密落盘），同时兼容构建期默认值 |
 | `diagnostics/DiagnosticUploadWorker` | WorkManager 后台上传模式参考；回流独立成 Worker，避免互相阻塞 |
 | `diagnostics/StallDetector` | 停帧信号复用：`PlaybackUiState.Recovering`（由既有帧进度门驱动）等价于一次停帧 |
 | `update/LanUpdateClient` | 端点/token 的构建期环境变量注入模式一致 |
@@ -138,8 +138,7 @@ python3.12 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resou
    容器实例若未挂载/导出静态 `urlkey_vectors.json`，该端点按 §2.5 fail-closed 返回 `404`。
 2. **`routes[].drm_uuid` 按 F5 约定省略**：当 MPD 未声明 ClearKey `schemeIdUri` 时服务端不伪造该字段，
    客户端统一回落 Media3 的 `C.CLEARKEY_UUID`。
-3. **`dash-clearkey` / `web-embed` 与 `fallback` 投递**：取决于服务端当前有效源配置；
-   客户端已实现 `dash-clearkey` 与本地官网内嵌目录兜底（契约 §3 第 ② 步）。
+3. **`dash-clearkey` 与 `web-embed` / `fallback`**：客户端已于 2026-12-16 移除 GeckoView 与官网网页播放，仅向服务端声明原生能力子集（`hls-ts,hls-aes128,flv,dash-clearkey`），不修改冻结契约 v1.1 与 `hub_schema=2`。`dash-clearkey` 原生播放保持完整支持。
 4. **§1.1 步骤 3 的 t2s 覆盖有限。** `TraditionalToSimplified` 是纯 Kotlin 字符级映射（142 条，
    覆盖频道/栏目/省市词汇）。v1.1 已明确「覆盖面差异须登记契约变更，不得单方面扩大映射」。
 

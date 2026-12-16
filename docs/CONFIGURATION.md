@@ -10,7 +10,7 @@ KanTV 源码、[FFmpeg r2 构建材料](https://github.com/JaHandsome/KanTV/rele
 | Android SDK | Platform 36、Build-Tools 36.0.0（与 CI 一致）、Platform-Tools；命令行配置自己的 `ANDROID_HOME` |
 | Gradle / Android 插件 | Wrapper 启动固定的 Gradle 8.11.1，AGP 8.10.1；使用仓库脚本，不用全局 Gradle 替代 |
 | 目标设备 | Android 8.0 / API 26 或更新，ARM 64 位或 32 位 |
-| 网络 | 首次构建需访问 Gradle distribution、Google Maven、Maven Central、Gradle Plugin Portal 与 Mozilla Maven |
+| 网络 | 首次构建需访问 Gradle distribution、Google Maven、Maven Central 与 Gradle Plugin Portal |
 
 Android Studio 可直接打开仓库目录并通过 SDK Manager 安装组件。使用命令行工具时，确认 `sdkmanager` 在自己的 PATH 中，执行：
 
@@ -55,7 +55,7 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 
 将 `YOUR_TEST_DEVICE_SERIAL` 替换为 `adb devices` 中自己的测试设备序列号。客户端包名为 `com.kantv.app`，开发签名与既有正式签名可能不同。已有正式安装遇到签名或降级冲突时，保留原应用与数据，换独立测试环境；不要通过卸载、清空数据或覆盖稳定入口来强行安装候选。
 
-启动后可使用官网目录，或在设置中导入以 `#EXTM3U` 开头的 M3U 播放列表。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。
+首次启动无内置频道，可在居中欢迎页或「管理 → 家庭服务」配对自己的局域网 / HTTPS 服务，或在「管理 → 高级管理」中导入以 `#EXTM3U` 开头的 M3U 播放列表与本地文件。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。
 
 若已部署自己的列表服务，在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`，无需重新编译客户端（旧版 TVBox 专用 `/live.txt` 与 `/tvbox_lives_snippet.json` 已退役）。
 
@@ -69,7 +69,7 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 | `KANTV_DIAGNOSTIC_ENDPOINT` / `KANTV_DIAGNOSTIC_TOKEN` | 保留的诊断默认字段；正式 `release` 包始终保持 `KANTV_DIAGNOSTICS=false` 且默认值为空 |
 | `KANTV_RELEASE_KEYSTORE_FILE` / `KANTV_RELEASE_KEYSTORE_PASSWORD` / `KANTV_RELEASE_KEY_ALIAS` / `KANTV_RELEASE_KEY_PASSWORD` | 自己的正式签名材料；需要签名时四项同时提供 |
 
-端点由构建配置控制。没有有效构建端点的通用版本不会启用旧 Hub 偏好，也不删除旧偏好或用户已导入的 M3U 订阅。有效配对构建沿用自己的实例流程。不要把令牌、私钥或密码写入项目文件、命令历史、CI 日志或示例。
+构建环境变量用于提供默认配对端点；通用版本同样可在应用「管理 → 家庭服务」中运行期配对（回流密钥经本机 Keystore 加密保存），且没有有效构建端点时不会误启用历史家庭偏好，也不删除用户已导入的 M3U 订阅。不要把令牌、私钥或密码写入项目文件、命令历史、CI 日志或示例。
 
 例如只注入非秘密端点：
 
@@ -125,7 +125,7 @@ python3.12 tools/verify.py --android
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` / 降级拒绝 | 使用独立测试环境，保留现有正式应用、数据和稳定入口 |
 | 服务端启动但播放列表为空 | 先按部署说明配置自己有权使用的来源；空默认列表不是播放验证成功或抓源故障 |
 
-完整构建与测试可能需要较多下载空间；GeckoView 原生依赖使 APK 体积较大。真实设备的持续播放、换台、恢复和音画同步仍需单独验收。
+真实设备的持续播放、换台、恢复和音画同步仍需单独验收。
 
 ## 服务端
 

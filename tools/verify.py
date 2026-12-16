@@ -3,7 +3,7 @@
 
 Profiles (composable; defaults to --fast if no profile flag is given):
   --fast           Privacy tree/history, tools unit tests, release_local.sh syntax,
-                   Gecko Node.js checks, server offline suite, diagnostics receiver tests
+                   server offline suite, diagnostics receiver tests
   --android        Gradle debug unit tests, debug APK assembly, and debug lint
   --release-check  ABI/diagnostics build contract tests, release runtime inventory,
                    release APK build/lint, and exact runtime notice verification
@@ -78,9 +78,6 @@ def build_steps(
                 (py, "-m", "unittest", "discover", "-s", "tools/lan_release", "-p", "test_*.py"),
             ),
             CheckStep("release-local-syntax", ("bash", "-n", "tools/lan_release/release_local.sh")),
-            CheckStep("gecko-audio-observer", ("node", "tools/test_gecko_audio_observer.cjs")),
-            CheckStep("gecko-frame-observer", ("node", "tools/test_gecko_frame_observer.cjs")),
-            CheckStep("gecko-startup-resource", ("node", "tools/test_gecko_startup_resource.cjs")),
         ])
         if not args.skip_server_offline:
             steps.append(CheckStep("server-offline", (py, "server/tests/run_offline.py")))

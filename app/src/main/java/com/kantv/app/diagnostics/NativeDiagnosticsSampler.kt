@@ -86,7 +86,7 @@ class NativeDiagnosticsSampler(
     private var lastUserVisibleState = ""
     private var lastUserVisibleStateAtMs = 0L
     private val nativeDiagnosticRecorder by lazy {
-        OfficialWebDiagnosticsRecorder(appContext) {
+        DiagnosticsRecorder(appContext) {
             DiagnosticUploadConfig.schedule(appContext)
         }
     }
@@ -303,7 +303,7 @@ class NativeDiagnosticsSampler(
         val timing = snapshot.audioTiming
         val progress = snapshot.videoProgressCount
         val presented = presentedFramesForDiagnostics(timing)
-        nativeDiagnosticRecorder.sample(OfficialWebDiagnosticSample(
+        nativeDiagnosticRecorder.sample(DiagnosticSample(
             sessionId = snapshot.sessionId,
             elapsedMs = now,
             values = NativeDiagnosticMapper.fromSnapshot(snapshot).copy(

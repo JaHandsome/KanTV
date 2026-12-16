@@ -1,6 +1,7 @@
 package com.kantv.app.playback
 
 import com.kantv.app.CatalogSourceSelectionResult
+import com.kantv.app.catalog.FakeSharedPreferences
 import com.kantv.app.selectCatalogSource
 import com.kantv.app.ui.ManualSourceSelection
 import org.junit.Assert.assertEquals
@@ -10,6 +11,72 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    @Test fun firstFrameAndFrozenVideoNeverPromoteButStableMovingPicturesDo() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        var now = 0L
+        val store = LocalRouteHealthStore(FakeSharedPreferences()) { now }
+        val requests = listOf(request("tv"), request("tv", "second"))
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { now }, onStateChanged = {}, onFirstFrame = {},
+            onPlaybackStable = store::recordStable,
+        )
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        assertEquals(requests, store.order(requests))
+        now = 60_000L
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests, store.order(requests))
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000))
+        now += 60_000L
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests, store.order(requests))
+        coordinator.selectManualSource(requests.last())
+        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        repeat(60) {
+            now += 1_000L
+            engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, now * 1_000))
+        }
+        scheduler.runNextWithDelay(60_000L)
+        assertEquals(requests.reversed(), store.order(requests))
+        coordinator.selectManualSource(requests.first())
+        assertEquals(requests.first(), engine.playedRequests.last())
+    }
+
+    @Test fun attemptFailureIncludesAutomaticSwitchTerminalAndCooldownButNeverManualOrInPlaceRetry() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val attempts = mutableListOf<PlaybackRequest>()
+        val feedback = mutableListOf<PlaybackRequest>()
+        val first = request("tv")
+        val last = request("tv", "second")
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, diagnostics = PlaybackDiagnostics(),
+            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
+            onSourceAttemptFailed = { source, _ -> attempts += source },
+            onNativeSourceFailed = { source, _ -> feedback += source },
+        )
+        coordinator.select(listOf(first, last))
+        assertTrue(coordinator.switchToNextSource())
+        assertTrue(attempts.isEmpty())
+        coordinator.select(listOf(first, last))
+        repeat(2) { engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403)) }
+        assertEquals(listOf(first, last), attempts)
+        assertEquals(listOf(first), feedback)
+        coordinator.selectManualSource(first)
+        repeat(2) {
+            engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 503))
+            scheduler.runNext()
+        }
+        assertEquals(2, attempts.size)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 503))
+        assertEquals(listOf(first, last, first), attempts)
+        assertEquals(listOf(first), feedback)
+    }
+
     @Test fun midPlaybackFailureIsSettledBeforeStartingTheNextSource() {
         val engine = FakeEngine()
         val first = request("one").copy(hubUrlKey = "a".repeat(40), hubRoute = "hls-ts")
@@ -53,29 +120,24 @@ class PlaybackCoordinatorTest {
         assertTrue(failures.isEmpty())
     }
 
-    @Test fun exhaustedRebufferBudgetSettlesEachSourceBeforeSwitchAndWebFallback() {
+    @Test fun exhaustedRebufferBudgetSwitchesThenEntersNativeCooldown() {
         val engine = FakeEngine()
         val first = request("one")
         val second = request("one", "backup")
-        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
         val failed = mutableListOf<PlaybackRequest>()
         var now = 0L
-        var launches = 0
+        val states = mutableListOf<PlaybackUiState>()
         val coordinator = PlaybackCoordinator(
             engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
             policy = RecoveryPolicy(maxAutomaticReopens = 0),
-            elapsedRealtimeMs = { now }, onStateChanged = {}, onFirstFrame = {},
+            elapsedRealtimeMs = { now }, onStateChanged = states::add, onFirstFrame = {},
             onNativeSourceFailed = { source, kind ->
                 assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, kind)
                 failed += source
             },
             onActiveSourceChanged = { assertEquals(listOf(first), failed) },
-            onOfficialWeb = { _, _ ->
-                assertEquals(listOf(first, second), failed)
-                launches++
-            },
         )
-        coordinator.select(listOf(first, second, page))
+        coordinator.select(listOf(first, second))
         repeat(2) {
             engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
             now += 20_000L
@@ -84,7 +146,8 @@ class PlaybackCoordinatorTest {
             engine.emit(PlaybackEvent.Ready(engine.lastSession))
         }
         assertEquals(listOf(first, second), engine.playedRequests)
-        assertEquals(1, launches)
+        assertEquals(listOf(first), failed)
+        assertEquals(PlaybackUiState.Failed("one", PlaybackErrorKind.TEMPORARY_NETWORK, 30_000L), states.last())
     }
 
     @Test fun manualSourceSelectionResolvesByIdentityAndReportsMissingRouteInsteadOfFallingBack() {
@@ -98,19 +161,19 @@ class PlaybackCoordinatorTest {
 
         // Null manual source selects the full catalog lineup
         val auto = select(null) as CatalogSourceSelectionResult.Selected
-        assertEquals(requests, (auto.session.route as PlaybackRoute.Native).requests)
+        assertEquals(requests, auto.session.route.requests)
         assertEquals(requests, auto.attemptedRequests)
 
         // Selecting second survives list reordering (index changed from 1 to 0)
         val pickedSecond = ManualSourceSelection.from(second)
         val reordered = select(pickedSecond, listOf(second, first)) as CatalogSourceSelectionResult.Selected
-        assertEquals(listOf(second), (reordered.session.route as PlaybackRoute.Native).requests)
+        assertEquals(listOf(second), reordered.session.route.requests)
         assertEquals(listOf(second), reordered.attemptedRequests)
 
         // Signed token rotation resolves by stable hubUrlKey
         val rotatedFirst = first.copy(uri = "https://example.invalid/1.m3u8?sig=fresh")
         val rotated = select(ManualSourceSelection.from(first), listOf(second, rotatedFirst)) as CatalogSourceSelectionResult.Selected
-        assertEquals(listOf(rotatedFirst), (rotated.session.route as PlaybackRoute.Native).requests)
+        assertEquals(listOf(rotatedFirst), rotated.session.route.requests)
 
         // Missing route returns ManualSourceUnavailable without starting another route
         val playedBeforeMissing = engine.playedRequests.size
@@ -120,31 +183,8 @@ class PlaybackCoordinatorTest {
         )
         assertEquals(playedBeforeMissing, engine.playedRequests.size)
 
-        // Auto selection on official web & empty list still works as expected
-        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        assertTrue((select(null, listOf(page)) as CatalogSourceSelectionResult.Selected).session.route is PlaybackRoute.OfficialWeb)
-        assertTrue((select(null, emptyList()) as CatalogSourceSelectionResult.Selected).session.route is PlaybackRoute.Blocked)
-    }
-
-    @Test fun refreshingOnlyTheOfficialFallbackKeepsNativePlaybackAndUsesTheNewPage() {
-        val engine = FakeEngine()
-        val launches = mutableListOf<PlaybackRoute.OfficialWeb>()
-        val coordinator = PlaybackCoordinator(
-            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
-            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
-            onOfficialWeb = { _, route -> launches += route },
-        )
-        val native = request("one")
-        val old = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        val fresh = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv2")
-        coordinator.select(listOf(native, old))
-        val session = engine.lastSession
-        assertTrue(coordinator.updateCandidates(listOf(native, fresh)))
-        assertFalse(coordinator.updateCandidates(listOf(native, fresh)))
-        assertEquals(listOf(native), engine.playedRequests)
-        assertTrue(coordinator.acceptsNativeDiagnostics(session))
-        engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.AUTHORIZATION, 403))
-        assertEquals(PlaybackRouteClassifier.classify(listOf(fresh)), launches.single())
+        assertEquals(CatalogSourceSelectionResult.NoSources, select(null, emptyList()))
+        assertEquals(playedBeforeMissing, engine.playedRequests.size)
     }
 
     @Test fun onlyCurrentUnstartedSelectionCanBeResumed() {
@@ -164,7 +204,7 @@ class PlaybackCoordinatorTest {
         assertTrue(engine.playedRequests.isEmpty())
 
         val started = coordinator.selectRequests(current, listOf(request("one")))
-        assertTrue(started?.route is PlaybackRoute.Native)
+        assertEquals("one", started?.route?.channelId)
         assertFalse(coordinator.isSelectionPending(current))
         assertFalse(coordinator.isSelectionPending(requireNotNull(coordinator.currentSelectionToken())))
         assertNull(coordinator.selectRequests(current, listOf(request("one"))))
@@ -195,63 +235,21 @@ class PlaybackCoordinatorTest {
         val primary = request("one")
         val backup = request("one", "backup")
         val session = coordinator.selectRequests(current, listOf(primary, backup))!!
-        assertEquals(primary, (session.route as PlaybackRoute.Native).requests.first())
+        assertEquals(primary, session.route.requests.first())
         assertNull(coordinator.selectRequests(old, listOf(request("old"))))
         assertTrue(switches.isEmpty())
         assertTrue(coordinator.switchToNextSource())
         assertEquals(listOf(backup), switches)
     }
 
-    @Test fun hubFallbackTakesPrecedenceOverTheRouteOfficialPage() {
-        val engine = FakeEngine()
-        val hub = PlaybackRoute.OfficialWeb(
-            "one", requireNotNull(SupportedWebLivePage.from("https://www.yangshipin.cn/tv/home#kantv-cctv2")),
-        )
-        val launches = mutableListOf<PlaybackRoute.OfficialWeb>()
-        val coordinator = PlaybackCoordinator(
-            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
-            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
-            hubFallbackRoute = { id -> assertEquals("one", id); hub },
-            onOfficialWeb = { _, route -> launches += route },
-        )
-        coordinator.select(listOf(request("one"), PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")))
-        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-        assertEquals(listOf(hub), launches)
-    }
-
-    @Test fun manualNativePickDoesNotInheritThePreviousStandaloneFallback() {
+    @Test fun manualNativePickDoesNotInheritThePreviousBackup() {
         val engine = FakeEngine()
         val states = mutableListOf<PlaybackUiState>()
         val coordinator = coordinator(engine, FakeScheduler(), states)
-        coordinator.select(listOf(request("one"), PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")))
+        coordinator.select(listOf(request("one"), request("one", "backup")))
         coordinator.selectManualSource(request("one", "manual"))
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
         assertEquals(PlaybackUiState.Failed("one", PlaybackErrorKind.AUTHORIZATION), states.last())
-    }
-
-    @Test
-    fun nativeExhaustionOpensStandaloneOfficialPageEvenAfterCandidateRefresh() {
-        val engine = FakeEngine()
-        val launches = mutableListOf<RouteSession>()
-        val coordinator = PlaybackCoordinator(
-            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
-            elapsedRealtimeMs = { 0L }, onStateChanged = {}, onFirstFrame = {},
-            onOfficialWeb = { session, _ -> launches += session },
-        )
-        val first = request("one")
-        val second = request("one", "backup")
-        val page = PlaybackRequest("one", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        coordinator.select(listOf(first, second, page))
-        coordinator.updateCandidates(listOf(first, second, page))
-        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-        assertTrue(launches.isEmpty())
-        assertEquals(listOf(first, second), engine.playedRequests)
-        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-
-        assertEquals(listOf(first, second), engine.playedRequests)
-        val web = launches.single()
-        assertEquals(PlaybackRouteClassifier.classify(listOf(page)), web.route)
-        assertTrue(coordinator.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
     }
 
     @Test

@@ -7,6 +7,7 @@
         <item name="android:navigationBarColor">@color/tv_black</item>
         <item name="android:statusBarColor">@color/tv_black</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="colorPrimary">@color/tv_blue</item>
+        <item name="colorPrimary">@color/tv_accent</item>
+        <item name="colorAccent">@color/tv_accent</item>
     </style>
 </resources>

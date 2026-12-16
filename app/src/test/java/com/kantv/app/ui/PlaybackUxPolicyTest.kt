@@ -1,17 +1,12 @@
 package com.kantv.app.ui
 
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.epg.EpgChannelRef
-import com.kantv.app.epg.EpgChannelSchedule
-import com.kantv.app.epg.EpgProgramme
 import com.kantv.app.playback.DrmRequest
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackRequest
-import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.RouteSourceKind
-import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -81,7 +76,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -91,18 +85,16 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Loading("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
-        // Explicit source switch, failed/idle state, closed web player, or different channel must start/restart.
+        // Explicit source switch, failed/idle state, or different channel must start/restart.
         assertFalse(
             PlaybackUxPolicy.shouldDismissInsteadOfRestart(
                 requestedChannelId = "c1",
                 hasManualSource = true,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -112,17 +104,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Failed("c1", PlaybackErrorKind.OFFLINE),
-                webPlayerClosed = false,
-                hasActiveSession = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = true,
                 hasActiveSession = true,
             ),
         )
@@ -132,7 +113,6 @@ class PlaybackUxPolicyTest {
                 hasManualSource = false,
                 activeChannelId = "c1",
                 playbackState = PlaybackUiState.Ready("c1"),
-                webPlayerClosed = false,
                 hasActiveSession = true,
             ),
         )
@@ -209,7 +189,7 @@ class PlaybackUxPolicyTest {
     }
 
     @Test fun resumePostStopRecoversInterruptedFallbackOrFailureStatusCleanly() {
-        // Interrupted during onBlocked fallback delay (currentPlaybackState == Idle)
+        // Interrupted during empty-source fallback delay (currentPlaybackState == Idle)
         assertEquals(
             PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
             PlaybackUxPolicy.decideResumePostStopAction(
@@ -318,14 +298,9 @@ class PlaybackUxPolicyTest {
             hadRecovery = false,
         )
         assertEquals(PlaybackUxPolicy.NativeStatusDisplay.Hidden, cleanReady)
-
-        assertEquals(
-            "这个频道暂时无法播放",
-            PlaybackUxPolicy.sanitizeBlockedMessage(PlaybackRouteClassifier.EMPTY_ROUTE_MESSAGE),
-        )
     }
 
-    // ---- Rapid-zap debouncer + 2.5s fullscreen channel/EPG OSD ----
+    // ---- Rapid-zap debouncer + 2.5s fullscreen channel OSD ----
 
     @Test fun zapDebouncerAccumulatesRapidPressesAndWrapsCleanly() {
         assertEquals(250L, PlaybackUxPolicy.ZAP_DEBOUNCE_MS)
@@ -341,26 +316,10 @@ class PlaybackUxPolicyTest {
         assertNull(debouncer.consumePending(ids) { it })
     }
 
-    @Test fun channelOsdShowsFavoriteAndLiveOrUpcomingProgrammeAndHidesMissingEpg() {
-        val schedule = EpgChannelSchedule(
-            EpgChannelRef("c1", null, "CCTV-1"),
-            "c1",
-            listOf(
-                EpgProgramme("1", 100L, 200L, "新闻联播"),
-                EpgProgramme("2", 300L, 400L, "焦点访谈"),
-            ),
-        )
-        val live = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = true, schedule = schedule, nowMs = 150L)
-        assertEquals("★ CCTV-1", live.title)
-        assertEquals("正在播：新闻联播", live.subtitle)
-
-        val upcoming = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = false, schedule = schedule, nowMs = 250L)
-        assertEquals("CCTV-1", upcoming.title)
-        assertEquals("接下来：焦点访谈", upcoming.subtitle)
-
-        val noEpg = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = false, schedule = null, nowMs = 150L)
-        assertEquals("CCTV-1", noEpg.title)
-        assertNull(noEpg.subtitle)
+    @Test fun channelOsdOnlyShowsASingleLineWithOptionalStar() {
+        assertEquals("★ CCTV-1", PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = true))
+        assertEquals("CCTV-1 综合", PlaybackUxPolicy.channelOsdContent("CCTV-1\n综合", isFavorite = false))
+        assertEquals("当前频道", PlaybackUxPolicy.channelOsdContent(" ", isFavorite = false))
     }
 
     // ---- Finding 1: Preserve pending terminal fallback across temporary overlays ----
@@ -378,7 +337,7 @@ class PlaybackUxPolicyTest {
                 state = terminalFailed,
             ),
         )
-        // Overlay opened during 1.2s onBlocked delay (state == Idle) -> returning to fullscreen resumes fallback
+        // Overlay opened during 1.2s empty-source delay (state == Idle) -> returning to fullscreen resumes fallback
         assertEquals(
             PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
             PlaybackUxPolicy.decideFullscreenReturnAction(
@@ -426,44 +385,27 @@ class PlaybackUxPolicyTest {
     // ---- Finding 2: Refuse self-fallback by channel ID or equivalent identity ----
 
     @Test fun fallbackResolutionRefusesSelfIdAndEquivalentChannelIdentity() {
-        val officialCctv1 = ChannelEntity("official:cctv1", 0, "CCTV1", "CCTV-1 综合", "央视", null, "", "cctv-1")
+        val localCctv1 = ChannelEntity("local:cctv1", 0, "CCTV1", "CCTV-1 综合", "央视", null, "", "cctv-1")
         val hubCctv1 = ChannelEntity("hub:cctv1", 1, "CCTV1", "CCTV-1", "央视", null, "", "cctv-1")
         val cctv2 = ChannelEntity("hub:cctv2", 2, "CCTV2", "CCTV-2 财经", "央视", null, "", "cctv-2")
-        val catalog = listOf(officialCctv1, hubCctv1, cctv2)
+        val catalog = listOf(localCctv1, hubCctv1, cctv2)
 
         // Distinct channel is allowed
         assertEquals(
-            "hub:cctv2",
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "hub:cctv2", catalog),
-        )
-        assertEquals(
             cctv2,
-            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv2", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv2", "local:cctv1", localCctv1, catalog),
         )
         // Exact same ID is refused
         assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "official:cctv1", catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveFallbackChannel("official:cctv1", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("local:cctv1", "local:cctv1", localCctv1, catalog),
         )
         // Different row ID representing the same canonical channel identity is refused
         assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "hub:cctv1", catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv1", "official:cctv1", officialCctv1, catalog),
+            PlaybackUxPolicy.resolveFallbackChannel("hub:cctv1", "local:cctv1", localCctv1, catalog),
         )
         assertEquals(
             PlaybackUxPolicy.TerminalFallback.OpenBrowse,
-            PlaybackUxPolicy.decideTerminalFallback("official:cctv1", officialCctv1, "hub:cctv1", catalog),
-        )
-        // Consumed (null) or missing previous channel returns null / OpenBrowse
-        assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, null, catalog),
-        )
-        assertNull(
-            PlaybackUxPolicy.resolveOfficialWebFallbackTarget("official:cctv1", officialCctv1, "deleted", catalog),
+            PlaybackUxPolicy.decideTerminalFallback("local:cctv1", localCctv1, "hub:cctv1", catalog),
         )
     }
 
@@ -542,7 +484,6 @@ class PlaybackUxPolicyTest {
         val hubA = PlaybackRequest("c1", "https://secret.example/a?token=old", hubRoute = "hls-ts", hubUrlKey = "key-a")
         val hubB = PlaybackRequest("c1", "https://secret.example/b?token=1", hubRoute = "flv", hubUrlKey = "key-b")
         val custom = PlaybackRequest("c1", "https://custom.example/stream.m3u8", routeSourceKind = RouteSourceKind.M3U)
-        val official = PlaybackRequest("c1", "https://www.yangshipin.cn/tv/home#kantv-cctv1")
 
         val pickedB = ManualSourceSelection.from(hubB)
         // Must never carry raw URLs or tokens in the identity object
@@ -558,13 +499,6 @@ class PlaybackUxPolicyTest {
         val rotatedA = hubA.copy(uri = "https://secret.example/a?token=fresh")
         assertEquals(rotatedA, pickedA.resolveIn(listOf(hubB, rotatedA)))
 
-        // Official web route resolves even across equivalent canonical/raw forms
-        val pickedOfficial = ManualSourceSelection.from(official)
-        val canonicalOfficialUrl = requireNotNull(SupportedWebLivePage.from(official.uri)).url
-        assertTrue(official.uri != canonicalOfficialUrl)
-        val canonicalOfficial = PlaybackRequest("c1", canonicalOfficialUrl)
-        assertEquals(canonicalOfficial, pickedOfficial.resolveIn(listOf(hubA, canonicalOfficial)))
-
         // Custom M3U source resolves by URI hash + kind
         val pickedCustom = ManualSourceSelection.from(custom)
         assertEquals(custom, pickedCustom.resolveIn(listOf(hubA, custom)))
@@ -573,9 +507,24 @@ class PlaybackUxPolicyTest {
         assertNull(pickedB.resolveIn(listOf(hubA, custom)))
     }
 
-    // ---- Finding 5: Background catalog updates must not hijack Search/Settings when activeChannelId == null ----
+    @Test fun firstCatalogEmissionLeavesManagementAloneAndRefreshesAnAlreadyOpenStrip() {
+        fun firstEmission(inStrip: Boolean) = PlaybackUxPolicy.decideCatalogUpdateAction(
+            bootstrapped = false,
+            initialRestoreCompleted = false,
+            hasChannels = true,
+            importing = false,
+            catalogPrepared = true,
+            hasDevPlaylistUrl = false,
+            screenIsFullscreen = false,
+            screenIsChannels = inStrip,
+        )
+        assertEquals(PlaybackUxPolicy.CatalogUpdateAction.NONE, firstEmission(false))
+        assertEquals(PlaybackUxPolicy.CatalogUpdateAction.UPDATE_CHANNELS, firstEmission(true))
+    }
 
-    @Test fun backgroundCatalogUpdatesNeverKickUserOutOfSearchOrSettingsAfterInitialRestore() {
+    // ---- Finding 5: Background catalog updates must not hijack Settings when activeChannelId == null ----
+
+    @Test fun backgroundCatalogUpdatesNeverKickUserOutOfSettingsAfterInitialRestore() {
         // First emission with channels -> initial restore runs once
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.INITIAL_RESTORE,
@@ -587,11 +536,10 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // First install: user has activeChannelId == null and opened Search -> Hub sync emits channels -> NONE!
+        // First install: user has activeChannelId == null and opened Settings -> Hub sync emits channels -> NONE!
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.NONE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
@@ -602,7 +550,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
@@ -617,7 +564,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = false,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
@@ -631,11 +577,10 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // If user already opened Search/Settings before delayed startup finished -> do NOT hijack!
+        // If user already opened Settings before delayed startup finished -> do NOT hijack!
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.NONE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
@@ -646,22 +591,19 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // Groups and Channels screens update in place after initial restore
         assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.UPDATE_GROUPS,
+            PlaybackUxPolicy.CatalogUpdateAction.SHOW_EMPTY_BROWSE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = true,
-                hasChannels = true,
+                bootstrapped = false,
+                initialRestoreCompleted = false,
+                hasChannels = false,
                 importing = false,
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
-                screenIsFullscreen = false,
-                screenIsGroups = true,
+                screenIsFullscreen = true,
                 screenIsChannels = false,
             ),
         )
@@ -675,7 +617,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = true,
             ),
         )

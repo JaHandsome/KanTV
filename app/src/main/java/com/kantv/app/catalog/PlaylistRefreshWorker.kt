@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.core.content.edit
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.kantv.app.diagnostics.HubFeedbackQueues
 import com.kantv.app.diagnostics.HubFeedbackUploadWorker
+import com.kantv.app.playback.LocalRouteHealthStore
 import com.kantv.app.playback.PlaybackActivityFlag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +79,14 @@ internal object HubWiring {
     @Volatile
     private var sharedRouteRegistry: HubRouteRegistry? = null
 
+    @Volatile
+    private var sharedRouteHealth: LocalRouteHealthStore? = null
+
+    fun localRouteHealth(context: Context): LocalRouteHealthStore =
+        sharedRouteHealth ?: synchronized(this) {
+            sharedRouteHealth ?: LocalRouteHealthStore(context.applicationContext).also { sharedRouteHealth = it }
+        }
+
     fun secretBox(context: Context): SecretBox =
         sharedSecretBox ?: synchronized(this) {
             sharedSecretBox ?: SecretBox(context.applicationContext).also { sharedSecretBox = it }
@@ -87,6 +98,7 @@ internal object HubWiring {
         aliasTableProvider = { ChannelAliasStore.of(context.applicationContext).current() },
         hubRoutes = routeRegistry(context),
         preferences = AppPreferences(context.applicationContext),
+        localRouteHealth = localRouteHealth(context),
     )
 
     fun store(context: Context): HubSubscriptionStore =
@@ -106,15 +118,69 @@ internal object HubWiring {
     fun isHubConfigured(context: Context): Boolean =
         HubEndpointPolicy.validEndpoint(HubConfig.read(context.applicationContext).endpoint)
 
-    fun coordinator(
+    private fun pairing(context: Context, repository: CatalogRepository) = HubPairingService(
+        config = HubConfig.of(context),
+        store = store(context),
+        registry = routeRegistry(context),
+        aliases = ChannelAliasStore.of(context),
+        client = { HubSubscriptionClient(it, com.kantv.app.diagnostics.HubFeedbackIdentity.of(context)) },
+        sink = repository,
+    )
+
+    suspend fun connectAndSync(
+        context: Context,
+        rawEndpoint: String,
+        tokenUpdate: HubTokenUpdate,
+        repository: CatalogRepository,
+    ): HubPairingResult {
+        val result = pairing(context.applicationContext, repository).connectAndSync(rawEndpoint, tokenUpdate)
+        if (result is HubPairingResult.Connected) {
+            PlaylistRefreshScheduler.ensureScheduled(context)
+            if (result.hasStoredToken) HubFeedbackUploadWorker.schedule(context)
+        }
+        return result
+    }
+
+    suspend fun clearFeedbackToken(context: Context) = withContext(Dispatchers.IO) {
+        store(context).mutate {
+            val config = HubConfig.of(context)
+            val endpoint = config.read().endpoint
+            if (endpoint.isEmpty()) return@mutate
+            val queues = HubFeedbackQueues.get(context, endpoint)
+            withContext(NonCancellable) {
+                config.clearFeedbackToken()
+                // 上传完成时会按批次移除队首，清空前须取得同一消费权。
+                while (!queues.results.uploading.compareAndSet(false, true)) delay(50)
+                try {
+                    queues.results.clear()
+                    queues.notices.clear()
+                } finally {
+                    queues.results.uploading.set(false)
+                }
+            }
+        }
+    }
+
+    suspend fun disconnect(context: Context, repository: CatalogRepository): Set<String> {
+        val removed = pairing(context.applicationContext, repository).disconnect(
+            repository::removeHubSubscriptionSources, AppPreferences(context)::removeChannels,
+        )
+        PlaylistRefreshScheduler.ensureScheduled(context)
+        return removed
+    }
+
+    suspend fun coordinator(
         context: Context,
         repository: CatalogRepository = repository(context),
     ): HubSubscriptionCoordinator? {
         val appContext = context.applicationContext
-        val configuration = HubConfig.read(appContext)
+        val store = store(appContext)
+        // 原子读取端点和缓存代次，不能在换址清缓存与保存新配置之间构造旧客户端。
+        val (configuration, generation) = store.mutate { HubConfig.read(appContext) to store.generation }
         if (!HubEndpointPolicy.validEndpoint(configuration.endpoint)) return null
         return HubSubscriptionCoordinator(
-            store = store(appContext),
+            store = store,
+            generation = generation,
             client = HubSubscriptionClient(
                 endpoint = configuration.endpoint,
                 identity = com.kantv.app.diagnostics.HubFeedbackIdentity.of(appContext),

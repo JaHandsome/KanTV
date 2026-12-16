@@ -10,6 +10,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.kantv.app.BuildConfig
 import com.kantv.app.catalog.FeedbackEngine
 import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.FeedbackOutcome
@@ -19,6 +20,7 @@ import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubNotice
 import com.kantv.app.catalog.HubSubscriptionStatus
 import com.kantv.app.catalog.stringOrNull
+import com.kantv.app.util.Hashing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -187,6 +189,9 @@ private class FeedbackBuffer<T>(
 
     @Synchronized
     fun size() = items.size
+
+    @Synchronized
+    fun clear() = acknowledge(head + items.size)
 }
 
 /**
@@ -207,6 +212,7 @@ class FeedbackNoticeQueue(
     fun pending(limit: Int = Int.MAX_VALUE): List<HubNotice> = buffer.batch(limit).items
     fun enqueue(notice: HubNotice) = buffer.enqueue(notice, unique = true)
     fun size(): Int = buffer.size()
+    internal fun clear() = buffer.clear()
 
     internal fun batch() = buffer.batch(FeedbackThrottlePolicy.BATCH_MAX_NOTICES)
     internal fun acknowledge(batch: FeedbackBatch<HubNotice>) = buffer.acknowledge(batch.end)
@@ -259,6 +265,7 @@ class PlaybackFeedbackQueue(
     fun enqueue(result: PlaybackFeedbackResult) = buffer.enqueue(result)
     fun hasPendingFailure(): Boolean = buffer.any { it.outcome == FeedbackOutcome.FAIL }
     fun size(): Int = buffer.size()
+    internal fun clear() = buffer.clear()
 
     internal fun batch() = buffer.batch(FeedbackThrottlePolicy.BATCH_MAX_RESULTS)
     internal fun acknowledge(batch: FeedbackBatch<PlaybackFeedbackResult>) = buffer.acknowledge(batch.end)
@@ -280,15 +287,24 @@ internal class HubFeedbackQueues(private val prefs: SharedPreferences) {
 
     companion object {
         private const val LAST_FLUSH = "last_flush_at_ms"
-        @Volatile private var instance: HubFeedbackQueues? = null
+        private val queues = mutableMapOf<String, HubFeedbackQueues>()
 
         fun configured(token: String, open: () -> HubFeedbackQueues): HubFeedbackQueues? =
             if (HubEndpointPolicy.validToken(token)) open() else null
 
-        fun get(context: Context): HubFeedbackQueues = instance ?: synchronized(this) {
-            instance ?: HubFeedbackQueues(
-                context.applicationContext.getSharedPreferences("hub_feedback", Context.MODE_PRIVATE),
-            ).also { instance = it }
+        // 旧家庭包继续使用原队列。手动配对的不同地址不能互相收到播放记录或协议通知。
+        internal fun preferencesName(endpoint: String, bundled: String = BuildConfig.HUB_DEFAULT_ENDPOINT): String {
+            val base = endpoint.trimEnd('/')
+            if (base.isNotEmpty() && base == bundled.trimEnd('/')) return "hub_feedback"
+            return "hub_feedback_" + Hashing.sha256Hex(base.toByteArray(Charsets.UTF_8))
+        }
+
+        @Synchronized
+        fun get(context: Context, endpoint: String = HubConfig.read(context).endpoint): HubFeedbackQueues {
+            val name = preferencesName(endpoint)
+            return queues.getOrPut(name) {
+                HubFeedbackQueues(context.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE))
+            }
         }
     }
 }
@@ -405,7 +421,7 @@ sealed interface FeedbackFlushOutcome {
  * 契约 §4 的回流上报。
  *
  * - 只上报 `url_key`，绝不上报原始 URL / 请求头 / 凭据。
- * - token 来自构建期注入（`BuildConfig.HUB_DEFAULT_TOKEN`），不硬编码、不落仓库。
+ * - token 来自当前端点的 HubConfig，不硬编码、不落仓库。
  * - 失败立即上报；成功延迟聚合批量上报（[FeedbackThrottlePolicy]）。
  * - 本类不做线程调度：调用方（WorkManager Worker）负责「不占前台、不打断播放」。
  */
@@ -550,7 +566,7 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val configuration = HubConfig.read(applicationContext)
         val queues = HubFeedbackQueues.configured(configuration.feedbackToken) {
-            HubFeedbackQueues.get(applicationContext)
+            HubFeedbackQueues.get(applicationContext, configuration.endpoint)
         } ?: return@withContext Result.success()
         val uploader = PlaybackFeedbackUploader(
             endpoint = configuration.endpoint,
@@ -606,13 +622,16 @@ class HubFeedbackUploadWorker(context: Context, params: WorkerParameters) : Coro
             enqueue(context) { notices.enqueue(notice) }
         }
 
-        fun reportResult(context: Context, result: PlaybackFeedbackResult) {
-            enqueue(context) { results.enqueue(result) }
+        fun reportResult(context: Context, result: PlaybackFeedbackResult, endpoint: String) {
+            enqueue(context, endpoint) { results.enqueue(result) }
         }
 
-        private fun enqueue(context: Context, append: HubFeedbackQueues.() -> Unit) {
-            val queues = HubFeedbackQueues.configured(HubConfig.read(context).feedbackToken) {
-                HubFeedbackQueues.get(context)
+        private fun enqueue(context: Context, endpoint: String? = null, append: HubFeedbackQueues.() -> Unit) {
+            val configuration = HubConfig.read(context)
+            // 换址后旧会话不能使用新服务的密钥或队列。
+            if (endpoint != null && endpoint != configuration.endpoint) return
+            val queues = HubFeedbackQueues.configured(configuration.feedbackToken) {
+                HubFeedbackQueues.get(context, configuration.endpoint)
             } ?: return
             queues.append()
             scheduleConfigured(context)

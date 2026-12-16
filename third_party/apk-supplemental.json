@@ -1,18 +1,6 @@
 {
   "files": [
     {
-      "file": "Mozilla-MPL-2.0.txt",
-      "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
-      "source": "https://www.mozilla.org/media/MPL/2.0/index.txt",
-      "note": "Official MPL text; full Gecko embedded third-party page preserved separately"
-    },
-    {
-      "file": "Android-SDK-License.txt",
-      "sha256": "1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16",
-      "source": "https://dl.google.com/android/repository/repository2-3.xml",
-      "note": "Exact license element id android-sdk-license; declared by the four Play services POMs"
-    },
-    {
       "file": "AndroidX-Media3-Apache-2.0.txt",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
@@ -32,7 +20,7 @@
     },
     {
       "file": "README.txt",
-      "sha256": "8a44427a99b62828472c7314486badddc8e59086a85b29cd4a1461c704dc53cc",
+      "sha256": "42d8217fb705a83c6d71c697ab25b30b9a3c3dc4a843be2fff395ab829eca00f",
       "source": "tools/apk_distribution/README.md",
       "note": "Runtime source/rights and component notice index"
     }

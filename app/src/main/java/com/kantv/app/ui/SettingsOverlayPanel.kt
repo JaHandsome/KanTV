@@ -2,9 +2,14 @@ package com.kantv.app.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Typeface
+import android.graphics.drawable.StateListDrawable
+import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -14,15 +19,16 @@ import android.widget.TextView
 import androidx.core.view.setPadding
 import com.kantv.app.BuildConfig
 import com.kantv.app.R
-import com.kantv.app.catalog.HubConfig
+import com.kantv.app.catalog.HubConfigSource
+import com.kantv.app.catalog.HubEndpointError
 import com.kantv.app.catalog.HubEndpointPolicy
+import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
 import com.kantv.app.catalog.HubSubscriptionStatus
-import com.kantv.app.catalog.OfficialWebsiteCatalog
+import com.kantv.app.catalog.HubTokenUpdate
 import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
 import com.kantv.app.diagnostics.DiagnosticSettingsActivity
-import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.update.LanUpdateStatusStore
 
 class SettingsOverlayPanel(
@@ -31,24 +37,24 @@ class SettingsOverlayPanel(
     private val ui: ScreenUi,
     private val host: Host,
 ) {
-    enum class Page { MENU, SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED, OFFICIAL_SITES, OFFICIAL_CHANNELS }
+    enum class Page { SETTINGS, SUBSCRIPTIONS, HUB, UPDATE, ADVANCED }
 
     interface Host {
-        val hasActiveChannel: Boolean
-        val importing: Boolean
         val defaultPlaylistMode: String?
         val channelCount: Int
         val isHubConfigured: Boolean
+        val hubEndpoint: String
+        val hubHasStoredToken: Boolean
+        val hubConfigSource: HubConfigSource
+        fun connectHub(rawEndpoint: String, tokenUpdate: HubTokenUpdate, onStatus: (String) -> Unit)
+        fun clearHubToken(onStatus: (String) -> Unit)
+        fun disconnectHub(onStatus: (String) -> Unit)
         val hubLastSuccessAtMs: Long
         val hubStatus: String
         fun open(page: Page)
-        fun resumeTelevision()
-        fun showCurrentChannelList()
-        fun showSearch()
         fun showStatus(text: String)
         fun importFromUrl(url: String)
         fun chooseFile()
-        fun addOfficialChannels(pages: List<SupportedWebLivePage>)
         fun installUpdate(onProgress: (String) -> Unit)
         fun checkForUpdate(onChecked: () -> Unit = {})
         fun refreshChannelList(onStatus: (String) -> Unit)
@@ -76,32 +82,21 @@ class SettingsOverlayPanel(
         )
     }
 
+    private var hubAddressField: EditText? = null
+
     fun onHidden() {
+        hubAddressField = null
         subscriptionSummary = null
         settingsUpdateButton = null
         updateStatusView = null
         updateActionButton = null
     }
 
-    fun showMenu() {
-        host.open(Page.MENU)
-        val panel = ui.pagePanel(Gravity.CENTER_HORIZONTAL)
-        panel.addView(ui.title(activity.getString(R.string.app_name)))
-        panel.addView(ui.tvButton("继续看电视") { host.resumeTelevision() })
-        panel.addView(ui.tvButton("频道与节目表") { host.showCurrentChannelList() })
-        panel.addView(ui.tvButton("搜索频道") { host.showSearch() })
-        panel.addView(ui.tvButton("设置") { showSettings() })
-        panel.addView(ui.tvButton("退出看电视") { activity.finish() })
-        root.addView(panel, match())
-        panel.post { panel.getChildAt(if (!host.hasActiveChannel) 2 else 1)?.requestFocus() }
-    }
-
-    /** 面向家庭观众的极简设置首页：仅保留 3 个核心入口（频道列表 / 软件更新 / 高级管理）。 */
     fun showSettings(message: String? = null) {
         host.open(Page.SETTINGS)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("设置"))
-        panel.addView(ui.body(message ?: "频道与软件更新会自动保持最新，日常观看无需手动设置。"))
+        panel.addView(ui.pageTitle("管理"))
+        message?.let { panel.addView(ui.body(it)) }
         val channelListButton = ui.tvButton(channelListButtonLabel(host.channelCount)) { showChannelList() }
         val updateButton = ui.tvButton(softwareUpdateButtonLabel(LanUpdateStatusStore.availableVersionName(activity))) {
             showUpdate()
@@ -109,10 +104,10 @@ class SettingsOverlayPanel(
         val advancedButton = ui.tvButton("高级管理") { showAdvanced() }
         settingsUpdateButton = updateButton
         panel.addView(channelListButton)
+        panel.addView(ui.tvButton(familyServiceButtonLabel(host.isHubConfigured)) { showHub() })
         panel.addView(updateButton)
         panel.addView(advancedButton)
-        panel.addView(ui.body("当前版本：${BuildConfig.VERSION_NAME}"))
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { channelListButton.requestFocus() }
         host.checkForUpdate {
             if (settingsUpdateButton === updateButton && updateButton.isAttachedToWindow) {
@@ -124,8 +119,7 @@ class SettingsOverlayPanel(
     fun showChannelList() {
         host.open(Page.SUBSCRIPTIONS)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("频道列表"))
-        panel.addView(ui.body("频道会自动保持最新，更新过程不会打断正在观看的节目。"))
+        panel.addView(ui.pageTitle("频道列表"))
         val refreshFeedback = ui.body("")
         refreshFeedback.visibility = View.GONE
         val update = ui.tvButton("立即刷新频道列表") {
@@ -152,15 +146,173 @@ class SettingsOverlayPanel(
             ),
         )
         panel.addView(subscriptionSummary)
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { update.requestFocus() }
+    }
+
+    fun showHubAfterTokenClear() {
+        showHub("已清除反馈密钥", hubAddressField?.text?.toString())
+    }
+
+    fun showHub(message: String? = null, draftAddress: String? = null) {
+        host.open(Page.HUB)
+        val panel = ui.pagePanel()
+        panel.addView(ui.pageTitle("家庭服务"))
+        val hasToken = host.hubHasStoredToken
+        panel.addView(hubStatusRow(hasToken))
+        panel.addView(ui.body("填写服务地址即可同步频道；公网地址请使用 HTTPS。"))
+        panel.addView(fieldLabel("服务地址"))
+        val endpoint = hubField(HUB_ADDRESS_HINT, InputType.TYPE_TEXT_VARIATION_URI)
+        hubAddressField = endpoint
+        endpoint.setText(draftAddress ?: host.hubEndpoint)
+        panel.addView(endpoint)
+        panel.addView(fieldLabel("反馈密钥 · 选填"))
+        val token = hubField(
+            if (hasToken) "留空保留原密钥，换地址需重新填写" else "可留空",
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        panel.addView(token)
+        val status = ui.body(message.orEmpty()).apply {
+            setTextColor(ui.textColor)
+            visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
+        panel.addView(status)
+        val report: (String) -> Unit = {
+            if (status.isAttachedToWindow) {
+                status.visibility = View.VISIBLE
+                status.text = it
+            }
+        }
+        val connect = primaryButton("连接并同步频道") {
+            val update = if (token.text.isEmpty()) HubTokenUpdate.KeepExisting else HubTokenUpdate.Set(token.text.toString())
+            token.text.clear()
+            host.connectHub(endpoint.text.toString(), update, report)
+        }
+        panel.addView(connect)
+        val clearToken = if (hasToken) {
+            ui.tvButton("清除反馈密钥") {
+                token.text.clear()
+                host.clearHubToken(report)
+            }.also { panel.addView(it) }
+        } else {
+            null
+        }
+        val disconnect = if (host.isHubConfigured) {
+            ui.tvButton("断开家庭服务") {
+                token.text.clear()
+                host.disconnectHub(report)
+            }.also { panel.addView(it) }
+        } else {
+            null
+        }
+        val back = ui.tvButton("返回管理") { showSettings() }
+        panel.addView(back)
+        linkFocusChain(listOfNotNull(endpoint, token, connect, clearToken, disconnect, back))
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(600, Gravity.CENTER))
+        panel.post { endpoint.requestFocus() }
+    }
+
+    /** 顶部状态条：高对比圆点 + 状态词 + 当前地址与反馈状态，3 米外一眼可读。 */
+    private fun hubStatusRow(hasToken: Boolean): View {
+        val source = host.hubConfigSource
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ui.capsule()
+            setPadding(ui.dp(18), ui.dp(10), ui.dp(18), ui.dp(10))
+            layoutParams = LinearLayout.LayoutParams(matchSize, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = ui.dp(12)
+            }
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceStatusDot(source)
+                    setTextColor(familyServiceStatusColor(source))
+                    textSize = 16f
+                    isSingleLine = true
+                },
+            )
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceStatusLabel(source)
+                    setTextColor(ui.textColor)
+                    textSize = 18f
+                    setTypeface(typeface, Typeface.BOLD)
+                    isSingleLine = true
+                    setPadding(ui.dp(8), 0, 0, 0)
+                },
+            )
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceDetailText(source, host.hubEndpoint, hasToken)
+                    setTextColor(ui.muted)
+                    textSize = 15f
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(ui.dp(12), 0, 0, 0)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+        }
+    }
+
+    private fun familyServiceStatusColor(source: HubConfigSource): Int = when (source) {
+        HubConfigSource.USER -> activity.getColor(R.color.tv_live)
+        HubConfigSource.BUNDLED -> ui.accent
+        HubConfigSource.NONE -> ui.muted
+    }
+
+    private fun fieldLabel(text: String) = TextView(activity).apply {
+        this.text = text
+        setTextColor(ui.muted)
+        textSize = 14f
+        isSingleLine = true
+        setPadding(ui.dp(4), 0, 0, ui.dp(6))
+    }
+
+    /** 主按钮：未聚焦带一道漆金细描边，聚焦仍统一为暖象牙底 + 墨色字。 */
+    private fun primaryButton(label: String, action: () -> Unit): Button =
+        ui.tvButton(label, action = action).apply {
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), ui.rounded(ui.textColor, 12))
+                addState(
+                    intArrayOf(),
+                    ui.rounded(ui.item, 12).apply { setStroke(ui.dp(1).coerceAtLeast(1), ui.accent) },
+                )
+            }
+        }
+
+    /** 焦点链闭环：上下键在整页控件之间顺序走完并回到起点，不会断在中间。 */
+    private fun linkFocusChain(views: List<View>) {
+        if (views.isEmpty()) return
+        views.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
+        views.forEachIndexed { index, view ->
+            view.nextFocusDownId = views[(index + 1) % views.size].id
+            view.nextFocusUpId = views[(index - 1 + views.size) % views.size].id
+        }
+    }
+
+    private fun hubField(label: String, variation: Int) = EditText(activity).apply {
+        id = View.generateViewId()
+        hint = label
+        inputType = InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        isSaveEnabled = false
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        isSingleLine = true
+        setTextColor(ui.textColor)
+        setHintTextColor(ui.muted)
+        textSize = 18f
+        setPadding(ui.dp(14))
+        background = ui.fieldBackground(focused = false)
+        setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
+        layoutParams = LinearLayout.LayoutParams(matchSize, ui.dp(52)).apply { bottomMargin = ui.dp(8) }
     }
 
     fun showUpdate(message: String? = null) {
         host.open(Page.UPDATE)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("软件更新"))
+        panel.addView(ui.pageTitle("软件更新"))
         panel.addView(ui.body("当前版本：${BuildConfig.VERSION_NAME}"))
         val statusText = ui.body(message ?: LanUpdateStatusStore.text(activity))
         updateStatusView = statusText
@@ -175,8 +327,8 @@ class SettingsOverlayPanel(
         }
         updateActionButton = actionButton
         panel.addView(actionButton)
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { actionButton.requestFocus() }
         if (message == null) {
             host.checkForUpdate {
@@ -193,39 +345,35 @@ class SettingsOverlayPanel(
     fun showAdvanced(message: String? = null) {
         host.open(Page.ADVANCED)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("高级管理"))
-        panel.addView(ui.body(message ?: "可在此添加自定义频道地址、导入本地列表或管理官网频道，日常观看无需修改。"))
-        val official = ui.tvButton("选择官网频道（央视频 / 广东荔枝网 / 第一财经）") { showOfficialSites() }
-        official.id = View.generateViewId()
-        panel.addView(official)
+        panel.addView(ui.pageTitle("高级管理"))
+        message?.let { panel.addView(ui.body(it)) }
         val input = EditText(activity).apply {
             id = View.generateViewId()
-            hint = "输入频道列表或已支持的直播网页地址"
-            setTextColor(WHITE)
-            setHintTextColor(0xFF9EA6B2.toInt())
+            hint = "输入频道列表地址"
+            setTextColor(ui.textColor)
+            setHintTextColor(ui.muted)
             textSize = 20f
             isSingleLine = true
             setText(BuildConfig.DEV_PLAYLIST_URL)
-            background = ui.rounded(0x99252B34.toInt(), 12)
+            background = ui.fieldBackground(focused = false)
             setPadding(ui.dp(20))
+            setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
         }
         panel.addView(input, LinearLayout.LayoutParams(matchSize, ui.dp(72)).apply { setMargins(0, ui.dp(12), 0, ui.dp(16)) })
-        val addAddress = ui.tvButton("添加网络地址") {
+        val addAddress = ui.tvButton("添加网络列表") {
             val value = input.text.toString().trim()
-            if (value.isNotEmpty()) host.importFromUrl(value) else host.showStatus("请输入频道列表或直播网页地址")
+            if (value.isNotEmpty()) host.importFromUrl(value) else host.showStatus("请输入频道列表地址")
         }
         addAddress.id = View.generateViewId()
-        official.nextFocusDownId = input.id
-        input.nextFocusUpId = official.id
         input.nextFocusDownId = addAddress.id
         addAddress.nextFocusUpId = input.id
         panel.addView(addAddress)
-        panel.addView(ui.tvButton("从本地文件导入") { host.chooseFile() })
-        val hubBase = HubConfig.read(activity).endpoint.trimEnd('/')
+        panel.addView(ui.tvButton("导入本地文件") { host.chooseFile() })
+        val hubBase = host.hubEndpoint.trimEnd('/')
         if (HubEndpointPolicy.validEndpoint(hubBase)) {
             panel.addView(
                 ui.body(
-                    "局域网列表地址：$hubBase/live.m3u\n如需在其他播放器中使用，可填写此地址。",
+                    "局域网列表地址：$hubBase/live.m3u",
                 ),
             )
         }
@@ -233,84 +381,53 @@ class SettingsOverlayPanel(
             panel.addView(ui.tvButton("诊断状态") {
                 activity.startActivity(Intent(activity, DiagnosticSettingsActivity::class.java))
             })
-            panel.addView(ui.body("播放诊断只显示格式和运行状态，不显示播放地址、请求头或凭据。"))
         }
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
-        panel.post { official.requestFocus() }
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
+        panel.post { input.requestFocus() }
     }
-
-    fun showOfficialSites() {
-        if (host.importing) return
-        host.open(Page.OFFICIAL_SITES)
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("选择官网来源"))
-        panel.addView(ui.body("以下是应用已适配的频道目录，并非官网全站实时扫描。\n可多选或全选添加；实际播放取决于官网服务、网络与设备条件。"))
-        OfficialWebsiteCatalog.sites.forEach { site ->
-            panel.addView(ui.tvButton("${site.name} · ${site.pages.size} 个已适配频道") { showOfficialChannels(site) })
-        }
-        panel.addView(ui.tvButton("返回高级管理") { showAdvanced() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
-        panel.post { panel.getChildAt(2)?.requestFocus() }
-    }
-
-    fun showOfficialChannels(site: OfficialWebsiteCatalog.Site) {
-        if (host.importing) return
-        host.open(Page.OFFICIAL_CHANNELS)
-        val pages = site.pages
-        val selected = linkedSetOf<String>()
-        val panel = ui.pagePanel()
-        panel.addView(ui.title("${site.name} · 已适配频道"))
-        panel.addView(ui.body("应用已适配目录；添加不换台，返回即取消。"))
-        val summary = ui.body("已选 0 / ${pages.size}")
-        panel.addView(summary)
-        val rows = mutableListOf<Pair<SupportedWebLivePage, Button>>()
-        val add = ui.tvButton("添加（0）") {
-            if (selected.isEmpty()) host.showStatus("请先选择频道，或使用全选")
-            else host.addOfficialChannels(pages.filter { it.tvgId in selected })
-        }
-        fun updateSelection() {
-            summary.text = "已选 ${selected.size} / ${pages.size}"
-            add.text = "添加（${selected.size}）"
-            rows.forEach { (page, row) -> row.text = "${if (page.tvgId in selected) "☑" else "☐"} ${page.name}" }
-        }
-        val selectAll = ui.tvButton("全选/取消全选") {
-            if (!host.importing) {
-                if (selected.size == pages.size) selected.clear() else selected.addAll(pages.map { it.tvgId })
-                updateSelection()
-            }
-        }
-        val actions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val cancel = ui.tvButton("取消") { if (!host.importing) showOfficialSites() }
-        listOf(selectAll, add, cancel).forEach { button ->
-            actions.addView(button, LinearLayout.LayoutParams(0, ui.dp(66), 1f).apply {
-                setMargins(ui.dp(4), ui.dp(5), ui.dp(4), ui.dp(5))
-            })
-        }
-        panel.addView(actions)
-        pages.forEach { page ->
-            val row = ui.tvButton("☐ ${page.name}") {
-                if (!host.importing) {
-                    if (!selected.add(page.tvgId)) selected.remove(page.tvgId)
-                    updateSelection()
-                }
-            }
-            rows += page to row
-            panel.addView(row)
-        }
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
-        panel.post { selectAll.requestFocus() }
-    }
-
-    private fun match() = FrameLayout.LayoutParams(matchSize, matchSize)
 
     private companion object {
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
-        const val WHITE = 0xFFF5F7FA.toInt()
     }
 }
 
-internal fun settingsTopLevelItems(): List<String> = listOf("频道列表", "软件更新", "高级管理")
+internal fun settingsTopLevelItems(): List<String> = listOf("频道列表", "家庭服务", "软件更新", "高级管理")
+
+internal const val HUB_ADDRESS_HINT = "例如 192.168.1.10:8420 或 hub.local:8420"
+
+internal fun familyServiceButtonLabel(configured: Boolean): String =
+    if (configured) "家庭服务 · 已连接" else "家庭服务 · 未连接"
+
+internal fun familyServiceStatusLabel(source: HubConfigSource): String = when (source) {
+    HubConfigSource.USER -> "已连接"
+    HubConfigSource.BUNDLED -> "应用内置"
+    HubConfigSource.NONE -> "未连接"
+}
+
+internal fun familyServiceStatusDot(source: HubConfigSource): String =
+    if (source == HubConfigSource.NONE) "○" else "●"
+
+internal fun familyServiceDetailText(source: HubConfigSource, endpoint: String, hasToken: Boolean): String {
+    val address = endpoint.trim().ifEmpty { "尚未填写服务地址" }
+    if (source == HubConfigSource.NONE) return address
+    return "$address · " + if (hasToken) "播放反馈已开启" else "播放反馈未开启"
+}
+
+internal fun hubPairingResultText(result: HubPairingResult, hasChannels: Boolean = true): String = when (result) {
+    is HubPairingResult.InvalidEndpoint -> when (result.reason) {
+        HubEndpointError.EMPTY -> "请输入家庭服务地址"
+        HubEndpointError.INVALID_FORMAT -> "地址格式有误，请检查主机名和端口，去掉账号、路径和参数"
+        HubEndpointError.CLEARTEXT_PUBLIC_HOST -> "公网地址必须使用 HTTPS，HTTP 仅限家庭网络"
+    }
+    HubPairingResult.InvalidToken -> "密钥应为 32 至 128 位，仅含英文字母、数字、下划线或短横线"
+    HubPairingResult.Timeout -> "连接超时，请检查网络和服务地址"
+    HubPairingResult.Unreachable -> "无法连接，请确认家庭服务已启动且网络可达"
+    HubPairingResult.NotHub -> "此地址没有返回有效的 KanTV 家庭服务订阅"
+    is HubPairingResult.SchemaUnsupported -> "家庭服务的协议版本较新，请先更新应用"
+    HubPairingResult.Superseded -> "家庭服务配置已变化，请重新连接"
+    is HubPairingResult.Connected -> if (hasChannels) "家庭服务已连接，频道已同步" else "家庭服务已连接，当前暂无可播频道"
+}
 
 internal fun channelListButtonLabel(channelCount: Int): String =
     if (channelCount > 0) "频道列表 · 共 $channelCount 台" else "频道列表"
@@ -388,7 +505,7 @@ internal fun channelListStatusText(
         } else {
             "当前共 $channelCount 台"
         }
-        sections += "$base\n如需添加其他来源，可在「高级管理」中添加。"
+        sections += base
     }
     if (subscriptions.isNotEmpty()) {
         sections += subscriptionStatusText(subscriptions, defaultPlaylistMode)
@@ -406,7 +523,7 @@ internal fun subscriptionStatusText(
         } else {
             "当前没有自定义在线列表。"
         }
-        return "$base\n如需添加自定义网络地址或本地文件，可前往「高级管理」。"
+        return base
     }
     val format = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
     return subscriptions.mapIndexed { index, sub ->

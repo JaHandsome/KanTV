@@ -1,110 +1,231 @@
 package com.kantv.app.ui
 
-import android.app.Activity
+import android.content.Context
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
-import android.view.ViewGroup
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.setPadding
+import com.kantv.app.R
 
-/**
- * 主界面各 Screen 页共用的纯 View 渲染助手（客户端重构 2-3b，唯一实现）。
- *
- * 视觉规格（方角面板、标题/正文字号、按钮字号与焦点反馈、频道面板宽度公式）
- * 逐字保留自原 MainActivity 私有助手；本类只是把实现搬成一份，供宿主与
- * [ChannelBrowsePanel] 共同引用，不做任何视觉调整。
- */
-class ScreenUi(private val activity: Activity) {
+/** 浮层、字号与遥控焦点样式。 */
+class ScreenUi(private val context: Context) {
+    val ink = context.getColor(R.color.tv_black)
+    val textColor = context.getColor(R.color.tv_text)
+    val muted = context.getColor(R.color.tv_muted)
+    val accent = context.getColor(R.color.tv_accent)
+    val item = context.getColor(R.color.tv_item)
+    val border = context.getColor(R.color.tv_border)
+    val exitAccent = context.getColor(R.color.tv_exit_accent)
+    val tabActive = context.getColor(R.color.tv_tab_active)
+    val tabIdle = context.getColor(R.color.tv_tab_idle)
+    private val live = context.getColor(R.color.tv_live)
+    private val focusLive = context.getColor(R.color.tv_focus_live)
+    private val focusStar = context.getColor(R.color.tv_focus_star)
+    private val capsuleColor = context.getColor(R.color.tv_capsule)
+    private val metrics = context.resources.displayMetrics
 
-    fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
+    fun dp(value: Int) = (value * metrics.density).toInt()
 
-    fun rounded(color: Int, radiusDp: Int) = GradientDrawable().apply {
+    fun rounded(color: Int, radiusDp: Int = 12) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radiusDp).toFloat()
     }
 
-    fun pagePanel(gravity: Int = Gravity.START): LinearLayout = LinearLayout(activity).apply {
+    fun surface(radiusDp: Int = 20) = rounded(context.getColor(R.color.tv_surface), radiusDp).apply {
+        setStroke(dp(1).coerceAtLeast(1), border)
+    }
+
+    /** 真胶囊：微浮条与状态提示共用，半径拉满保证任何高度都是圆头。 */
+    fun capsule() = rounded(capsuleColor, 999).apply {
+        setStroke(dp(1).coerceAtLeast(1), border)
+    }
+
+    fun pagePanel(padding: Int = 22) = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        this.gravity = gravity
-        setPadding(dp(72), dp(48), dp(72), dp(48))
-        background = rounded(0xB3101216.toInt(), 0)
+        setPadding(dp(padding))
+        background = surface()
     }
 
-    /** 底部浮窗面板（TRACKS/STREAM_INFO/GUIDE 共用），自己包一层 ScrollView 并挂到 [root]。 */
-    fun playbackPanel(heading: String, root: FrameLayout): LinearLayout {
-        val panel = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24))
-            background = rounded(0xE61A1E25.toInt(), 18)
-        }
-        panel.addView(title(heading))
-        val scroll = ScrollView(activity).apply { addView(panel) }
-        val width = activity.resources.displayMetrics.widthPixels - dp(32)
-        val height = (activity.resources.displayMetrics.heightPixels * 0.58f).toInt()
-        root.addView(scroll, FrameLayout.LayoutParams(width, height, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = dp(16)
-        })
-        return panel
+    /** 横向/纵向内边距可分开的浮层卡片。 */
+    fun cardPanel(paddingHDp: Int = 18, paddingVDp: Int = 18, radiusDp: Int = 20) = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(paddingHDp), dp(paddingVDp), dp(paddingHDp), dp(paddingVDp))
+        background = surface(radiusDp)
     }
 
-    fun title(text: String) = TextView(activity).apply {
+    fun floatingLayout(widthDp: Int, gravity: Int) = FrameLayout.LayoutParams(
+        minOf(dp(widthDp), metrics.widthPixels - dp(56)), WRAP_CONTENT, gravity,
+    ).apply { setMargins(dp(28), dp(28), dp(28), dp(28)) }
+
+    fun title(text: String) = TextView(context).apply {
         this.text = text
-        setTextColor(WHITE)
-        textSize = 34f
+        setTextColor(textColor)
+        textSize = 23f
         setTypeface(typeface, Typeface.BOLD)
-        setPadding(0, 0, 0, dp(20))
+        setPadding(0, 0, 0, dp(12))
     }
 
-    fun body(text: String) = TextView(activity).apply {
+    /** 页面标题 + 1dp 发丝分隔线。 */
+    fun pageTitle(text: String) = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(title(text).apply { setPadding(0, 0, 0, dp(10)) })
+        addView(divider())
+    }
+
+    fun divider(topDp: Int = 0, bottomDp: Int = 12) = View(context).apply {
+        setBackgroundColor(border)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+            setMargins(0, dp(topDp), 0, dp(bottomDp))
+        }
+    }
+
+    fun body(text: String) = TextView(context).apply {
         this.text = text
-        setTextColor(0xFFD5DAE1.toInt())
-        textSize = 21f
-        setPadding(0, 0, 0, dp(18))
+        setTextColor(muted)
+        textSize = 16f
+        setPadding(0, dp(6), 0, dp(10))
+    }
+
+    /** 输入框底：聚焦时描边换成暖象牙，未聚焦保持发丝灰。 */
+    fun fieldBackground(focused: Boolean) = rounded(item, 12).apply {
+        setStroke(dp(1).coerceAtLeast(1), if (focused) textColor else border)
     }
 
     /**
-     * 主界面统一按钮。[onRowFocused] 供浏览层做焦点行记忆（聚焦时回传 view.tag），
-     * 其余页面不传即可——与原实现一致，无 tag 的按钮不会触发记忆。
+     * 遥控焦点药丸行：聚焦整条翻成暖象牙底 + 墨色字，未聚焦保持安静底色。
+     * [onFocusChanged] 在颜色切换之后回调，用于按焦点重排彩色标记（●/★/✓）。
      */
+    fun pillRow(
+        label: CharSequence,
+        heightDp: Int = 44,
+        radiusDp: Int = 10,
+        paddingHDp: Int = 14,
+        marginVDp: Int = 3,
+        textSp: Float = 17f,
+        idleColor: Int = Color.TRANSPARENT,
+        idleTextColor: Int = textColor,
+        onRowFocused: ((tag: Any?) -> Unit)? = null,
+        onFocusChanged: ((Button, Boolean) -> Unit)? = null,
+        action: () -> Unit,
+    ) = Button(context).apply {
+        text = label
+        textSize = textSp
+        isAllCaps = false
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        setTextColor(idleTextColor)
+        isFocusable = true
+        stateListAnimator = null
+        minWidth = 0
+        minimumWidth = 0
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), rounded(textColor, radiusDp))
+            addState(intArrayOf(), rounded(idleColor, radiusDp))
+        }
+        setPadding(dp(paddingHDp), 0, dp(paddingHDp), 0)
+        setOnClickListener { action() }
+        setOnFocusChangeListener { view, focused ->
+            setTextColor(if (focused) ink else idleTextColor)
+            setTypeface(Typeface.DEFAULT, if (focused) Typeface.BOLD else Typeface.NORMAL)
+            onFocusChanged?.invoke(this, focused)
+            if (focused) onRowFocused?.invoke(view.tag)
+        }
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(heightDp)).apply {
+            setMargins(0, dp(marginVDp), 0, dp(marginVDp))
+        }
+    }
+
     fun tvButton(
         label: CharSequence,
         onRowFocused: ((tag: Any?) -> Unit)? = null,
         action: () -> Unit,
-    ): Button = Button(activity).apply {
-        text = label
-        textSize = 21f
-        isAllCaps = false
-        gravity = Gravity.START or Gravity.CENTER_VERTICAL
-        setTextColor(WHITE)
-        isFocusable = true
-        background = rounded(0x99252B34.toInt(), 12)
-        setPadding(dp(22), 0, dp(22), 0)
-        setOnClickListener { action() }
-        setOnFocusChangeListener { view, focused ->
-            if (focused) onRowFocused?.invoke(view.tag)
-            view.background = rounded(if (focused) 0xFF54B7F8.toInt() else 0x99252B34.toInt(), 12)
-            (view as Button).setTextColor(if (focused) 0xFF000000.toInt() else WHITE)
-            view.animate().scaleX(if (focused) 1.025f else 1f).scaleY(if (focused) 1.025f else 1f).setDuration(90).start()
+    ) = pillRow(
+        label = label,
+        heightDp = 48,
+        radiusDp = 12,
+        paddingHDp = 12,
+        marginVDp = 3,
+        textSp = 18f,
+        idleColor = item,
+        onRowFocused = onRowFocused,
+        action = action,
+    )
+
+    fun channelPanelWidth() = channelPanelWidth(metrics.widthPixels, metrics.density)
+
+    fun channelOsdCard(root: FrameLayout) = TextView(context).apply {
+        setTextColor(textColor)
+        textSize = 20f
+        setTypeface(typeface, Typeface.BOLD)
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(22), dp(10), dp(22), dp(10))
+        maxWidth = (metrics.widthPixels * 0.42f).toInt()
+        background = capsule()
+        visibility = View.GONE
+        root.addView(this, floatingLayout(420, Gravity.BOTTOM or Gravity.START).apply { width = WRAP_CONTENT })
+    }
+
+    /**
+     * 频道名 + 前缀标记。聚焦时把 ● / ★ 换成深色高对比版本，
+     * 否则朱红与漆金压在暖象牙底上只有 2:1，3 米外看不清。
+     */
+    fun channelLabel(name: String, active: Boolean, favorite: Boolean, focused: Boolean = false): CharSequence {
+        val label = channelRowText(name, active, favorite)
+        if (!active && !favorite) return label
+        return SpannableString(label).apply {
+            if (active) {
+                setSpan(ForegroundColorSpan(if (focused) focusLive else live), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (favorite) {
+                val star = if (active) 2 else 0
+                setSpan(
+                    ForegroundColorSpan(if (focused) focusStar else accent),
+                    star,
+                    star + 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
         }
-        layoutParams = LinearLayout.LayoutParams(matchSize, dp(66)).apply { setMargins(0, dp(5), 0, dp(5)) }
     }
 
-    /** 频道列表面板宽度公式（屏宽 42%，夹在 540dp 与 min(720dp, 屏宽) 之间）。 */
-    fun channelPanelWidth(): Int {
-        val metrics = activity.resources.displayMetrics
-        return channelPanelWidth(metrics.widthPixels, metrics.density)
-    }
-
-    private companion object {
-        const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
-        const val WHITE = 0xFFF5F7FA.toInt()
+    /** 选中项的 ✓：未聚焦漆金，聚焦墨色。 */
+    fun choiceLabel(label: String, focused: Boolean): CharSequence {
+        val mark = label.indexOf('✓')
+        if (mark < 0) return label
+        return SpannableString(label).apply {
+            setSpan(
+                ForegroundColorSpan(if (focused) ink else accent),
+                mark,
+                mark + 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
     }
 }
 
-internal fun channelPanelWidth(available: Int, density: Float): Int =
-    (available * 0.42f).toInt().coerceIn((540 * density).toInt(), (720 * density).toInt()).coerceAtMost(available)
+/**
+ * 左侧频道条宽度：1080p（1920px @2x）落在约 260dp，中文台名不再被挤成省略号；
+ * 4K 封顶 300dp，窄屏永远给右侧画面留出至少 56dp。
+ */
+internal fun channelPanelWidth(available: Int, density: Float): Int {
+    if (available <= 0) return 0
+    val ceiling = (available - (56 * density).toInt()).coerceAtLeast(0)
+    return (available * 0.27f).toInt()
+        .coerceIn((240 * density).toInt(), (300 * density).toInt())
+        .coerceAtMost(ceiling)
+}

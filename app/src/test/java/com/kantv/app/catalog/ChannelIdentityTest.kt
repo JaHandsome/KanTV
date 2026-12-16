@@ -109,14 +109,14 @@ class ChannelIdentityTest {
         assertNull(ChannelIdentity.knownKey("source-b", "新闻直播"))
     }
 
-    @Test fun sourceDedupUsesCompleteHeadersAndKeepsOfficialFirst() {
+    @Test fun sourceDedupUsesCompleteHeadersAndKeepsInsertionOrder() {
         val official = CatalogSource("https://official.example/live", emptyMap(), official = true)
         val same = CatalogSource("https://stream.example/live", mapOf("Referer" to "https://a.example"), official = false)
         val differentCredentials = CatalogSource("https://stream.example/live", mapOf("Referer" to "https://b.example"), official = false)
         val merged = CatalogSourceMerge.merge(listOf(same), listOf(official, same, differentCredentials))
 
         assertEquals(3, merged.size)
-        assertTrue(merged.first().official)
+        assertEquals(listOf(same, official, differentCredentials), merged)
     }
 
     @Test fun sharedSubscriptionSourceKeepsTheOtherOwnerDuringReplacement() {
@@ -127,20 +127,18 @@ class ChannelIdentityTest {
         assertEquals(setOf("sub-b"), CatalogSourceMerge.removeOwner(merged, "sub-a").single().owners)
     }
 
-    @Test fun ownerRefreshCanRotateSourceWithoutDeletingLegacyOrOfficialSources() {
+    @Test fun ownerRefreshCanRotateSourceWithoutDeletingLegacySources() {
         val oldOwned = CatalogSource("https://stream.example/old", emptyMap(), false, setOf("sub-a"))
         val legacy = CatalogSource("https://stream.example/legacy", emptyMap(), false)
-        val official = CatalogSource("https://official.example/live", emptyMap(), true)
-        val afterRemoval = CatalogSourceMerge.removeOwner(listOf(oldOwned, legacy, official), "sub-a")
+        val afterRemoval = CatalogSourceMerge.removeOwner(listOf(oldOwned, legacy), "sub-a")
         val afterRefresh = CatalogSourceMerge.merge(
             afterRemoval,
             listOf(CatalogSource("https://stream.example/new", emptyMap(), false, setOf("sub-a"))),
         )
 
-        assertEquals(3, afterRefresh.size)
+        assertEquals(2, afterRefresh.size)
         assertTrue(afterRefresh.none { it.url == oldOwned.url })
         assertTrue(afterRefresh.any { it.url == legacy.url && it.owners.isEmpty() })
-        assertTrue(afterRefresh.any { it.official })
     }
 
     @Test fun ownerMergeAndRemovalAreIdempotent() {

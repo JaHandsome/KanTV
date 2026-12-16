@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DefaultPlaylistSeedingPolicyTest {
-    @Test fun `only an empty official-only legacy catalogue may seed`() {
+    @Test fun `only an empty legacy catalogue may seed`() {
         assertTrue(DefaultPlaylistSeedingPolicy.shouldSeed(null, false, false, false))
         assertFalse(DefaultPlaylistSeedingPolicy.shouldSeed(null, true, false, false))
         assertFalse(DefaultPlaylistSeedingPolicy.shouldSeed(null, false, true, false))

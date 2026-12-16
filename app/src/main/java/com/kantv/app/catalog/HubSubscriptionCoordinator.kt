@@ -53,6 +53,7 @@ class HubSubscriptionCoordinator(
     private val sink: HubCatalogSink,
     private val aliasCache: ChannelAliasCache? = null,
     private val supportedSchema: Int = BuildConfig.HUB_SCHEMA,
+    private val generation: Long = store.generation,
     private val onProtocolNote: (HubNotice) -> Unit = {},
     /**
      * 服务端 `signed_params.fingerprint` 变化回调（P0-2 方案 C，契约加法字段）。
@@ -68,6 +69,7 @@ class HubSubscriptionCoordinator(
         minIntervalMs: Long = HubRefreshPolicy.REFRESH_INTERVAL_MS,
     ): HubRefreshOutcome = withContext(Dispatchers.IO) {
         val prefetched = store.mutate {
+            if (generation != store.generation) return@mutate Prefetch.Finished(HubRefreshOutcome.Skipped("STALE"))
             val state = store.state()
             if (!HubRefreshPolicy.shouldRefresh(state, nowMs, force, minIntervalMs)) {
                 // 未到点不访问网络，但旧版升级残留的待应用订阅已经在本地，直接补上。
@@ -181,7 +183,9 @@ class HubSubscriptionCoordinator(
         nowMs: Long? = null,
         playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
     ): HubRefreshOutcome? = withContext(Dispatchers.IO) {
-        store.mutate { applyDeferredUnlocked(nowMs ?: System.currentTimeMillis()) }
+        store.mutate {
+            if (generation == store.generation) applyDeferredUnlocked(nowMs ?: System.currentTimeMillis()) else null
+        }
     }
 
     private suspend fun applyDeferredUnlocked(nowMs: Long): HubRefreshOutcome? {

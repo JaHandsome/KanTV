@@ -19,7 +19,7 @@ class HubSubscriptionStorePendingTest {
 
     @Test fun registryNeverPublishesPendingEvenOnFirstFetchOrColdStart() = runBlocking {
         val store = HubSubscriptionStore()
-        val registry = HubRouteRegistry(store, emptyList())
+        val registry = HubRouteRegistry(store)
         val id = HubChannelIdentity.internalId("one")
         store.recordSuccess(payload("first"), null, 9, 100, applied = false)
         assertNull(registry.subscription())
@@ -30,7 +30,7 @@ class HubSubscriptionStorePendingTest {
         store.recordSuccess(payload("second"), "v2", 9, 300, applied = false)
         assertEquals("first", registry.subscription()?.channels?.single()?.display)
         assertEquals("first", registry.channelForInternal(id)?.display)
-        assertEquals("first", HubRouteRegistry(store, emptyList()).subscription()?.channels?.single()?.display)
+        assertEquals("first", HubRouteRegistry(store).subscription()?.channels?.single()?.display)
         store.clear()
         assertNull(registry.channelForInternal(id))
         assertNull(registry.serverChannelIdForInternal(id))
@@ -54,7 +54,7 @@ class HubSubscriptionStorePendingTest {
             appliedFile.writeText(payload("active"))
             val name = if (hasMarker) appliedFile.name + ".pending" else "hub_subscription_pending_payload.json"
             File(folder.root, name).writeText(payload("new"))
-            val registry = HubRouteRegistry(reopen(), emptyList())
+            val registry = HubRouteRegistry(reopen())
             assertEquals("active", registry.subscription()?.channels?.single()?.display)
             assertEquals(payload("new"), reopen().state().pendingPayload)
             reopen().recordNotModified(200L)
@@ -73,7 +73,7 @@ class HubSubscriptionStorePendingTest {
         store.recordNotModified(350)
         store.recordFailure(HubSubscriptionStatus.NETWORK_TIMEOUT, 400)
         val reader = reopen()
-        val registry = HubRouteRegistry(reader, emptyList())
+        val registry = HubRouteRegistry(reader)
         assertEquals(payload("applied"), appliedFile.readText())
         assertEquals(payload("applied"), reader.state().appliedPayload)
         assertEquals(payload("latest"), reader.state().pendingPayload)
@@ -122,20 +122,20 @@ class HubSubscriptionStorePendingTest {
         val id = HubChannelIdentity.internalId("one")
         val channel = ChannelEntity(id, 0, null, "one", null, null, "")
         val store = reopen()
-        val main = HubRouteRegistry(store, emptyList())
+        val main = HubRouteRegistry(store)
         fun requests(registry: HubRouteRegistry) = buildCatalogPlaybackRequests(
-            channel, emptyList(), registry.plansForInternal(id), null,
+            channel, emptyList(), registry.plansForInternal(id),
         )
         store.recordSuccess(first, "v1", 9, 100, applied = true)
         val before = requests(main)
         assertEquals(listOf("1080p · 50fps", "4K"), before.map { it.mediaLabel })
         store.recordSuccess(second, "v2", 9, 200, applied = false)
-        val web = HubRouteRegistry(reopen(), emptyList())
-        assertEquals(before, requests(web))
+        val reopened = HubRouteRegistry(reopen())
+        assertEquals(before, requests(reopened))
         assertEquals(before, requests(main))
         store.recordSuccess(second, "v2", 9, 300, applied = true)
-        assertEquals(before.reversed(), requests(web))
-        assertEquals(requests(web), requests(main))
+        assertEquals(before.reversed(), requests(reopened))
+        assertEquals(requests(reopened), requests(main))
     }
 
     @Test fun legacyFileWithDifferentSeqOrEtagIsQuarantinedUntilApplied() = runBlocking {
@@ -148,12 +148,12 @@ class HubSubscriptionStorePendingTest {
                 putString("last_applied_etag", etag)
             }
             appliedFile.writeText(payload("pending"))
-            assertNull(HubRouteRegistry(reopen(), emptyList()).subscription())
+            assertNull(HubRouteRegistry(reopen()).subscription())
             assertEquals(payload("pending"), reopen().state().pendingPayload)
             assertNull(reopen().state().appliedPayload)
             assertFalse(appliedFile.exists())
             reopen().recordNotModified(300L)
-            assertNull(HubRouteRegistry(reopen(), emptyList()).subscription())
+            assertNull(HubRouteRegistry(reopen()).subscription())
             assertEquals(payload("pending"), reopen().state().pendingPayload)
             reopen().clear()
             assertTrue(folder.root.listFiles().orEmpty().isEmpty())
@@ -168,7 +168,7 @@ class HubSubscriptionStorePendingTest {
         }
         appliedFile.writeText(payload("first"))
         val store = reopen()
-        assertEquals("first", HubRouteRegistry(store, emptyList()).subscription()?.channels?.single()?.display)
+        assertEquals("first", HubRouteRegistry(store).subscription()?.channels?.single()?.display)
         assertFalse(store.state().hasPendingApply)
         store.recordSuccess(payload("pending"), "v2", 9, 200, applied = false)
         store.recordSuccess(payload("new"), "v3", 9, 300, applied = true)

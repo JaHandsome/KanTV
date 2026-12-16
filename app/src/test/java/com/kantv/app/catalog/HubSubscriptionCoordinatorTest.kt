@@ -109,7 +109,7 @@ class HubSubscriptionCoordinatorTest {
         val sync = coordinator(QueueTransport(response(payload(2, null))), store, sink, aliases)
         val error = runCatching { sync.forceSync(nowMs = 100) }.exceptionOrNull()
         assertTrue(error is CatalogPostCommitException)
-        assertEquals(2L, HubRouteRegistry(store, emptyList()).subscription()?.seq)
+        assertEquals(2L, HubRouteRegistry(store).subscription()?.seq)
         assertEquals("ch1", aliases.current().channelIdForIdentity("ch1"))
     }
 
@@ -295,7 +295,7 @@ class HubSubscriptionCoordinatorTest {
         })
         val old = payload(1, "original")
         backing.write(HubSubscriptionState(appliedPayload = old, lastAppliedSeq = 1, etag = "old"))
-        val registry = HubRouteRegistry(store, emptyList())
+        val registry = HubRouteRegistry(store)
         val aliases = ChannelAliasCache()
         val next = payload(2, "next").replace("ch1", "ch2")
         var committed = 0

@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Fast checks (privacy, tools, release script syntax, Gecko)
+      - name: Fast checks (privacy, tools, release script syntax)
         run: python3.12 tools/verify.py --fast --skip-server-offline --skip-diagnostics
       - name: Server offline tests (Python 3.12, no pip dependencies)
         run: python3.12 server/tests/run_offline.py

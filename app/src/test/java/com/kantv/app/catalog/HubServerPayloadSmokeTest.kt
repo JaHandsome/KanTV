@@ -14,7 +14,7 @@ import org.junit.Test
  *
  * ```
  * # 将示例地址替换为自己的 Hub 实例
- * curl -s 'http://example.invalid:8420/api/hub/v1/subscription?client=kantv&schema=2&caps=hls-ts,hls-aes128,flv,dash-clearkey,web-embed' > /tmp/hub_payload.json
+ * curl -s 'http://example.invalid:8420/api/hub/v1/subscription?client=kantv&schema=2&caps=hls-ts,hls-aes128,flv,dash-clearkey' > /tmp/hub_payload.json
  * ./gradlew :app:testDebugUnitTest --tests '*HubServerPayloadSmokeTest*' -Dkantv.hub.payload=/tmp/hub_payload.json
  * ```
  */

@@ -2,23 +2,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application>
-        <!-- adb shell can still start these. Other apps must not. -->
-        <activity
-            android:name=".debug.GeckoNativeTraceLiveStartupActivity"
-            android:exported="false"
-            android:screenOrientation="landscape"
-            tools:ignore="DiscouragedApi" />
-        <activity
-            android:name=".debug.GeckoNativeTraceDebugProbeActivity"
-            android:exported="false"
-            android:process=":nativeTraceProbe"
-            android:screenOrientation="landscape"
-            tools:ignore="DiscouragedApi" />
-        <activity
-            android:name=".debug.GeckoAvDebugProbeActivity"
-            android:exported="false"
-            android:screenOrientation="landscape"
-            tools:ignore="DiscouragedApi" />
         <activity
             android:name=".debug.M3uAvDebugProbeActivity"
             android:exported="false"

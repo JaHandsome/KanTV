@@ -7,10 +7,9 @@ import com.kantv.app.data.PlaylistChannel
 import com.kantv.app.data.ReadyPlaylistImport
 import com.kantv.app.playback.HubRoutePlan
 import com.kantv.app.playback.HubRouteSelector
-import com.kantv.app.playback.OfficialWebChannelCatalog
+import com.kantv.app.playback.LocalRouteHealthStore
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.RouteSourceKind
-import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.util.Hashing
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -85,6 +84,7 @@ class CatalogRepository(
     /** 服务端下发的别名表（契约 §1.1）；用于把第三方导入归因到服务端 channel_id。 */
     private val aliasTableProvider: (() -> ChannelAliasTable?)? = null,
     private val preferences: AppPreferences? = null,
+    private val localRouteHealth: LocalRouteHealthStore? = null,
 ) : HubCatalogSink {
     private val dao = database.catalogDao()
 
@@ -92,47 +92,15 @@ class CatalogRepository(
 
     fun observeChannels(): Flow<List<ChannelEntity>> = CatalogPublication.observe(dao.observeChannels())
 
-    /**
-     * Keep official webpage channels available without replacing the user's M3U channels.
-     *
-     * The identity-safe variant dedupe always runs afterwards, so pre-existing duplicates converge on
-     * every entry point and every source and the earliest position survive.
-     */
-    suspend fun ensureOfficialWebChannels(): Int = updateCatalog {
-        val snapshot = snapshot()
-        val candidateUrls = OfficialWebChannelCatalog.pages.mapTo(hashSetOf()) { it.url }.apply {
-            addAll(OfficialWebChannelCatalog.retiredOfficialUrls)
-        }
-        val installedUrls = OfficialWebChannelCatalog.installedPages.mapTo(hashSetOf()) { it.url }
-        val retained = snapshot.retainedForOfficialUpdate(candidateUrls, installedUrls)
-        val cursor = MergeCursor(retained)
-        val firstNewPosition = cursor.nextPosition
-        OfficialWebChannelCatalog.installedPages.forEach { page ->
-            cursor.merge(webPageRow(page, cursor.nextPosition))
-        }
-        save(snapshot.changes(cursor.rows(), aliasTableProvider?.invoke()))
-        cursor.nextPosition - firstNewPosition
+    suspend fun scrubRetiredOfficialWebSources(
+        beforeDelete: (Set<String>) -> Unit = {},
+    ): ScrubResult = updateCatalog {
+        val changes = RetiredOfficialWebCleanup.changes(snapshot())
+        val removed = changes.removedIds.toSet()
+        if (removed.isNotEmpty()) beforeDelete(removed)
+        save(changes)
+        ScrubResult(removed)
     }
-
-    /** Add a stable page URL without replacing the user's existing playlist. */
-    suspend fun addWebLivePage(url: String): ChannelEntity {
-        val page = requireNotNull(com.kantv.app.playback.SupportedWebLivePage.from(url))
-        return mergeWebLivePages(listOf(page)).single()
-    }
-
-    /** One atomic merge; it never replaces playlists, subscriptions, or source ownership. */
-    suspend fun addOfficialWebPages(pages: List<SupportedWebLivePage>): List<ChannelEntity> =
-        mergeWebLivePages(OfficialWebsiteCatalog.canonicalSelection(pages))
-
-    private suspend fun mergeWebLivePages(pages: List<SupportedWebLivePage>): List<ChannelEntity> =
-        updateCatalog {
-            val snapshot = snapshot()
-            val cursor = MergeCursor(snapshot.rows.toList())
-            val selected = pages.map { cursor.merge(webPageRow(it, cursor.nextPosition)) }
-            val changes = snapshot.changes(cursor.rows(), aliases = null, dedupe = false)
-            save(changes)
-            selected.map(changes.saved::getValue)
-        }
 
     /** Subscription metadata never exposes its address; only this repository decrypts it for refresh. */
     suspend fun subscriptions(): List<PlaylistSubscriptionEntity> = dao.subscriptions()
@@ -182,7 +150,7 @@ class CatalogRepository(
                 savedMode = currentPlaylist?.mode,
                 hasPlaylistRecord = currentPlaylist != null,
                 hasSubscriptions = dao.subscriptions().isNotEmpty(),
-                hasNonOfficialSources = snapshot.rows.any { row -> row.sources.any { !it.official } },
+                hasNativeSources = snapshot.rows.any { row -> row.sources.any { !RetiredOfficialWebCleanup.retired(it) } },
             )
             if (!shouldSeed) return@updateCatalog CatalogImportResult.Preserved(preparation.summary)
             val counts = applySnapshot(
@@ -219,8 +187,6 @@ class CatalogRepository(
      * - 服务端订阅一旦生效，内置 asset 清单即让位——它降级为「服务端不可达时的缓存」。
      * - 频道主键统一由 [HubChannelIdentity] 从 channel_id 派生，禁止以显示名作主键。
      * - `display` 直接采用服务端值，不再经过本地重命名。
-     *
-     * 注意：web-embed 线路不进入原生播放源（它由 WebView 容器承载），见 [HubRouteSelector]。
      */
     override suspend fun applyHubSubscription(
         subscription: HubSubscription,
@@ -243,6 +209,12 @@ class CatalogRepository(
             )
             result
         }
+    }
+
+    suspend fun removeHubSubscriptionSources(): Set<String> = updateCatalog {
+        val changes = snapshot().withoutHubSubscription()
+        save(changes)
+        changes.removedIds.toSet()
     }
 
     internal suspend fun import(
@@ -438,28 +410,13 @@ class CatalogRepository(
 
     suspend fun playbackRequests(channelId: String): List<PlaybackRequest> {
         val channel = dao.channel(channelId) ?: return emptyList()
-        return buildCatalogPlaybackRequests(
+        val requests = buildCatalogPlaybackRequests(
             channel = channel,
             stored = decodeSources(channel.encryptedRequest),
             hubPlans = hubRoutes?.plansForInternal(channel.id).orEmpty(),
-            fallbackUrl = hubRoutes?.fallbackRouteForInternal(channel.id)?.page?.url,
         )
+        return localRouteHealth?.order(requests) ?: requests
     }
-
-    /** Number of selectable, de-duplicated sources; neither URLs nor headers are exposed. */
-    suspend fun sourceCount(channelId: String): Int =
-        dao.channel(channelId)?.let { decodeSources(it.encryptedRequest).size } ?: 0
-
-    private fun webPageRow(page: SupportedWebLivePage, position: Int) = ChannelVariantInput(
-        id = com.kantv.app.data.StableChannelId.create(page.tvgId, null, ""),
-        position = position,
-        tvgId = page.tvgId,
-        name = ChannelIdentity.displayName(page.tvgId, page.name),
-        groupTitle = page.groupTitle,
-        logoUrl = null,
-        sources = listOf(CatalogSource(page.url, emptyMap(), official = true, legacyUnowned = false)),
-        identityKey = ChannelIdentity.knownKey(page.tvgId, page.name),
-    )
 
     private fun decodeSources(encryptedRequest: String) =
         CatalogSourceCodec.decode(secretBox.decrypt(encryptedRequest))
@@ -529,7 +486,6 @@ internal fun CatalogSnapshot.applyHubSubscription(
     var sourceCount = 0
     importable.forEach { hubChannel ->
         val incoming = HubRouteSelector.plans(hubChannel)
-            .filter { it.route != HubRouteType.WEB_EMBED }
             .map { route ->
                 CatalogSource(
                     route.uri,
@@ -555,28 +511,44 @@ internal fun CatalogSnapshot.applyHubSubscription(
     }
     // 兜底来源已被移除、且没有服务端线路的频道不再保留空壳。
     // 例外：本次订阅中的枢纽频道即使没有线路也要保留（服务端 coverage=missing），
-    // 它是用户可见的频道条目，播放时由「服务端 fallback / 本地官网内嵌目录」兜底。
     val hubPlaceholderIds = importable.mapTo(hashSetOf()) { HubChannelIdentity.internalId(it.channelId) }
     val current = cursor.populated(hubPlaceholderIds)
     // Use the incoming aliases while preparing the transaction, before publishing the shared cache.
-    return changes(current, subscription.aliasTable()) to CatalogImportResult.Imported(
+    val changes = changes(current, subscription.aliasTable())
+    return changes to CatalogImportResult.Imported(
         summary = ImportSummary(importable.size, 0, emptySet()),
         channelCount = current.size,
         sourceCount = sourceCount,
+        removedIds = changes.removedIds.toSet(),
     )
+}
+
+// 断开时只剥离 Hub 所有权，不重新合并频道，也不清理无关来源。
+internal fun CatalogSnapshot.withoutHubSubscription(): CatalogChanges {
+    val retained = rows.mapNotNull { row ->
+        if (row.sources.isEmpty() && HubChannelIdentity.isAuthoritative(row.identityKey)) return@mapNotNull null
+        if (row.sources.none { HUB_SUBSCRIPTION_OWNER in it.owners }) return@mapNotNull row
+        val remaining = CatalogSourceMerge.removeOwner(row.sources, HUB_SUBSCRIPTION_OWNER)
+        if (remaining.isEmpty()) null else row.copy(sources = remaining)
+    }
+    return changes(retained, aliases = null, dedupe = false)
 }
 
 internal fun buildCatalogPlaybackRequests(
     channel: ChannelEntity,
     stored: List<CatalogSource>,
     hubPlans: List<HubRoutePlan>,
-    fallbackUrl: String?,
 ): List<PlaybackRequest> {
     val compatibility = com.kantv.app.playback.PlaybackCompatibilityPolicy.forChannel(
         channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name),
         channel.id,
     )
-    val hubRequests = hubPlans.map { plan ->
+    // A cached plan must not reintroduce a marked URL while the old row is still on disk.
+    val markedUrls = stored.mapNotNullTo(hashSetOf()) { if (it.official) it.url else null }
+    val hubRequests = hubPlans.filterNot { plan ->
+        !HubRouteSelector.supports(plan.route, HubCaps.declared) ||
+            plan.uri in markedUrls || RetiredOfficialWebCleanup.matches(plan.uri)
+    }.map { plan ->
         PlaybackRequest(
             channelId = channel.id,
             uri = plan.uri,
@@ -595,45 +567,27 @@ internal fun buildCatalogPlaybackRequests(
             },
         )
     }
-    val storedRequests = stored.map { source ->
+    val storedRequests = stored.filterNot(RetiredOfficialWebCleanup::retired).map { source ->
         PlaybackRequest(
             channelId = channel.id,
             uri = source.url,
             mimeType = inferMimeType(source.url),
             requestHeaders = source.headers,
             preferredKernel = compatibility.preferredKernel,
-            routeSourceKind = RouteSourceKind.forSource(source.url, HUB_SUBSCRIPTION_OWNER in source.owners),
+            routeSourceKind = if (HUB_SUBSCRIPTION_OWNER in source.owners) RouteSourceKind.HUB else RouteSourceKind.M3U,
         )
     }
-    val fallbackRequest = fallbackUrl?.let {
-        PlaybackRequest(
-            channelId = channel.id,
-            uri = it,
-            preferredKernel = compatibility.preferredKernel,
-            routeSourceKind = RouteSourceKind.OFFICIAL_WEB,
-        )
-    }
-    return combinePlaybackRequests(hubRequests, storedRequests, fallbackRequest)
+    return combinePlaybackRequests(hubRequests, storedRequests)
 }
 
 /** Hub plans arrive in score order. Stable quality sorting preserves that order for ties. */
 internal fun combinePlaybackRequests(
     hubRequests: List<PlaybackRequest>,
     storedRequests: List<PlaybackRequest>,
-    fallbackRequest: PlaybackRequest?,
 ): List<PlaybackRequest> {
     val hubUris = hubRequests.mapTo(hashSetOf()) { it.uri }
     val remaining = storedRequests.filterNot { it.uri in hubUris }
-    // 官网页按目录规范地址去重，保留靠前的 Hub 归因。原生线路同 URL 可能使用不同请求头。
-    val seen = hashSetOf<String>()
-    val candidates = (hubRequests.sortedByDescending { it.quality } + remaining).filter { request ->
-        val page = SupportedWebLivePage.from(request.uri)
-        seen.add(page?.url ?: request.uri) || page?.officialPlayer != true
-    }
-    val fallback = fallbackRequest?.takeUnless {
-        (SupportedWebLivePage.from(it.uri)?.url ?: it.uri) in seen
-    }
-    return CatalogSourceOrdering.nativeFirstOfficialWebFallback(candidates + listOfNotNull(fallback))
+    return hubRequests.sortedByDescending { it.quality } + remaining
 }
 
 private fun inferMimeType(url: String): String? {
@@ -646,27 +600,12 @@ private fun inferMimeType(url: String): String? {
     }
 }
 
-internal fun CatalogSnapshot.retainedForOfficialUpdate(
-    candidateUrls: Set<String>,
-    installedUrls: Set<String>,
-): List<ChannelVariantInput> = retained().mapNotNull { row ->
-    val sources = retainInstallableOfficialSources(row.sources, candidateUrls, installedUrls)
-    row.copy(sources = sources).takeIf { it.shouldRetain() }
-}
-
-internal fun retainInstallableOfficialSources(
-    sources: List<CatalogSource>,
-    candidateUrls: Set<String>,
-    installedUrls: Set<String>,
-): List<CatalogSource> = sources.filterNot { source ->
-    source.official && source.url in candidateUrls && source.url !in installedUrls
-}
-
 sealed interface CatalogImportResult {
     data class Imported(
         val summary: ImportSummary,
         val channelCount: Int,
         val sourceCount: Int,
+        val removedIds: Set<String> = emptySet(),
     ) : CatalogImportResult
     data class Rejected(val summary: ImportSummary) : CatalogImportResult
     data class Preserved(val summary: ImportSummary) : CatalogImportResult
@@ -675,7 +614,8 @@ sealed interface CatalogImportResult {
 /** Any malformed line rejects the whole snapshot before any channel owners are removed. */
 internal fun ReadyPlaylistImport.importableChannels(): List<PlaylistChannel> =
     if (summary.rejectedLines > 0) emptyList() else snapshot.channels.filterNot { channel ->
-        ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.tvgName)
+        RetiredOfficialWebCleanup.matches(channel.request.url) ||
+            ChannelIdentity.isSuppressed(channel.tvgId, channel.name, channel.tvgName)
     }
 
 /** Values persisted in playlist.mode. Do not expose arbitrary database content to the UI. */
@@ -692,12 +632,12 @@ object DefaultPlaylistSeedingPolicy {
         savedMode: String?,
         hasPlaylistRecord: Boolean,
         hasSubscriptions: Boolean,
-        hasNonOfficialSources: Boolean,
+        hasNativeSources: Boolean,
     ): Boolean = when (savedMode) {
         DefaultPlaylistMode.BUNDLED, DefaultPlaylistMode.CUSTOM -> false
         // Unknown future values and v3-era state are intentionally conservative. A playlist row,
-        // subscription, or non-official source is evidence of user customisation.
-        null -> !hasPlaylistRecord && !hasSubscriptions && !hasNonOfficialSources
+        // subscription, or native source is evidence of user customisation.
+        null -> !hasPlaylistRecord && !hasSubscriptions && !hasNativeSources
         else -> false
     }
 }

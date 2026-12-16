@@ -21,7 +21,6 @@ internal fun madeProgress(
     appInBackground: Boolean = false,
     observationEnabled: Boolean = true,
 ): Boolean {
-    if (after.measurement.probeObservationStatus !in setOf("NOT_APPLICABLE", "VALID")) return false
     if (!observationEnabled || userPaused || menuVisible || appInBackground || after.buffering || after.paused) return false
     if (after.width <= 0 || after.height <= 0) return false
     if (counterGenerationChanged(before, after)) return false
@@ -47,8 +46,6 @@ internal fun counterGenerationChanged(
     before.generation to after.generation,
     before.sourceGeneration to after.sourceGeneration,
     before.media3Generation to after.media3Generation,
-    before.webRuntimeGeneration to after.webRuntimeGeneration,
-    before.nodeGeneration to after.nodeGeneration,
 ).any { (older, newer) -> older >= 0 && newer >= 0 && older != newer }
 
 /** 与 [StallDetector] 的时间回退同值：小于 50ms 的抖动不算推进。 */

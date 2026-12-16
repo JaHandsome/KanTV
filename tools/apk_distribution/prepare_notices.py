@@ -67,7 +67,7 @@ def notice_entries(data, prefix=''):
             base = name.rsplit('/', 1)[-1].lower()
             if re.match(r'^(license|notice|copying)([._-].*)?$', base) or base.startswith('third_party_licenses.'):
                 yield prefix + name, archive.read(name)
-            elif name == 'classes.jar' or name == 'assets/omni.ja':
+            elif name == 'classes.jar':
                 yield from notice_entries(archive.read(name), prefix + name + '!/')
 
 
@@ -101,11 +101,6 @@ def prepare(inventory, cache, ndk, output):
                 filename = pom_id.replace(':', '__') + '.pom'
                 (poms / filename).write_bytes(pom_data)
                 record['pom_evidence'][filename] = sha(pom_data)
-            if coordinate.startswith('org.mozilla.geckoview:'):
-                record['source_revision'] = tree.findtext('m:scm/m:tag', '', NS)
-                record['source_repository'] = tree.findtext('m:scm/m:url', '', NS)
-                if record['source_revision'] != '86bb7f6af6312ba3c0161085f854bcdff68f1a91':
-                    raise ValueError('Gecko source notice must be reviewed for changed revision')
         for origin, text in notice_entries(data):
             suffix = '.html' if origin.endswith('.html') else '.json' if origin.endswith('.json') else '.txt'
             filename = sha(text) + suffix

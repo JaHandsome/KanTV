@@ -15,9 +15,7 @@ import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackEvent
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackUiState
-import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.PlaybackRoute
-import com.kantv.app.playback.PlaybackRouteClassifier
 import com.kantv.app.recordNativeFailure
 import com.kantv.app.startedFeedbackRequest
 import java.util.concurrent.Executors
@@ -34,6 +32,18 @@ import org.junit.Test
 class PlaybackFeedbackTest {
     private val identity = HubClientIdentity(client = "kantv", app = "0.1.8", device = "tcl-q10m-pro")
     private val urlKey = "0123456789abcdef0123456789abcdef01234567"
+
+    @Test fun feedbackFromAnOldHubCannotBeDrainedByANewlyPairedEndpoint() {
+        val bundled = "http://default.lan"
+        val first = "https://first.example.invalid"
+        val second = "https://second.example.invalid"
+        val firstQueue = HubFeedbackQueues.preferencesName(first, bundled)
+        assertEquals("hub_feedback", HubFeedbackQueues.preferencesName(bundled, bundled))
+        assertEquals(firstQueue, HubFeedbackQueues.preferencesName("$first/", bundled))
+        assertFalse(firstQueue.contains("first.example.invalid"))
+        assertFalse(firstQueue == HubFeedbackQueues.preferencesName(second, bundled))
+        assertFalse(firstQueue == HubFeedbackQueues.preferencesName(bundled, bundled))
+    }
 
     // ---------- 采集 ----------
 
@@ -59,30 +69,30 @@ class PlaybackFeedbackTest {
         assertEquals(0, queues.results.size())
     }
 
-    @Test fun onlyActiveNativeAndSuccessfullyLaunchedWebRoutesStartFeedback() {
-        var abortWeb = true
-        lateinit var coordinator: PlaybackCoordinator
-        coordinator = PlaybackCoordinator(
+    @Test fun onlyActiveNativeRoutesStartFeedback() {
+        val coordinator = PlaybackCoordinator(
             engineFactory = { FakeEngine() },
             scheduler = FakeScheduler(),
             diagnostics = PlaybackDiagnostics(),
             elapsedRealtimeMs = { 0L },
             onStateChanged = {},
             onFirstFrame = {},
-            onOfficialWeb = { _, _ -> if (abortWeb) coordinator.stop() },
         )
-        val web = PlaybackRequest("ch", "https://www.yangshipin.cn/tv/home#kantv-cctv1", hubUrlKey = urlKey)
-        val blocked = coordinator.selectRoute(PlaybackRoute.Blocked("ch", "blocked"))
-        assertNull(coordinator.startedFeedbackRequest(blocked, web))
-        val page = PlaybackRouteClassifier.classify(listOf(web))
-        assertNull(coordinator.startedFeedbackRequest(coordinator.selectRoute(page), web))
-        abortWeb = false
-        val active = coordinator.selectRoute(page)
-        assertEquals(web, coordinator.startedFeedbackRequest(active, web))
         val native = PlaybackRequest("ch", "https://fixture.invalid/a", hubUrlKey = urlKey)
-        val started = coordinator.selectRoute(PlaybackRoute.Native("ch", listOf(native)))
-        assertEquals(native, coordinator.startedFeedbackRequest(started, web))
-        assertNull(coordinator.startedFeedbackRequest(active, web))
+        val started = coordinator.selectRoute(PlaybackRoute("ch", listOf(native)))
+        assertEquals(native, coordinator.startedFeedbackRequest(started))
+        val pending = coordinator.beginSelection("ch")
+        val retired = native.copy(uri = "https://www.yangshipin.cn/tv/home")
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            coordinator.selectRequests(pending, listOf(retired))
+        }
+        assertNull(coordinator.activeRequest())
+        assertNull(coordinator.startedFeedbackRequest(started))
+        val newer = requireNotNull(coordinator.selectRequests(pending, listOf(native)))
+        assertNull(coordinator.startedFeedbackRequest(started))
+        assertEquals(native, coordinator.startedFeedbackRequest(newer))
+        coordinator.stop()
+        assertNull(coordinator.startedFeedbackRequest(newer))
     }
 
     @Test fun clockCorrectionChangesNeitherDurationsNorTheStartTimestamp() {
@@ -126,6 +136,27 @@ class PlaybackFeedbackTest {
         assertEquals(queues, HubFeedbackQueues.configured(VALID_TOKEN) { queues })
     }
 
+    @Test fun offlineTokenClearRemovesBothQueuesWithoutAcknowledgingLaterItems() {
+        val prefs = FakeSharedPreferences()
+        val queues = HubFeedbackQueues(prefs)
+        queues.results.enqueue(result())
+        queues.notices.enqueue(HubNotice("old", "first"))
+        val sentResults = queues.results.batch()
+        val sentNotices = queues.notices.batch()
+        queues.results.clear()
+        queues.notices.clear()
+        val empty = HubFeedbackQueues(prefs)
+        assertEquals(0, empty.results.size())
+        assertEquals(0, empty.notices.size())
+        queues.results.enqueue(result())
+        queues.notices.enqueue(HubNotice("new", "second"))
+        queues.results.acknowledge(sentResults)
+        queues.notices.acknowledge(sentNotices)
+        val restored = HubFeedbackQueues(prefs)
+        assertEquals(listOf(result()), restored.results.pending())
+        assertEquals(listOf(HubNotice("new", "second")), restored.notices.pending())
+    }
+
     @Test fun overflowDuringPostDoesNotAcknowledgeNewArrivals() {
         val prefs = FakeSharedPreferences()
         val results = List(PlaybackFeedbackQueue.CAPACITY + 1) { result().copy(channelId = "$it") }
@@ -167,15 +198,14 @@ class PlaybackFeedbackTest {
         }
     }
 
-    @Test fun webFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
+    @Test fun backupFirstFrameCannotTurnFailedHubNativeSourceIntoSuccess() {
         val engine = FakeEngine()
         val collector = PlaybackFeedbackCollector(nowMs = { 1_000L })
         val records = mutableListOf<PlaybackFeedbackResult>()
         val key = session()
         val channel = requireNotNull(key.channelId)
         val native = PlaybackRequest(channel, "https://example.invalid/live", hubUrlKey = urlKey, hubRoute = key.route)
-        val page = PlaybackRequest(channel, "https://www.yangshipin.cn/tv/home#kantv-cctv1")
-        lateinit var web: RouteSession
+        val backup = PlaybackRequest(channel, "https://example.invalid/backup")
         fun finish() {
             collector.finish()?.let(records::add)
         }
@@ -189,16 +219,11 @@ class PlaybackFeedbackTest {
                 collector.recordNativeFailure(kind)
                 finish()
             },
-            onOfficialWeb = { session, _ ->
-                assertEquals(FeedbackFailReason.HTTP_403, records.single().failReason)
-                finish()
-                web = session
-            },
         )
-        coordinator.select(listOf(native, page))
+        coordinator.select(listOf(native, backup))
         collector.begin(key)
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
-        assertTrue(coordinator.acceptsOfficialWebResult(web.sessionId, web.routeGeneration))
+        assertEquals(FeedbackFailReason.HTTP_403, records.single().failReason)
         collector.onFirstFrame()
         coordinator.stop()
 

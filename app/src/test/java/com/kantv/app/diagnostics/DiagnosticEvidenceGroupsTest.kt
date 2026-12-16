@@ -6,10 +6,6 @@ import org.junit.Test
 
 /**
  * 证据组（v11 新增）的构造合法性。
- *
- * 存在理由：2026-09-15 实测踩过一次——`GeckoVisualOutputSignal` 的枚举名是 `VISIBLE_DETAIL`，
- * 而诊断白名单用的是 `DETAIL`，直接落 `name` 会在采样循环里抛 `require`，
- * **导致采样协程被取消、app 反复崩溃重启**。这里把"默认值 + 允许值"钉死，防止再漂移。
  */
 class DiagnosticEvidenceGroupsTest {
     @Test
@@ -26,7 +22,6 @@ class DiagnosticEvidenceGroupsTest {
 
     @Test
     fun everyVisualOutcomeReachingTheJournalIsWhitelisted() {
-        // 与 GeckoVisualOutputSignal → 白名单值的映射保持一致（映射在宿主里，此处校验取值域）。
         val allowed = listOf("DETAIL", "FLAT_NEUTRAL", "FLAT_OTHER", "NO_SAMPLE")
         allowed.forEach { outcome ->
             val values = DiagnosticPlaybackValues(

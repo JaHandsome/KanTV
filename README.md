@@ -1,6 +1,6 @@
 # KanTV
 
-KanTV 是 Android TV 直播客户端，支持导入自己的 M3U 播放列表和浏览内置官网频道。可选服务端位于 `server/`，提供列表生成、线路健康检查与 Hub 接口；客户端和服务端在同一仓库维护。
+KanTV 是极简的 Android TV 原生直播客户端（纯 Media3 引擎），支持在运行期直接配对自己的家庭服务（Hub）或导入自己的 M3U 播放列表与本地文件。可选服务端位于 `server/`，提供列表生成、线路健康检查与 Hub 接口；客户端和服务端在同一仓库维护。
 
 源码、FFmpeg r2 构建材料和首个公开 APK 测试版一并提供。仓库及通用 APK 不附带私人播放源、订阅凭据或家庭服务器配对；只使用客户端无需部署服务端。
 
@@ -13,7 +13,7 @@ KanTV 是 Android TV 直播客户端，支持导入自己的 M3U 播放列表和
 - [arm64-v8a APK](https://github.com/JaHandsome/KanTV/releases/download/v0.2.41-rc1/com.kantv.app-v54-arm64-v8a.apk)
 - [armeabi-v7a APK](https://github.com/JaHandsome/KanTV/releases/download/v0.2.41-rc1/com.kantv.app-v54-armeabi-v7a.apk)
 
-需要 Android 8.0 / API 26 或更新版本。客户端可独立使用，不需要 NAS：在设置内选择已适配的官网频道，或导入自己有权使用的 M3U。频道目录只包含应用已适配的频道；不支持自动解析任意网页，也不保证所有频道、线路或设备均可播放。NAS 是可选的额外列表与 Hub 服务，见[服务端部署说明](server/deploy/README.md)。
+需要 Android 8.0 / API 26 或更新版本。当前主分支已移除 GeckoView 浏览器内核与内置官网频道，客户端可独立使用，不需要 NAS：首次打开后可在引导页或管理中连接自己的家庭服务，或导入自己有权使用的 M3U 订阅与本地文件。仓库与通用 APK 不内置任何播放源；NAS 是可选的额外列表与 Hub 服务，见[服务端部署说明](server/deploy/README.md)。
 
 发行 tag 对应本次 APK 使用的精确源码提交；发行附件中的 `kantv-source.tar.gz` 与该 APK 绑定。后续 `main` 上的文档或发布权限修复不属于这个 APK 的构建来源，不能用可变的 `main` 当前版本替代 tag 和发行附件。此公开测试版不改变家庭稳定更新入口。签名、SHA256、构建来源及测试覆盖见 [APK 发布说明](docs/APK_RELEASE.md)。
 
@@ -35,15 +35,17 @@ cd KanTV
 ./gradlew :app:assembleDebug -Pkantv.abi=armeabi-v7a
 ```
 
-两种构建使用同一输出路径；需要保留两个包时，先保存前一个产物。将开发包安装到自己的测试设备后，可浏览官网目录，或在设置中导入自己的 M3U。ABI 选择、SDK 安装、签名与常见问题见 [构建与实例配置](docs/CONFIGURATION.md)。
+两种构建使用同一输出路径；需要保留两个包时，先保存前一个产物。将开发包安装到自己的测试设备后，可在首次引导页或管理中连接家庭服务，或导入自己的 M3U 订阅与本地文件。ABI 选择、SDK 安装、签名与常见问题见 [构建与实例配置](docs/CONFIGURATION.md)。
 
-## 客户端：直接选择官网频道
+## 客户端：连接家庭服务或添加自己的列表
 
-首次启动会在本机准备已适配的官网频道目录，无需先导入 M3U，也无需部署 NAS。实际播放仍取决于官网服务、网络、账号权限与设备支持。
+通用 APK 首次打开展示居中欢迎引导页，提供三个直达入口：
 
-在设置中打开“选择官网频道”，选择央视频、广东荔枝网或第一财经官网，勾选需要的频道后添加；也可全部选择。直接粘贴已支持站点的首页会打开该站目录，粘贴已支持的频道链接会定位对应频道。重复添加会合并已有来源，添加操作不会自动切换当前播放。
+- **连接家庭服务**：在应用内填写局域网服务地址（如 `http://192.168.1.10:8420` 或 `hub.local:8420`，公网地址须使用 HTTPS）及可选播放反馈密钥，验证连通后自动同步精养的高清多线路池。
+- **添加网络列表**：导入一个或多个自己有权使用的标准 `#EXTM3U` 订阅链接，同名频道自动合并为多条备用线路；无后台爬虫，仅在观看中按持续稳定播放与失败冷却自动优化本地选线顺序。
+- **导入本地文件**：从电视或盒子本地存储导入标准 M3U 文件。
 
-目录只列出应用已经适配的频道，不代表实时扫描官网全部节目。未知频道或不支持的官网页面会给出提示；自己的 M3U 订阅和本地 M3U 文件仍可单独导入。具体步骤、支持的链接与限制见 [官网频道使用说明](docs/OFFICIAL_WEBSITES.md)。
+历史版本的内置官网网页播放（GeckoView）已退役，升级启动时会自动无感清理旧库中的官网网页来源并保留用户的自建订阅与观看记录；历史说明见 [官网频道退役说明](docs/OFFICIAL_WEBSITES.md)。
 
 ## 可选：部署自己的列表服务
 
@@ -82,7 +84,7 @@ NAS 上的固定内网媒体来源可按 [显式内网授权](server/deploy/READ
 仓库提供统一的验证入口 `tools/verify.py`（Python 3.12 标准库，与 `.github/workflows/ci.yml` 对齐），在仓库根目录运行：
 
 ```sh
-# 快速离线检查（隐私树/历史、工具单测、release_local.sh 语法、Gecko JS 检查、服务端离线单测、诊断接收器单测）
+# 快速离线检查（隐私树/历史、工具单测、release_local.sh 语法、服务端离线单测、诊断接收器单测）
 python3.12 tools/verify.py --fast
 
 # Android 调试单测、APK 构建与 Lint
@@ -95,7 +97,7 @@ python3.12 tools/verify.py --release-check
 python3.12 tools/verify.py --all
 ```
 
-服务端没有 pip 依赖（由 `server/tests/test_stdlib_only.py` 静态守卫）；CI 与 Docker 镜像统一使用 Python 3.12，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
+服务端没有 pip 依赖（由 `server/tests/test_stdlib_only.py` 静态守卫）；CI 与 Docker 镜像统一使用 Python 3.12，TLS 回归需本机 `openssl`。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
 
 安装并启动本机 Docker 后，还可运行内网源授权的完整合成验收；CI 的 `server-docker` 任务执行相同入口：
 

@@ -330,8 +330,11 @@ class HubSubscriptionStore(
 ) {
     private val mutation = Mutex()
     private val sequence = AtomicLong()
-    private var clearEpoch = 0L
+    @Volatile private var clearEpoch = 0L
     private var activeAttempt: HubAttempt? = null
+
+    // 即使断开再连到同一地址，旧请求也不能写回新目录。
+    internal val generation: Long get() = clearEpoch
 
     fun state(): HubSubscriptionState = persistence.read() ?: HubSubscriptionState()
 
@@ -343,10 +346,9 @@ class HubSubscriptionStore(
      */
     internal suspend fun <T> mutate(block: suspend () -> T): T = mutation.withLock { block() }
 
-    internal fun recordAttempt(nowMs: Long): HubAttempt {
-        val previous = state()
-        // 强制同步可以覆盖正在拉取的请求。取消最新请求时不能恢复一个失效的 UPDATING。
-        val baseline = if (previous.status == HubSubscriptionStatus.UPDATING) {
+    // 强制同步与配对都能取代正在拉取的请求，回滚时不能恢复失效的 UPDATING。
+    private fun attemptBaseline(previous: HubSubscriptionState): HubSubscriptionState =
+        if (previous.status == HubSubscriptionStatus.UPDATING) {
             activeAttempt?.previous ?: previous.copy(
                 lastAttemptAtMs = 0L,
                 status = if (previous.hasSuccessfulSubscription) {
@@ -358,7 +360,10 @@ class HubSubscriptionStore(
         } else {
             previous
         }
-        val attempt = HubAttempt(sequence.incrementAndGet(), clearEpoch, baseline)
+
+    internal fun recordAttempt(nowMs: Long): HubAttempt {
+        val previous = state()
+        val attempt = HubAttempt(sequence.incrementAndGet(), clearEpoch, attemptBaseline(previous))
         persistence.writeMetadata(
             previous.copy(lastAttemptAtMs = nowMs, status = HubSubscriptionStatus.UPDATING, nextRetryAtMs = 0L),
         )
@@ -474,7 +479,17 @@ class HubSubscriptionStore(
     }
 
     /** 清空订阅元数据与 payload 文件（升级残留防御）；不碰 Room 目录、EPG 与用户订阅。 */
-    suspend fun clear() = mutation.withLock {
+    suspend fun clear() = mutate { clearLocked() }
+
+    /** 配对发布同样会取代旧请求，即使端点未变也不能让旧响应覆盖新正文。 */
+    internal fun supersedeAttemptLocked(): HubSubscriptionState {
+        val baseline = attemptBaseline(state())
+        activeAttempt = null
+        return baseline
+    }
+
+    /** 配对和断开已在 mutate 内，不能重复获取非重入锁。 */
+    internal fun clearLocked() {
         clearEpoch++
         activeAttempt = null
         persistence.clear()
