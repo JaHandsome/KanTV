@@ -188,11 +188,11 @@ object HubSubscriptionParser {
         }
         val key = value.opt("k") as? String ?: return null
         val kid = value.opt("kid") as? String ?: return null
-        if (!isHex(key) || !isHex(kid)) return null
+        if (!isHex128(key) || !isHex128(kid)) return null
         return HubClearKey(key, kid)
     }
 
-    private fun isHex(value: String): Boolean = value.isNotEmpty() && value.length % 2 == 0 &&
+    private fun isHex128(value: String): Boolean = value.length == 32 &&
         value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
     private fun decodeOctets(value: String): String? {

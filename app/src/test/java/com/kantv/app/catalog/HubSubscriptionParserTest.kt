@@ -52,6 +52,15 @@ class HubSubscriptionParserTest {
         assertEquals(HubClearKey("ffeeddccbbaa99887766554433221100", "00112233445566778899aabbccddeeff"), clearKey(jwk))
     }
 
+    @Test fun flatKeyAndKidEachRequireExactly128Bits() {
+        val valid = "aB".repeat(16)
+        assertEquals(HubClearKey(valid, valid), clearKey("""{"k":"$valid","kid":"$valid"}"""))
+        for (invalid in listOf("ab".repeat(15), "ab".repeat(17), "zz".repeat(16))) {
+            assertNull(clearKey("""{"k":"$invalid","kid":"$valid"}"""))
+            assertNull(clearKey("""{"k":"$valid","kid":"$invalid"}"""))
+        }
+    }
+
     @Test fun malformedJwkOrIncompleteFlatKeyIsNeverPlayable() {
         val key = "_-7dzLuqmYh3ZlVEMyIRAA"
         val kid = "ABEiM0RVZneImaq7zN3u_w"

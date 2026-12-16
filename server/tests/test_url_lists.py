@@ -22,7 +22,7 @@ from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, SCHEMA_VERSION, _apply_d
                         _post_migrate_v5)  # noqa: E402
 from app.discovery import (CLEARKEY_KEYFORMAT, DASH_CLEARKEY_CAPS,     # noqa: E402
                            SourceDiscovery, UrlListProvider)
-from app.parser import ChannelParser                                   # noqa: E402
+from app.parser import ChannelParser, clearkey_kid                     # noqa: E402
 
 SETTINGS = {
     'signed_url_params': ['expires', 'token', 'sign'],
@@ -130,6 +130,27 @@ class TestParseKodiprop(unittest.TestCase):
                     + skipped + '\n#EXTINF:-1,B\nhttp://h/next.mpd')
             self.assertEqual(ChannelParser.parse_kodiprop(text), {})
 
+    def test_prefix_after_skipped_entry(self):
+        prefix = '#KODIPROP:inputstream.adaptive.manifest_type=mpd\n'
+        old = '#KODIPROP:inputstream.adaptive.license_key={}\n'
+        for skipped in ('\n', old + '\n', old + '#http://h/skipped.mpd\n'):
+            text = '#EXTINF:-1,A\n' + skipped + prefix + '#EXTINF:-1,B\nb\n'
+            found = ChannelParser.parse_kodiprop(text)
+            self.assertEqual(list(found), ['b'])
+            self.assertEqual(found['b']['manifest_type'], 'mpd')
+            self.assertIsNone(found['b']['license_key'])
+
+    def test_unseparated_properties_stay_with_skipped_entry(self):
+        prop = '#KODIPROP:inputstream.adaptive.license_key={}\n'
+        for entry in (prop + '#EXTINF:-1,A\n', '#EXTINF:-1,A\n' + prop):
+            self.assertEqual(ChannelParser.parse_kodiprop(entry + '#EXTINF:-1,B\nb\n'), {})
+
+    def test_blank_lines_preserve_properties_within_one_entry(self):
+        prop = '#KODIPROP:inputstream.adaptive.manifest_type=mpd\n'
+        for entry in (prop + '\n#EXTINF:-1,A\n', '#EXTINF:-1,A\n' + prop + '\n'):
+            found = ChannelParser.parse_kodiprop(entry + 'a\n')
+            self.assertEqual(found['a']['manifest_type'], 'mpd')
+
     def test_bad_json_no_raise(self):
         text = ('#EXTM3U\n#EXTINF:-1,x\n'
                 '#KODIPROP:inputstream.adaptive.license_key={oops\nhttp://h/x.mpd\n')
@@ -186,9 +207,15 @@ class TestUrlListProvider(unittest.TestCase):
         self.assertNotIn('drm_key', by_url[URL_J_1])
         self.assertIn(URL_C, by_url)
 
+    def test_jwk_requires_oct(self):
+        pair = {'k': GOOD_KID_B64, 'kid': KID2_B64}
+        self.assertEqual(clearkey_kid({'keys': [dict(pair, kty='oct')]}), KID2_HEX)
+        for jwk in (pair, dict(pair, kty='RSA'), dict(pair, kty='OCT')):
+            self.assertFalse(clearkey_kid({'keys': [jwk]}))
+
     def test_clearkey_requires_both_128_bit_values(self):
         provider = UrlListProvider(self.cfg, None)
-        jwk = {'k': GOOD_KID_B64 + '==', 'kid': KID2_B64}
+        jwk = {'kty': 'oct', 'k': GOOD_KID_B64 + '==', 'kid': KID2_B64}
         flat = {'k': GOOD_KID_HEX, 'kid': KID2_HEX.upper()}
         for obj in ({}, {'keys': []}, {'keys': [None]}, {'kid': KID2_HEX}, dict(flat, k='x'*32),
                     *({'keys': [dict(jwk, **{field: value})]} for field in ('k', 'kid')

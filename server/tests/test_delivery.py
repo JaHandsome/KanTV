@@ -26,7 +26,7 @@ from app.builder import OutputBuilder                        # noqa: E402
 from offline_fixtures import make_config  # noqa: E402
 from app.db import Database, utcnow                          # noqa: E402
 from app.delivery import (MEDIA3_DELIVERABLE_ROUTES,         # noqa: E402
-                          collect_deliverable_lines,
+                          active_routes, collect_deliverable_lines,
                           deliverable_container,
                           media3_deliverable_route,
                           parse_clearkey, route_of)
@@ -55,14 +55,14 @@ class TestDeliveryIsolation(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _add(self, url, key, profile='direct', status='active', av='video(TS:H.264视频)',
-             container='hls', encryption='', drm='', score=10):
+             container='hls', encryption='', drm='', score=10, drm_key=None):
         now = utcnow()
         self.db.execute(
             "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen, profile, container, encryption, drm)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " av, score, first_seen, last_seen, profile, container, encryption, drm, drm_key)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (url, url, key, key, 'test', status, av, score, now, now,
-             profile, container, encryption, drm))
+             profile, container, encryption, drm, drm_key))
         return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
 
     def _lineup(self, key, sid, rank):
@@ -124,7 +124,7 @@ class TestDeliveryIsolation(unittest.TestCase):
         """AC-5.5：schema_version + line 必填 url/container + 非 direct 带 profile。"""
         self._add('http://x/d3.m3u8', 'CCTV1', profile='direct')
         self._add('http://x/ck.mpd', 'CCTV1', profile='media3-json', container='dash',
-                  encryption='cenc', drm='clearkey')
+                  encryption='cenc', drm='clearkey', drm_key=LICENSE)
         OutputBuilder(self.cfg, self.db).build()
         path = os.path.join(self.cfg.output_dir, 'live.media3.json')
         self.assertTrue(os.path.isfile(path))
@@ -181,7 +181,7 @@ class TestDeliveryIsolation(unittest.TestCase):
         """缺陷防御：container 为 NULL 的线路，media3.json 输出必须非空（按 URL 推断）。"""
         self._add('http://x/null.m3u8', 'CCTV1', profile='direct', container=None)
         self._add('http://x/dash.mpd', 'CCTV1', profile='media3-json', container=None,
-                  encryption='cenc', drm='clearkey')
+                  encryption='cenc', drm='clearkey', drm_key=LICENSE)
         OutputBuilder(self.cfg, self.db).build()
         path = os.path.join(self.cfg.output_dir, 'live.media3.json')
         with open(path, encoding='utf-8') as f:
@@ -392,6 +392,24 @@ class TestCollectDeliverableLinesSharedLeaf(unittest.TestCase):
         self.db.execute(
             'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
             (key, sid, rank, utcnow()))
+
+    def _legacy_dash_rows(self):
+        dash = dict(profile='media3-json', container='dash', encryption='cenc', drm='clearkey')
+        for i, raw in enumerate((None, '{bad', '{"keys":[]}', LICENSE)):
+            sid = self._add('http://x/%d.mpd' % i, 'CCTV1', score=10 - i, drm_key=raw, **dash)
+            if i == 0:
+                self._lineup('CCTV1', sid, 0)
+
+    def test_invalid_dash_cannot_take_lineup_or_fallback_slot(self):
+        self._legacy_dash_rows()
+        lines = collect_deliverable_lines(self.db, ['CCTV1'], 1)
+        self.assertEqual([r['url'] for r in lines['CCTV1']], ['http://x/3.mpd'])
+
+    def test_active_routes_require_valid_dash_key(self):
+        self._legacy_dash_rows()
+        rows = list(active_routes(self.db))
+        self.assertEqual([r['url'] for r in rows], ['http://x/3.mpd'])
+        self.assertNotIn('drm_key', rows[0])
 
     def test_lineups路径过滤后才截断且保rank次序(self):
         # 3 条有效 + 1 条无效（FLV）混排：无效不占名额，截断取 rank 前 2

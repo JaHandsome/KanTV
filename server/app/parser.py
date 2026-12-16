@@ -96,6 +96,8 @@ def clearkey_kid(obj):
         if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
             return ''
         jwk = keys[0]
+        if jwk.get('kty') != 'oct':
+            return ''
         kid = _b64_url_decode16(jwk.get('kid'))
         return kid.hex() if kid and _b64_url_decode16(jwk.get('k')) else ''
     for field in ('k', 'kid'):
@@ -177,6 +179,7 @@ class ChannelParser(object):
         逐行扫描；缓存当前生效的 KODIPROP（只认 ``inputstream.adaptive`` 的
         manifest_type / license_type / license_key）；**遇到 URL 行即把缓存绑定到该 URL
         并清空缓存**（防跨条目串味——KODIPROP 在 URL 前，不能取 EXTINF 的下一行）。
+        两条 EXTINF 之间没有 URL 时，只把空行或注释 URL 之后的新属性带给下一条。
 
         返回每个 URL 的**两个并列密钥键**（刻意并存，勿合并，勿"顺手归一"）：
         - ``license_key``：**原始字符串**（``license_key=`` 之后的原文），**逐字节保留** ——
@@ -194,13 +197,21 @@ class ChannelParser(object):
         """
         out = {}
         cur = {}
-        pending_extinf = False
+        # cur 属于当前 EXTINF，prefix 暂存可能属于下一条 EXTINF 的前置属性。
+        prefix = {}
         for raw in (playlist_text or '').splitlines():
             line = raw.strip()
             if line.startswith('#EXTINF'):
-                if pending_extinf:
-                    cur = {}
-                pending_extinf = True
+                cur = prefix or {}
+                prefix = None
+                continue
+            if not line:
+                if prefix is None:
+                    prefix = {}
+                continue
+            if line.startswith('#') and line[1:].lstrip().lower().startswith(('http://', 'https://')):
+                cur = {}
+                prefix = {}
                 continue
             if line.startswith('#KODIPROP'):
                 body = line.split(':', 1)[1] if ':' in line else ''
@@ -208,10 +219,13 @@ class ChannelParser(object):
                     k, v = body.split('=', 1)
                     short = KODIPROP_KEYS.get(k.strip())
                     if short:
-                        cur[short] = v.strip()
+                        target = cur if prefix is None else prefix
+                        target[short] = v.strip()
                 continue
-            if line and not line.startswith('#'):
-                pending_extinf = False
+            if not line.startswith('#'):
+                if prefix:
+                    cur.update(prefix)
+                prefix = {}
                 if cur:
                     raw_lk = cur.get('license_key')
                     obj = None

@@ -21,6 +21,7 @@ builder/hub 各自只做输出投影；`parse_clearkey` / `deliverable_container
 import json
 
 from app.db import DELIVERABLE_PROFILES, infer_container_from_url
+from app.parser import clearkey_kid
 from app.throughput import THROUGHPUT_FAIL_RATIO
 
 # route 枚举与 caps 枚举 v1 为**同一封闭集合**（契约 §3.1 / §5.1 逐字一致）。
@@ -130,6 +131,20 @@ def media3_deliverable_route(container, encryption, drm, url=''):
 
 # ================= 候选集取数（builder 与 hub 的唯一共享实现） =================
 
+def _row_route(row):
+    return media3_deliverable_route(row.get('container'), row.get('encryption'),
+                                    row.get('drm'), row.get('url'))
+
+
+def _has_clearkey(row):
+    return bool(clearkey_kid(parse_clearkey(row.get('drm_key'))))
+
+
+def _deliverable_line(row):
+    route = _row_route(row)
+    return route is not None and (route != 'dash-clearkey' or _has_clearkey(row))
+
+
 def lineup_slot_counts(db, channels):
     """每个频道在 lineups 表里的行数，含已死、音频和不可投递路由。
 
@@ -162,7 +177,7 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
       窗口期内，不得把死线/音频线投给电视端（P2-3）；
     - 按 `profile ∈ profiles`（默认 DELIVERABLE_PROFILES）过滤；
     - 按共享 `media3_deliverable_route` 过滤（None / FLV / 异族 DRM /
-      sample-aes / 未知容器一律不投递）；
+      sample-aes / 未知容器一律不投递），dash-clearkey 还须有有效的内联密钥；
     - **过滤后才截断 max_lines**：lineups 路径逐行截断、fallback SQL 刻意不写
       LIMIT（否则高分无效 route 会先占满名额、遮挡后续低分有效源；数据规模
       有限，全量取回后 Python 过滤是最小正确实现）。
@@ -182,8 +197,7 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'AND l.channel_key IN (%s) AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % (channel_marks, marks),
             channels + tuple(profiles)):
-        if media3_deliverable_route(r.get('container'), r.get('encryption'),
-                                    r.get('drm'), r.get('url')) is None:
+        if not _deliverable_line(r):
             continue
         lines = lines_by_key.setdefault(r['k'], [])
         if len(lines) < max_lines:
@@ -212,8 +226,7 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
         for key in short:
             picked = []
             for c in by_key.get(key, ()):
-                if media3_deliverable_route(c.get('container'), c.get('encryption'),
-                                            c.get('drm'), c.get('url')) is None:
+                if not _deliverable_line(c):
                     continue
                 picked.append(c)
                 if len(picked) >= max_lines:
@@ -291,10 +304,27 @@ def active_routes(db, channels=None, window=0):
         """ + samples + """
         FROM sources s WHERE status='active' AND av LIKE 'video%' AND
         """ + scope + ' ORDER BY channel_key, score DESC, id ASC', params)
+    candidates = []
+    dash_ids = []
     for row in rows:
         if row['profile'] not in DELIVERABLE_PROFILES:
             continue
-        if not media3_deliverable_route(row['container'], row['encryption'], row['drm'], row['url']):
+        route = _row_route(row)
+        if route is None:
+            continue
+        if route == 'dash-clearkey':
+            dash_ids.append(row['id'])
+        candidates.append((row, route))
+
+    # 只为 DASH 候选批量读取密钥，避免把密钥传给吞吐探测和重排任务。
+    valid_dash = set()
+    for start in range(0, len(dash_ids), 500):
+        batch = dash_ids[start:start + 500]
+        keys = db.query('SELECT id, drm_key FROM sources WHERE id IN (%s)'
+                        % ','.join('?' * len(batch)), tuple(batch))
+        valid_dash.update(key['id'] for key in keys if _has_clearkey(key))
+    for row, route in candidates:
+        if route == 'dash-clearkey' and row['id'] not in valid_dash:
             continue
         row['ratios'] = [float(x) for x in (row.pop('samples', '') or '').split(',') if x]
         yield row

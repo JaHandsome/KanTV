@@ -61,13 +61,11 @@ def delivery_profile(encryption, drm):
 def infer_container_from_url(url):
     """按 URL 路径后缀推断容器类型（唯一实现，迁移回填与 builder 兜底共用）。
 
-    规则：路径部分（`?` 之前）以 `.mpd` 结尾 -> 'dash'；`.flv` -> 'flv'；
-    其余（`.m3u8` / `.m3u` / 无扩展名）-> 'hls'。先 strip 再 lower，忽略签名 query。
-    DDL_V4 的 SQL 回填是本函数规则的等价 SQL 表达（SQL 无法 import Python），
-    tests 中以代表性 URL 断言两者结果一致，防漂移。
+    忽略片段和查询参数后，路径以 `.mpd` 结尾 -> 'dash'；`.flv` -> 'flv'；
+    其余（`.m3u8` / `.m3u` / 无扩展名）-> 'hls'。历史 DDL_V4 回填只忽略查询参数。
     """
     u = (url or '').strip().lower()
-    path = u.split('?', 1)[0]
+    path = u.partition('#')[0].partition('?')[0]
     if path.endswith('.mpd'):
         return 'dash'
     if path.endswith('.flv'):

@@ -123,16 +123,28 @@ class TestMedia3Clearkey(unittest.TestCase):
         self.assertIsNone(ln['key_uri'])
         self.assertIsNone(ln['license_uri'])
 
+    def test_key_present_requires_valid_pair(self):
+        row = {'drm': 'clearkey', 'drm_key': '{"keys":[]}'}
+        self.assertFalse(OutputBuilder._media3_line(row, 0)['key_present'])
+        row['drm_key'] = json.dumps({'k': '12' * 16, 'kid': 'ab' * 16})
+        self.assertTrue(OutputBuilder._media3_line(row, 0)['key_present'])
+
+    def test_invalid_keys_excluded_from_media3(self):
+        self.assertIsNone(self._line_by_url(NULLKEY_MPD))
+        self.assertIsNone(self._line_by_url(BADKEY_MPD))
+
     # 4
     def test_null_drm_key_yields_none(self):
-        ln = self._line_by_url(NULLKEY_MPD)
+        ln = OutputBuilder._media3_line(self.db.query_one(
+            'SELECT * FROM sources WHERE url=?', (NULLKEY_MPD,)), 0)
         self.assertIsNotNone(ln)
         self.assertIsNone(ln['clearkey'])
         self.assertFalse(ln['key_present'])
 
     # 5
     def test_bad_json_drm_key_yields_none_no_raise(self):
-        ln = self._line_by_url(BADKEY_MPD)
+        ln = OutputBuilder._media3_line(self.db.query_one(
+            'SELECT * FROM sources WHERE url=?', (BADKEY_MPD,)), 0)
         self.assertIsNotNone(ln)
         self.assertIsNone(ln['clearkey'])
         self.assertFalse(ln['key_present'])

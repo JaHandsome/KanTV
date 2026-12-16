@@ -53,6 +53,7 @@ class HealthMonitor(object):
         """
         h = self.cfg.settings['health']
         base_limit = int(h.get('probe_read_limit', 512))
+        url = url.partition('#')[0]
         container = infer_container_from_url(url)
         limit = base_limit if container == 'flv' else max(base_limit, _HLS_PROBE_INITIAL_LIMIT)
         t0 = time.monotonic()

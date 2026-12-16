@@ -19,6 +19,7 @@ from app.delivery import (collect_deliverable_lines, deliverable_container,
                           lineup_slot_counts, migration_waiting, parse_clearkey)
 from app.hub import Hub
 from app.logutil import get_logger
+from app.parser import clearkey_kid
 
 log = get_logger('builder')
 
@@ -166,7 +167,7 @@ class OutputBuilder(object):
         - ``clearkey``：``drm_key`` 列（清单内联密钥 JSON）经 ``json.loads`` 后的**对象**，
           base64url **原样保留**（服务端不改写；客户端直接 ``LocalMediaDrmCallback``）。
           ``drm_key`` 为 NULL / 非 JSON 字符串 -> ``clearkey`` 输出 ``None``（**均不抛异常**）。
-        - ``key_present``：``drm=='clearkey'`` 且 ``clearkey`` 解析为非空对象 -> ``True``（首次有取值）。
+        - ``key_present``：仅当 ``drm=='clearkey'`` 且内联 k、kid 通过 128 位校验时为 True。
         - ``key_uri`` / ``license_uri``：源侧无 license URL，**恒 None**。
 
         防御（缺陷修复）：container 为 NULL/空时用共享叶子 `delivery.deliverable_container`
@@ -186,7 +187,7 @@ class OutputBuilder(object):
             'drm': drm,
             'keyformat': g('keyformat') or '',
             'kid': g('kid') or '',
-            'key_present': bool(drm == 'clearkey' and clearkey),
+            'key_present': bool(drm == 'clearkey' and clearkey_kid(clearkey)),
             'key_uri': None,
             'license_uri': None,
             'clearkey': clearkey,

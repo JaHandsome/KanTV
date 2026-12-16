@@ -400,6 +400,16 @@ class VerifyPassTests(_Harness):
 
 
 class PackTests(_Harness):
+    def test_read_only_apk_needs_no_chmod(self):
+        with tempfile.NamedTemporaryFile(dir=self.dir) as apk:
+            os.chmod(apk.name, 0o444)
+            with mock.patch.object(os, "fchmod") as chmod:
+                lan_release.make_apk_readable(apk.name)
+            chmod.assert_not_called()
+            os.chmod(apk.name, 0o600)
+            lan_release.make_apk_readable(apk.name)
+            self.assertEqual(os.stat(apk.name).st_mode & 0o777, 0o644)
+
     def test_already_readable_apk_needs_no_owner_permission(self):
         with tempfile.NamedTemporaryFile(dir=self.dir) as apk:
             for mode in (0o644, 0o664):

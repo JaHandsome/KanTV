@@ -16,7 +16,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from offline_fixtures import make_config  # noqa: E402
-from app.db import Database, utcnow                # noqa: E402
+from app.db import Database, infer_container_from_url, utcnow  # noqa: E402
 from app.health import HealthMonitor  # noqa: E402
 from app.throughput import (effective_window_ratio, is_slow_window, is_transport_reason,
                             throughput_window_factor)  # noqa: E402
@@ -612,6 +612,16 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(self.db.query_one(
             'SELECT COUNT(*) AS c FROM health_checks WHERE source_id=?', (sid,))['c'], 1)
         self.assertFalse(self._in_lineups(sid))
+
+    def test_container_ignores_fragment(self):
+        for path, expected in (('live.mpd#frag', 'dash'), ('live.flv#frag', 'flv'),
+                               ('live#fake.mpd', 'hls'), ('live.mpd#x?y', 'dash')):
+            self.assertEqual(infer_container_from_url('http://x/' + path), expected)
+
+    def test_probe_removes_only_fragment(self):
+        url = 'http://x/live.mpd?q=a%23b'
+        monitor = self._monitor([], routes={url: (200, b'<MPD type="dynamic"/>', '')})
+        self.assertTrue(monitor.probe_alive(url + '#frag')[0])
 
     def test_probe_alive_hls_single_fetch_up_to_64k(self):
         """HLS 探活单次拉取（最多 64 KiB），>512B 播放列表不得触发第二次 TCP/TLS 请求。"""

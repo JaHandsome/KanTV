@@ -22,7 +22,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.builder import OutputBuilder                     # noqa: E402
-from offline_fixtures import make_config  # noqa: E402
+from offline_fixtures import LICENSE, make_config  # noqa: E402
 from app.db import Database, utcnow  # noqa: E402
 from app.schema import SCHEMA_VERSION  # noqa: E402
 
@@ -53,14 +53,14 @@ class TestAcceptanceP0(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _add(self, url, key, profile='direct', status='active', av='video(TS:H.264视频)',
-             container='hls', encryption='', drm='', score=10):
+             container='hls', encryption='', drm='', score=10, drm_key=None):
         now = utcnow()
         self.db.execute(
             "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen, profile, container, encryption, drm)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " av, score, first_seen, last_seen, profile, container, encryption, drm, drm_key)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (url, url, key, key, 'test', status, av, score, now, now,
-             profile, container, encryption, drm))
+             profile, container, encryption, drm, drm_key))
 
     def _seed_mixed(self):
         """混合数据集：明文 / AES-128 / DRM 各态，验证隔离与契约。"""
@@ -71,7 +71,7 @@ class TestAcceptanceP0(unittest.TestCase):
                   encryption='cenc', drm='widevine', score=99)
         self._add('http://h4/cctv2.m3u8', 'CCTV2', profile='direct')
         self._add('http://h5/cctv2-ck.mpd', 'CCTV2', profile='media3-json', container='dash',
-                  encryption='cenc', drm='clearkey')
+                  encryption='cenc', drm='clearkey', drm_key=LICENSE)
         # TVB翡翠台：只有非 direct 线路 -> live.txt 整体缺席（AC-5.2）
         self._add('http://h6/fct.mpd', 'TVB翡翠台', profile='need-key', container='dash',
                   encryption='cenc', drm='widevine')
