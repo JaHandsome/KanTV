@@ -20,7 +20,7 @@ import android.widget.TextView
 import androidx.core.view.setPadding
 import com.kantv.app.R
 
-/** 两个播放宿主共用的浮层、字号与遥控焦点样式。 */
+/** 浮层、字号与遥控焦点样式。 */
 class ScreenUi(private val context: Context) {
     val ink = context.getColor(R.color.tv_black)
     val textColor = context.getColor(R.color.tv_text)

@@ -1380,6 +1380,9 @@ class MainActivity : AppCompatActivity() {
         override fun currentChannel() = this@MainActivity.currentChannel()
         override fun play(channel: ChannelEntity) = this@MainActivity.play(channel)
         override fun showSettings() = settingsPanel.showSettings()
+        override fun showHubSettings() = settingsPanel.showHub()
+        override fun showImportAddress() = settingsPanel.showAdvanced()
+        override fun chooseFile() = choosePlaylistFile()
         override fun recentChannelIds() = this@MainActivity.recentChannelIds
         override fun favoriteChannelIds() = this@MainActivity.favoriteChannelIds
     }
@@ -1518,9 +1521,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun showStatus(text: String) = this@MainActivity.showStatus(text)
         override fun importFromUrl(url: String) = this@MainActivity.importFromUrl(url)
-        override fun chooseFile() {
-            filePicker.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain", "*/*"))
-        }
+        override fun chooseFile() = choosePlaylistFile()
 
         override fun installUpdate(onProgress: (String) -> Unit) {
             val origin = screen
@@ -1598,6 +1599,10 @@ class MainActivity : AppCompatActivity() {
      */
     private suspend fun ensureDefaultNasSubscription() {
         if (!PlaybackUxPolicy.shouldAutoImportDefaultNasM3u(HubWiring.isHubConfigured(this))) return
+    }
+
+    private fun choosePlaylistFile() {
+        filePicker.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain", "*/*"))
     }
 
     private fun importFromUrl(url: String) {

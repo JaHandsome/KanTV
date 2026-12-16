@@ -2,7 +2,10 @@ package com.kantv.app.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Typeface
+import android.graphics.drawable.StateListDrawable
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -15,6 +18,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.setPadding
 import com.kantv.app.BuildConfig
+import com.kantv.app.R
 import com.kantv.app.catalog.HubConfigSource
 import com.kantv.app.catalog.HubEndpointError
 import com.kantv.app.catalog.HubEndpointPolicy
@@ -96,7 +100,7 @@ class SettingsOverlayPanel(
         val advancedButton = ui.tvButton("高级管理") { showAdvanced() }
         settingsUpdateButton = updateButton
         panel.addView(channelListButton)
-        panel.addView(ui.tvButton("家庭服务") { showHub() })
+        panel.addView(ui.tvButton(familyServiceButtonLabel(host.isHubConfigured)) { showHub() })
         panel.addView(updateButton)
         panel.addView(advancedButton)
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
@@ -147,51 +151,136 @@ class SettingsOverlayPanel(
         host.open(Page.HUB)
         val panel = ui.pagePanel()
         panel.addView(ui.pageTitle("家庭服务"))
-        val source = when (host.hubConfigSource) {
-            HubConfigSource.NONE -> "未连接"
-            HubConfigSource.BUNDLED -> "已使用应用内置地址"
-            HubConfigSource.USER -> "已配对"
-        }
         val hasToken = host.hubHasStoredToken
-        panel.addView(ui.body(if (hasToken) "$source · 已保存反馈密钥" else "$source · 未启用播放反馈"))
-        panel.addView(ui.body("填写家庭服务地址即可同步频道。公网地址请使用 HTTPS。"))
-        val endpoint = hubField("服务地址，例如 hub.local:8420", InputType.TYPE_TEXT_VARIATION_URI)
+        panel.addView(hubStatusRow(hasToken))
+        panel.addView(ui.body("填写服务地址即可同步频道；公网地址请使用 HTTPS。"))
+        panel.addView(fieldLabel("服务地址"))
+        val endpoint = hubField(HUB_ADDRESS_HINT, InputType.TYPE_TEXT_VARIATION_URI)
         endpoint.setText(host.hubEndpoint)
+        panel.addView(endpoint)
+        panel.addView(fieldLabel("反馈密钥 · 选填"))
         val token = hubField(
-            if (hasToken) "留空保留原地址密钥，换址需重新填写" else "反馈密钥（选填）",
+            if (hasToken) "留空保留原密钥，换地址需重新填写" else "可留空",
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
         )
-        endpoint.nextFocusDownId = token.id
-        token.nextFocusUpId = endpoint.id
-        panel.addView(endpoint)
         panel.addView(token)
-        val status = ui.body(message.orEmpty())
+        val status = ui.body(message.orEmpty()).apply {
+            setTextColor(ui.textColor)
+            visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
         panel.addView(status)
-        val report: (String) -> Unit = { if (status.isAttachedToWindow) status.text = it }
-        val connect = ui.tvButton("连接并同步频道") {
+        val report: (String) -> Unit = {
+            if (status.isAttachedToWindow) {
+                status.visibility = View.VISIBLE
+                status.text = it
+            }
+        }
+        val connect = primaryButton("连接并同步频道") {
             val update = if (token.text.isEmpty()) HubTokenUpdate.KeepExisting else HubTokenUpdate.Set(token.text.toString())
             token.text.clear()
             host.connectHub(endpoint.text.toString(), update, report)
         }
-        connect.id = View.generateViewId()
-        token.nextFocusDownId = connect.id
-        connect.nextFocusUpId = token.id
         panel.addView(connect)
-        if (hasToken) {
-            panel.addView(ui.tvButton("清除当前服务的反馈密钥") {
+        val clearToken = if (hasToken) {
+            ui.tvButton("清除反馈密钥") {
                 token.text.clear()
                 host.connectHub(host.hubEndpoint, HubTokenUpdate.Clear, report)
-            })
+            }.also { panel.addView(it) }
+        } else {
+            null
         }
-        if (host.isHubConfigured) {
-            panel.addView(ui.tvButton("断开家庭服务，保留自建列表") {
+        val disconnect = if (host.isHubConfigured) {
+            ui.tvButton("断开家庭服务") {
                 token.text.clear()
                 host.disconnectHub(report)
-            })
+            }.also { panel.addView(it) }
+        } else {
+            null
         }
-        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        val back = ui.tvButton("返回管理") { showSettings() }
+        panel.addView(back)
+        linkFocusChain(listOfNotNull(endpoint, token, connect, clearToken, disconnect, back))
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(600, Gravity.CENTER))
         panel.post { endpoint.requestFocus() }
+    }
+
+    /** 顶部状态条：高对比圆点 + 状态词 + 当前地址与反馈状态，3 米外一眼可读。 */
+    private fun hubStatusRow(hasToken: Boolean): View {
+        val source = host.hubConfigSource
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ui.capsule()
+            setPadding(ui.dp(18), ui.dp(10), ui.dp(18), ui.dp(10))
+            layoutParams = LinearLayout.LayoutParams(matchSize, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = ui.dp(12)
+            }
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceStatusDot(source)
+                    setTextColor(familyServiceStatusColor(source))
+                    textSize = 16f
+                    isSingleLine = true
+                },
+            )
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceStatusLabel(source)
+                    setTextColor(ui.textColor)
+                    textSize = 18f
+                    setTypeface(typeface, Typeface.BOLD)
+                    isSingleLine = true
+                    setPadding(ui.dp(8), 0, 0, 0)
+                },
+            )
+            addView(
+                TextView(activity).apply {
+                    text = familyServiceDetailText(source, host.hubEndpoint, hasToken)
+                    setTextColor(ui.muted)
+                    textSize = 15f
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(ui.dp(12), 0, 0, 0)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+        }
+    }
+
+    private fun familyServiceStatusColor(source: HubConfigSource): Int = when (source) {
+        HubConfigSource.USER -> activity.getColor(R.color.tv_live)
+        HubConfigSource.BUNDLED -> ui.accent
+        HubConfigSource.NONE -> ui.muted
+    }
+
+    private fun fieldLabel(text: String) = TextView(activity).apply {
+        this.text = text
+        setTextColor(ui.muted)
+        textSize = 14f
+        isSingleLine = true
+        setPadding(ui.dp(4), 0, 0, ui.dp(6))
+    }
+
+    /** 主按钮：未聚焦带一道漆金细描边，聚焦仍统一为暖象牙底 + 墨色字。 */
+    private fun primaryButton(label: String, action: () -> Unit): Button =
+        ui.tvButton(label, action = action).apply {
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), ui.rounded(ui.textColor, 12))
+                addState(
+                    intArrayOf(),
+                    ui.rounded(ui.item, 12).apply { setStroke(ui.dp(1).coerceAtLeast(1), ui.accent) },
+                )
+            }
+        }
+
+    /** 焦点链闭环：上下键在整页控件之间顺序走完并回到起点，不会断在中间。 */
+    private fun linkFocusChain(views: List<View>) {
+        if (views.isEmpty()) return
+        views.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
+        views.forEachIndexed { index, view ->
+            view.nextFocusDownId = views[(index + 1) % views.size].id
+            view.nextFocusUpId = views[(index - 1 + views.size) % views.size].id
+        }
     }
 
     private fun hubField(label: String, variation: Int) = EditText(activity).apply {
@@ -208,7 +297,7 @@ class SettingsOverlayPanel(
         setPadding(ui.dp(14))
         background = ui.fieldBackground(focused = false)
         setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
-        layoutParams = LinearLayout.LayoutParams(matchSize, ui.dp(56)).apply { bottomMargin = ui.dp(8) }
+        layoutParams = LinearLayout.LayoutParams(matchSize, ui.dp(52)).apply { bottomMargin = ui.dp(8) }
     }
 
     fun showUpdate(message: String? = null) {
@@ -262,7 +351,7 @@ class SettingsOverlayPanel(
             setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
         }
         panel.addView(input, LinearLayout.LayoutParams(matchSize, ui.dp(72)).apply { setMargins(0, ui.dp(12), 0, ui.dp(16)) })
-        val addAddress = ui.tvButton("添加网络地址") {
+        val addAddress = ui.tvButton("添加网络列表") {
             val value = input.text.toString().trim()
             if (value.isNotEmpty()) host.importFromUrl(value) else host.showStatus("请输入频道列表地址")
         }
@@ -270,7 +359,7 @@ class SettingsOverlayPanel(
         input.nextFocusDownId = addAddress.id
         addAddress.nextFocusUpId = input.id
         panel.addView(addAddress)
-        panel.addView(ui.tvButton("从本地文件导入") { host.chooseFile() })
+        panel.addView(ui.tvButton("导入本地文件") { host.chooseFile() })
         val hubBase = host.hubEndpoint.trimEnd('/')
         if (HubEndpointPolicy.validEndpoint(hubBase)) {
             panel.addView(
@@ -295,6 +384,26 @@ class SettingsOverlayPanel(
 }
 
 internal fun settingsTopLevelItems(): List<String> = listOf("频道列表", "家庭服务", "软件更新", "高级管理")
+
+internal const val HUB_ADDRESS_HINT = "例如 192.168.1.10:8420 或 hub.local:8420"
+
+internal fun familyServiceButtonLabel(configured: Boolean): String =
+    if (configured) "家庭服务 · 已连接" else "家庭服务 · 未连接"
+
+internal fun familyServiceStatusLabel(source: HubConfigSource): String = when (source) {
+    HubConfigSource.USER -> "已连接"
+    HubConfigSource.BUNDLED -> "应用内置"
+    HubConfigSource.NONE -> "未连接"
+}
+
+internal fun familyServiceStatusDot(source: HubConfigSource): String =
+    if (source == HubConfigSource.NONE) "○" else "●"
+
+internal fun familyServiceDetailText(source: HubConfigSource, endpoint: String, hasToken: Boolean): String {
+    val address = endpoint.trim().ifEmpty { "尚未填写服务地址" }
+    if (source == HubConfigSource.NONE) return address
+    return "$address · " + if (hasToken) "播放反馈已开启" else "播放反馈未开启"
+}
 
 internal fun hubPairingResultText(result: HubPairingResult): String = when (result) {
     is HubPairingResult.InvalidEndpoint -> when (result.reason) {

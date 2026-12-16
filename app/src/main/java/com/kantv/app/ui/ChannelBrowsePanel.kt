@@ -1,6 +1,7 @@
 package com.kantv.app.ui
 
 import android.app.Activity
+import android.graphics.Typeface
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -31,6 +32,9 @@ class ChannelBrowsePanel(
         fun currentChannel(): ChannelEntity?
         fun play(channel: ChannelEntity)
         fun showSettings()
+        fun showHubSettings()
+        fun showImportAddress()
+        fun chooseFile()
         fun recentChannelIds(): List<String>
         fun favoriteChannelIds(): List<String>
     }
@@ -61,14 +65,10 @@ class ChannelBrowsePanel(
         val current = host.currentChannel()
         groups = buildBrowseGroupEntries(host.channels(), host.recentChannelIds(), host.favoriteChannelIds())
         if (groups.isEmpty()) {
-            clearList()
-            card.removeAllViews()
-            card.addView(ui.body("还没有频道"))
-            val manage = ui.tvButton("前往管理") { host.showSettings() }
-            card.addView(manage)
-            manage.requestFocus()
+            showWelcome(card)
             return
         }
+        applyPanelLayout(centered = false)
         if (channelList == null) {
             card.removeAllViews()
             val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -102,6 +102,121 @@ class ChannelBrowsePanel(
         displayGroup(if (index >= 0) index else groups.indexOfFirst { it.title == null })
     }
 
+    /** 空态：居中的漆金三块欢迎卡；一旦有频道，updateChannelsInPlace 立刻恢复左侧单层频道条。 */
+    private fun showWelcome(card: LinearLayout) {
+        clearList()
+        card.removeAllViews()
+        applyPanelLayout(centered = true)
+        card.addView(brandHeader())
+        card.addView(ui.divider(topDp = 18, bottomDp = 16))
+        card.addView(
+            ui.body(WELCOME_GUIDE).apply {
+                gravity = Gravity.CENTER
+                textSize = 17f
+                setPadding(0, 0, 0, ui.dp(18))
+            },
+        )
+        val actions = welcomeActionLabels()
+        val connect = welcomeButton(actions[0]) { host.showHubSettings() }
+        val importUrl = welcomeButton(actions[1]) { host.showImportAddress() }
+        val importFile = welcomeButton(actions[2]) { host.chooseFile() }
+        val buttons = listOf(connect, importUrl, importFile)
+        buttons.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
+        connect.nextFocusDownId = importUrl.id
+        importUrl.nextFocusUpId = connect.id
+        importUrl.nextFocusDownId = importFile.id
+        importFile.nextFocusUpId = importUrl.id
+        buttons.forEach(card::addView)
+        card.post { if (connect.isAttachedToWindow) connect.requestFocus() }
+    }
+
+    /** 品牌区：三色漆块小徽标 + 主标题 + 漆金副标。 */
+    private fun brandHeader() = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        addView(brandMark())
+        addView(
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    TextView(activity).apply {
+                        text = "看电视"
+                        setTextColor(ui.textColor)
+                        textSize = 30f
+                        setTypeface(typeface, Typeface.BOLD)
+                        isSingleLine = true
+                    },
+                )
+                addView(
+                    TextView(activity).apply {
+                        text = "KANTV"
+                        setTextColor(ui.accent)
+                        textSize = 13f
+                        letterSpacing = 0.22f
+                        isSingleLine = true
+                        setPadding(0, ui.dp(2), 0, 0)
+                    },
+                )
+            },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = ui.dp(16) },
+        )
+    }
+
+    /** 松烟 / 暖白 / 朱红三块漆片 + 一枚漆金小菱徽。 */
+    private fun brandMark() = LinearLayout(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        val blocks = listOf(
+            ui.ink to true,
+            ui.textColor to false,
+            activity.getColor(R.color.tv_live) to false,
+        )
+        blocks.forEach { (color, outlined) ->
+            addView(
+                View(activity).apply {
+                    background = ui.rounded(color, 4).apply {
+                        if (outlined) setStroke(ui.dp(1).coerceAtLeast(1), ui.border)
+                    }
+                },
+                LinearLayout.LayoutParams(ui.dp(12), ui.dp(30)).apply { marginEnd = ui.dp(4) },
+            )
+        }
+        addView(
+            View(activity).apply {
+                background = ui.rounded(ui.accent, 2)
+                rotation = 45f
+            },
+            LinearLayout.LayoutParams(ui.dp(9), ui.dp(9)).apply { marginStart = ui.dp(6) },
+        )
+    }
+
+    private fun welcomeButton(label: String, action: () -> Unit): Button =
+        ui.pillRow(
+            label = label,
+            heightDp = WELCOME_BUTTON_HEIGHT_DP,
+            radiusDp = 14,
+            paddingHDp = 20,
+            marginVDp = WELCOME_BUTTON_MARGIN_DP,
+            textSp = 19f,
+            idleColor = ui.item,
+            action = action,
+        ).apply { gravity = Gravity.CENTER }
+
+    /** 空态居中留白；有频道时回到贴左的频道条宽度与边距。 */
+    private fun applyPanelLayout(centered: Boolean) {
+        val card = panel ?: return
+        if (centered) {
+            card.setPadding(ui.dp(32), ui.dp(30), ui.dp(32), ui.dp(30))
+            card.layoutParams = ui.floatingLayout(WELCOME_WIDTH_DP, Gravity.CENTER)
+        } else {
+            card.setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(18))
+            card.layoutParams = FrameLayout.LayoutParams(ui.channelPanelWidth(), MATCH_PARENT, Gravity.START).apply {
+                setMargins(ui.dp(28), ui.dp(28), 0, ui.dp(28))
+            }
+        }
+    }
+
     private fun displayGroup(index: Int) {
         val list = channelList ?: return
         val group = groups[index]
@@ -122,6 +237,8 @@ class ChannelBrowsePanel(
     }
 
     fun handleKey(keyCode: Int): Boolean {
+        // 空态没有列表可滚：上下与确认全部交给原生焦点系统，三个按钮之间直接切换。
+        if (groups.isEmpty()) return false
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 if (groups.size > 1) {
@@ -282,11 +399,18 @@ class ChannelBrowsePanel(
     companion object {
         const val GROUP_RECENTS = "最近观看"
         const val GROUP_FAVORITES = "我的收藏"
+        private const val WELCOME_WIDTH_DP = 520
+        private const val WELCOME_BUTTON_HEIGHT_DP = 56
+        private const val WELCOME_BUTTON_MARGIN_DP = 7
         private const val ROW_HEIGHT_DP = 52
         private const val ROW_MARGIN_DP = 3
         private const val ROW_TEXT_SP = 17f
     }
 }
+
+internal const val WELCOME_GUIDE = "连接家庭服务或添加频道列表，即可开始观看"
+
+internal fun welcomeActionLabels(): List<String> = listOf("连接家庭服务", "添加网络列表", "导入本地文件")
 
 internal data class BrowseGroupEntry(val title: String?, val channels: List<ChannelEntity>)
 

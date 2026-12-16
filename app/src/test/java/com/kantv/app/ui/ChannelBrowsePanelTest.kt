@@ -86,6 +86,16 @@ class ChannelBrowsePanelTest {
         assertTrue(buildBrowseGroupEntries(emptyList(), listOf("c1"), listOf("c1")).isEmpty())
     }
 
+    @Test fun welcomeCardOffersThreePlainActionsWithoutJargon() {
+        assertEquals(listOf("连接家庭服务", "添加网络列表", "导入本地文件"), welcomeActionLabels())
+        val forbidden = listOf("M3U", "Hub", "NAS", "频道枢纽", "回流凭据", "官网")
+        listOf(WELCOME_GUIDE, welcomeActionLabels().joinToString(" ")).forEach { text ->
+            forbidden.forEach { jargon ->
+                assertFalse("welcome copy leaked '$jargon': $text", text.contains(jargon))
+            }
+        }
+    }
+
     @Test fun singleLineRowsContainOnlyChannelNameAndMarkers() {
         assertEquals("★ 翡翠台", channelRowText("翡翠台", active = false, favorite = true))
         assertEquals("● ★ 翡翠台", channelRowText("翡翠台", active = true, favorite = true))
