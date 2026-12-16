@@ -7,31 +7,21 @@ import android.widget.Button
 import android.widget.FrameLayout
 
 internal enum class MenuItem(val label: String) {
-    MANAGE("管理"), EXIT("退出看电视"), CONFIRM("确认退出"), CANCEL("取消"),
+    MANAGE("管理"), EXIT("退出看电视"),
 }
 
-/** 退出只能从确认页触发，默认焦点落在取消，避免连按确认误退。 */
+/** 菜单页仅提供管理与退出，默认焦点在管理，选中退出后直接退出不再二次确认。 */
 internal class PlaybackMenuState(
     private val manage: () -> Unit,
     private val exit: () -> Unit,
-    private val dismiss: () -> Unit,
 ) {
-    var confirming = false
-        private set
-
-    val items: List<MenuItem>
-        get() = when {
-            confirming -> listOf(MenuItem.CONFIRM, MenuItem.CANCEL)
-            else -> listOf(MenuItem.MANAGE, MenuItem.EXIT)
-        }
+    val items: List<MenuItem> = listOf(MenuItem.MANAGE, MenuItem.EXIT)
 
     fun select(item: MenuItem) {
         if (item !in items) return
         when (item) {
             MenuItem.MANAGE -> manage()
-            MenuItem.EXIT -> confirming = true
-            MenuItem.CONFIRM -> exit()
-            MenuItem.CANCEL -> dismiss()
+            MenuItem.EXIT -> exit()
         }
     }
 }
@@ -42,9 +32,8 @@ internal class PlaybackMenuOverlay(
     private val ui: ScreenUi,
     manage: () -> Unit,
     exit: () -> Unit,
-    dismiss: () -> Unit,
 ) {
-    private val state = PlaybackMenuState(manage, exit, dismiss)
+    private val state = PlaybackMenuState(manage, exit)
     private val card = ui.cardPanel(paddingHDp = 18, paddingVDp = 18, radiusDp = 20)
     private var buttons = emptyList<Button>()
 
@@ -64,13 +53,12 @@ internal class PlaybackMenuOverlay(
                 marginVDp = 6,
                 textSp = 18f,
                 idleColor = ui.item,
-                idleTextColor = if (item == MenuItem.CONFIRM) ui.exitAccent else ui.textColor,
+                idleTextColor = if (item == MenuItem.EXIT) ui.exitAccent else ui.textColor,
             ) {
                 state.select(item)
-                if (item == MenuItem.EXIT) render()
             }.apply { gravity = Gravity.CENTER }.also { card.addView(it) }
         }
-        buttons[if (state.confirming) buttons.lastIndex else 0].requestFocus()
+        buttons.first().requestFocus()
     }
 
     fun handleKey(keyCode: Int): Boolean {

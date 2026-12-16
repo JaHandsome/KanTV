@@ -619,7 +619,6 @@ class MainActivity : AppCompatActivity() {
             this, root, ui,
             manage = { settingsPanel.showSettings() },
             exit = ::finish,
-            dismiss = ::showFullscreen,
         ).also { it.show() }
     }
 

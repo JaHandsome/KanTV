@@ -155,13 +155,15 @@ class ReviewInstrumentation : Instrumentation() {
             press(KeyEvent.KEYCODE_BACK)
             expectScreen("FULLSCREEN")
             press(KeyEvent.KEYCODE_BACK)
+            expectScreen("MENU", "管理")
+            press(KeyEvent.KEYCODE_BACK)
+            expectScreen("FULLSCREEN")
+            check(!activity.isFinishing) { "Back from menu must not finish playback" }
+            press(KeyEvent.KEYCODE_BACK)
             press(KeyEvent.KEYCODE_DPAD_DOWN)
             expectScreen("MENU", "退出看电视")
             press(KeyEvent.KEYCODE_DPAD_CENTER)
-            expectScreen("MENU", "取消")
-            press(KeyEvent.KEYCODE_DPAD_CENTER)
-            expectScreen("FULLSCREEN")
-            check(!activity.isFinishing) { "Cancel must not finish playback" }
+            check(activity.isFinishing) { "Exit must finish activity without confirmation" }
         } finally {
             runOnMainSync { activity.finish() }
         }
