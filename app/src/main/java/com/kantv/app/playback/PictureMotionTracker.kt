@@ -86,11 +86,11 @@ class PictureMotionTracker(
         if (signature == null || signature.isEmpty()) {
             return observation(PictureMotion.UNAVAILABLE, nowMs, captureMs)
         }
-        val reference = lastSignature
-        lastSignature = signature
         if (signature.average() < blackLuma) {
             return observation(PictureMotion.UNVERIFIABLE, nowMs, captureMs)
         }
+        val reference = lastSignature
+        lastSignature = signature
         if (reference == null || reference.size != signature.size) {
             // First judgeable frame of this generation is the baseline: the picture is verified now,
             // and stillness can only be claimed by a later sample.

@@ -84,10 +84,10 @@ class PlaybackCoordinator(
         val playing = activeRequests.getOrNull(activeSourceIndex) ?: return false
         val merged = buildList {
             add(playing)
-            fresh.requests.forEach { candidate -> if (candidate.uri != playing.uri) add(candidate) }
+            fresh.requests.forEach { candidate -> if (candidate != playing) add(candidate) }
         }
         if (fresh.fallbackOfficialWeb == currentNative.fallbackOfficialWeb &&
-            merged.map { it.uri } == activeRequests.map { it.uri }
+            merged == activeRequests
         ) return false
         activeRouteSession = session.copy(route = fresh.copy(requests = merged))
         activeRequests = merged
@@ -266,6 +266,9 @@ class PlaybackCoordinator(
 
     private fun switchToNextSourceInternal(reason: PlaybackDiagnosticReason) {
         activeSourceIndex++
+        terminalFailure = false
+        cooldownDueMs = null
+        recoveryGeneration++
         sourceGeneration++
         scheduler.cancelAll()
         startActiveSource(reason)
@@ -291,7 +294,8 @@ class PlaybackCoordinator(
         paused = false
         // A resume starts a new source epoch: intervals opened before it can never be extended.
         sourceGeneration++
-        healthPolicy.resume(elapsedRealtimeMs(), sourceGeneration)
+        lastPictureProgressAtMs = elapsedRealtimeMs()
+        healthPolicy.resume(lastPictureProgressAtMs, sourceGeneration)
         greyScreen.reset()
         if (terminalFailure) return
         if (cooldownDueMs != null) {
@@ -299,13 +303,8 @@ class PlaybackCoordinator(
             return
         }
         if (pendingRecoveryOnResume && activeSessionId != 0L) {
-            pendingRecoveryOnResume = false
-            openingStage = OpeningStage.CONNECTING
-            onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
-            engine?.reopen(activeSessionId)
+            reopenActiveSource()
             engine?.resume()
-            scheduleFirstFrameFallback()
-            emitFact(PlaybackDiagnosticReason.AUTO_REOPEN)
         } else {
             engine?.resume()
             if (activeSessionId != 0L) {
@@ -339,6 +338,12 @@ class PlaybackCoordinator(
     }
 
     private fun deactivateCurrentRoute(notifyIdle: Boolean) {
+        clearRouteState()
+        if (notifyIdle) engine?.stop() else engine?.stopForSelectionChange()
+        if (notifyIdle) onStateChanged(PlaybackUiState.Idle)
+    }
+
+    private fun clearRouteState() {
         scheduler.cancelAll()
         cooldownDueMs = null
         cooldownAttempt = 0
@@ -362,6 +367,7 @@ class PlaybackCoordinator(
                 sourceCountOverride = endedCount,
                 sourceHashOverride = endedHash,
             )
+            diagnostics.endSource(endedSession)
         }
         activeRouteSession = null
         activeSessionId = 0L
@@ -375,12 +381,7 @@ class PlaybackCoordinator(
         bufferingGeneration++
         frameProgressGeneration++
         stablePlaybackGeneration++
-        val oldEngine = engine
-        // 换台(notifyIdle=false)走软停止:会话身份复位、预检中止,但解码器/渲染链保持热备,
-        // 新源起播时直接复用;若下一路由是官网页或 Blocked,由 activateRoute 对应分支补硬停止。
-        // 真实停止(后台/退出/释放)才走 stop()。
-        if (notifyIdle) oldEngine?.stop() else oldEngine?.stopForSelectionChange()
-        if (notifyIdle) onStateChanged(PlaybackUiState.Idle)
+        unstableCandidateHandled = false
     }
 
     private fun ensureEngine(): PlaybackEngine {
@@ -397,7 +398,7 @@ class PlaybackCoordinator(
             diagnostics.record(event.sessionId, null, DiagnosticType.STALE_EVENT_DROPPED)
             return
         }
-        if (paused || cooldownDueMs != null || terminalFailure) return
+        if (paused || pendingRecoveryOnResume || cooldownDueMs != null || terminalFailure) return
         // The health policy runs first and may leave for the next candidate. Everything below would
         // then be applied to the candidate that just replaced this one, so stop here instead.
         val observedSessionId = activeSessionId
@@ -433,6 +434,7 @@ class PlaybackCoordinator(
             is PlaybackEvent.FirstFrame -> {
                 val channelId = activeChannelId ?: return
                 renderedFirstFrame = true
+                lastPictureProgressAtMs = elapsedRealtimeMs()
                 pendingRecoveryOnResume = false
                 bufferingGeneration++
                 scheduler.cancelAll()
@@ -534,11 +536,18 @@ class PlaybackCoordinator(
         val nativeRoute = activeRouteSession?.route as? PlaybackRoute.Native ?: return false
         val route = hubFallbackRoute(nativeRoute.channelId) ?: nativeRoute.fallbackOfficialWeb ?: return false
         activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
-        scheduler.cancelAll()
-        recoveryGeneration++
-        terminalFailure = false
+        // activateRoute stops the retained engine before handing control to the web player.
+        clearRouteState()
+        onStateChanged(PlaybackUiState.Idle)
         activateRoute(route)
         return true
+    }
+
+    private fun beginSourceHealth() {
+        sourceStartedAtMs = elapsedRealtimeMs()
+        healthPolicy.beginSource(activeSessionId, sourceGeneration, sourceStartedAtMs)
+        greyScreen.reset()
+        unstableCandidateHandled = false
     }
 
     private fun startActiveSource(reason: PlaybackDiagnosticReason = PlaybackDiagnosticReason.SOURCE_START) {
@@ -548,10 +557,7 @@ class PlaybackCoordinator(
         bufferingGeneration++
         frameProgressGeneration++
         stablePlaybackGeneration++
-        sourceStartedAtMs = elapsedRealtimeMs()
-        healthPolicy.beginSource(activeSessionId, sourceGeneration, sourceStartedAtMs)
-        greyScreen.reset()
-        unstableCandidateHandled = false
+        beginSourceHealth()
         diagnostics.beginSource(
             sessionId = activeSessionId,
             channelId = request.channelId,
@@ -614,12 +620,7 @@ class PlaybackCoordinator(
         stablePlaybackGeneration++
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
-        if (recoveryBudgetAvailable()) {
-            emitFact(PlaybackDiagnosticReason.AUTO_REOPEN)
-            scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
-            return
-        }
-        if (switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK)) return
+        if (!recoveryBudgetAvailable() && switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK)) return
         scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
     }
 
@@ -705,12 +706,14 @@ class PlaybackCoordinator(
 
     /** Called from the periodic sampler so a frozen picture is reported without new frames. */
     fun sampleGreyScreenEvidence() {
-        if (activeSessionId == 0L || paused) return
+        if (activeRouteSession?.route !is PlaybackRoute.Native || paused || pendingRecoveryOnResume) return
         val snapshot = diagnostics.currentSnapshot() ?: return
         observeGreyScreen(snapshot.lastVideoPtsUs)
     }
 
     private fun scheduleReopenOrFail(kind: PlaybackErrorKind) {
+        // Invalidate the event which closed the previous buffering interval, including on cooldown.
+        val generation = ++sourceGeneration
         if (!reserveRecoveryAttempt()) {
             pendingRecoveryOnResume = false
             val delay = (30_000L * (1L shl cooldownAttempt.coerceAtMost(4))).coerceAtMost(300_000L)
@@ -728,14 +731,19 @@ class PlaybackCoordinator(
         pendingRecoveryOnResume = true
         emitFact(PlaybackDiagnosticReason.AUTO_REOPEN)
         scheduler.schedule(delay) {
-            if (!paused && activeSessionId == observedSession) {
-                pendingRecoveryOnResume = false
-                openingStage = OpeningStage.CONNECTING
-                onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
-                engine?.reopen(observedSession)
-                scheduleFirstFrameFallback()
+            if (!paused && activeSessionId == observedSession && sourceGeneration == generation && pendingRecoveryOnResume) {
+                reopenActiveSource()
             }
         }
+    }
+
+    private fun reopenActiveSource() {
+        pendingRecoveryOnResume = false
+        beginSourceHealth()
+        openingStage = OpeningStage.CONNECTING
+        onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
+        engine?.reopen(activeSessionId)
+        scheduleFirstFrameFallback()
     }
 
     private fun scheduleCooldown() {

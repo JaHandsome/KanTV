@@ -133,6 +133,11 @@ class RebufferHealthPolicy(
 
     /** Ends any previous interval and starts a clean candidate. Old callbacks can no longer count. */
     fun beginSource(sessionId: Long, generation: Long, nowMs: Long): Verdict {
+        resetSource(sessionId, generation, nowMs)
+        return verdict(nowMs, event = null)
+    }
+
+    private fun resetSource(sessionId: Long, generation: Long, nowMs: Long) {
         this.sessionId = sessionId
         this.generation = generation
         startedAtMs = nowMs
@@ -149,20 +154,20 @@ class RebufferHealthPolicy(
         unstableAtMs = null
         unstableReason = null
         events.clear()
-        return verdict(nowMs, event = null)
     }
 
     /**
      * Closes the open interval and freezes the source. [reason] labels the transition for reports.
      */
-    @Suppress("UNUSED_PARAMETER")
     fun endSource(
         nowMs: Long,
         reason: RebufferEndReason = RebufferEndReason.SOURCE_SWITCHED,
     ): Verdict {
         val closed = closePending(nowMs, reason)
-        paused = false
-        return verdict(nowMs, closed)
+        paused = true
+        val finalVerdict = verdict(nowMs, closed)
+        if (reason == RebufferEndReason.SESSION_ENDED) resetSource(0L, 0L, nowMs)
+        return finalVerdict
     }
 
     /** Pause ends the measured interval and stops counting paused wall-clock time. */
@@ -192,7 +197,7 @@ class RebufferHealthPolicy(
     }
 
     fun onEvent(event: PlaybackEvent, nowMs: Long): Verdict {
-        if (event.sessionId != sessionId) {
+        if (sessionId == 0L || event.sessionId != sessionId) {
             // A late callback from a stopped session is not evidence about the current picture.
             return verdict(nowMs, event = null)
         }

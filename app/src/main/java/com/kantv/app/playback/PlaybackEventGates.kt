@@ -53,8 +53,7 @@ internal class PlaybackSessionEventGate {
  * Attributes a rendered-first-frame callback to the MediaPeriod that produced it. Media3 may
  * deliver the callback with an empty Timeline while replacing a source, so the mutable current
  * media item is not a safe fallback. Period mappings are discarded on every external session and on
- * every candidate switch ([forgetPeriods]), because the *media item id is the external session id*
- * and therefore cannot distinguish two candidates of the same session.
+ * every MediaItem replacement ([forgetPeriods]). Only the current generation can register periods.
  */
 internal class RenderedFirstFrameSessionGate {
     private var activeSessionId = 0L
@@ -81,6 +80,10 @@ internal class RenderedFirstFrameSessionGate {
      */
     fun forgetPeriods() {
         sessionByPeriodUid.clear()
+    }
+
+    fun recordTimelinePeriod(periodUid: Any?, mediaId: String, generation: Long) {
+        if (activeSessionId != 0L && mediaId == "$activeSessionId:$generation") record(periodUid, activeSessionId)
     }
 
     fun record(periodUid: Any?, sessionId: Long) {

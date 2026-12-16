@@ -14,11 +14,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
@@ -134,7 +136,7 @@ class HlsPrefetchProxy(
     // 线程池常驻复用:换台靠 generation 递增 + 连接断开让旧任务快速退出,不再每次换台
     // shutdownNow 销毁再新建两组线程。
     private val downloader = Executors.newFixedThreadPool(max(1, parallelDownloads)) as ThreadPoolExecutor
-    private var rangeDownloader: ExecutorService = Executors.newFixedThreadPool(max(1, parallelDownloads))
+    @Volatile private var rangeDownloader: ExecutorService = Executors.newFixedThreadPool(max(1, parallelDownloads))
     @Volatile private var shortLiveSegments = false
     private val connections = mutableMapOf<HttpURLConnection, Long>()
     // 本地客户端请求全部 Connection: close 且短促,固定有界池足够;原无界 cachedThreadPool
@@ -160,7 +162,9 @@ class HlsPrefetchProxy(
     @Volatile private var sessionCancelled: () -> Boolean = { false }
     private var playlist: Playlist? = null
     private var cacheBytes = 0L
-    @Volatile private var generation = 0L
+    private val generationCounter = AtomicLong()
+    private val generation: Long get() = generationCounter.get()
+    private var pathToken = ""
     private var firstSequenceInSession: Long? = null
     private var publishedEndSequence: Long? = null
     @Volatile private var activeStreamSequence: Long? = null
@@ -181,10 +185,13 @@ class HlsPrefetchProxy(
     private var startupSessionStartedNs = 0L
     private var startupLastProgressNs = 0L
     private var startupProgressBytes = 0L
-    /** Lock-free: cancellations may arrive from a UI thread while the preflight holds the lock. */
-    private val cancelledDownloads = java.util.concurrent.atomic.AtomicLong(0L)
+    private val cancelledDownloads = AtomicLong()
     /** Cancellations observed since this session started; a later status never inherits older ones. */
     private var sessionCancelledBase = 0L
+
+    internal fun canReuse(headers: Map<String, String>): Boolean = synchronized(lock) {
+        running && !sessionCancelled() && sourceHeaders == headers
+    }
 
     internal fun latestTsObservation(): TransportStreamObservation? = latestTsObservation
 
@@ -194,15 +201,15 @@ class HlsPrefetchProxy(
         requestHeaders: Map<String, String>,
         isCancelled: () -> Boolean = { false },
     ): StartResult {
-        stop()
-        sessionCancelled = isCancelled
+        val startupGeneration = resetSession()
         synchronized(lock) {
+            sessionCancelled = isCancelled
             completedStatus = null
             startupSessionStartedNs = System.nanoTime()
             startupLastProgressNs = 0L
             startupProgressBytes = 0L
         }
-        if (sessionCancelled()) return cancelledStartResult()
+        if (sessionCancelled() || generation != startupGeneration) return cancelledStartResult()
         val uri = try {
             URI(originalUri)
         } catch (_: Exception) {
@@ -218,43 +225,46 @@ class HlsPrefetchProxy(
             name.isNotBlank() && !name.contains('\r') && !name.contains('\n') &&
                 !value.contains('\r') && !value.contains('\n')
         }.toMap()
-        if (sessionCancelled()) return cancelledStartResult()
-        val startupGeneration = generation
-        val first = refreshPlaylist()
+        if (sessionCancelled() || generation != startupGeneration) return cancelledStartResult()
+        val first = refreshPlaylist(startupGeneration)
         if (first != null) {
-            if (sessionCancelled()) return cancelledStartResult()
+            if (sessionCancelled() || generation != startupGeneration) return cancelledStartResult()
             rememberUnsupportedStatus(first.reason)
             clearSource()
             return first
         }
-        val startupFallback = awaitVerifiedStartupFallback()
+        val startupFallback = awaitVerifiedStartupFallback(startupGeneration)
         if (startupFallback != null) {
             val terminalStatus = synchronized(lock) { statusLocked() }
             stop()
             synchronized(lock) { completedStatus = terminalStatus }
             return StartResult.Fallback(startupFallback)
         }
-        if (generation != startupGeneration || sessionCancelled()) {
-            val terminalStatus = synchronized(lock) {
-                startupOutcome = PrefetchStartupPolicy.StartupOutcome.CANCELLED
-                startupReason = Reason.NETWORK
-                statusLocked()
-            }
-            stop()
-            synchronized(lock) { completedStatus = terminalStatus }
-            return StartResult.Fallback(Reason.NETWORK)
-        }
+        if (sessionCancelled() || generation != startupGeneration) return cancelledStartResult()
         return try {
-            if (sessionCancelled()) return cancelledStartResult()
+            val token = UUID.randomUUID().toString()
             val localServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-            server = localServer
-            running = true
-            val epoch = generation
-            acceptThread = Thread({ acceptLoop(localServer, epoch) }, "kantv-hls-proxy-accept").apply { isDaemon = true; start() }
-            pollThread = Thread({ pollLoop(epoch) }, "kantv-hls-proxy-poll").apply { isDaemon = true; start() }
-            if (BuildConfig.DEBUG && BuildConfig.KANTV_DIAGNOSTICS) clients.execute { verifyLocalSocket(localServer.localPort, epoch) }
-            if (generation != startupGeneration || sessionCancelled()) return cancelledStartResult()
-            val base = "http://127.0.0.1:${localServer.localPort}"
+            val port = localServer.localPort
+            // Publication and invalidation share the short-lived state lock. Never acquire the
+            // start/stop monitor on the UI thread, which must be able to interrupt preflight.
+            synchronized(lock) {
+                if (generation != startupGeneration) {
+                    localServer.close()
+                } else {
+                    server = localServer
+                    pathToken = token
+                    running = true
+                    acceptThread = Thread({ acceptLoop(localServer, startupGeneration) }, "kantv-hls-proxy-accept")
+                        .apply { isDaemon = true; start() }
+                    pollThread = Thread({ pollLoop(startupGeneration) }, "kantv-hls-proxy-poll")
+                        .apply { isDaemon = true; start() }
+                }
+            }
+            if (sessionCancelled() || generation != startupGeneration) return cancelledStartResult()
+            if (BuildConfig.DEBUG && BuildConfig.KANTV_DIAGNOSTICS) {
+                clients.execute { verifyLocalSocket(port, startupGeneration, token) }
+            }
+            val base = "http://127.0.0.1:$port/$token"
             StartResult.Started(
                 localUri = "$base/stream.ts",
                 localPlaylistUri = "$base/playlist.m3u8",
@@ -301,24 +311,12 @@ class HlsPrefetchProxy(
     /** Closes localhost sockets, cancels fetches, and drops all sensitive source state. */
     @Synchronized
     fun stop() {
-        sessionCancelled = { true }
+        resetSession()
+    }
+
+    private fun resetSession(): Long {
         debugLog("stop requested generation=$generation")
-        generation++
-        running = false
-        cancelPendingStream()
-        // A cancelled session must never leave its queue ahead of the next channel. Pools persist;
-        // in-flight tasks exit via the generation bump and the connection disconnects below.
-        val cancelledConnections = synchronized(lock) {
-            cancelDownloadsLocked()
-            connections.keys.toList().also { connections.clear() }
-        }
-        cancelledConnections.forEach { runCatching { it.disconnect() } }
-        try { server?.close() } catch (_: Exception) { }
-        server = null
-        acceptThread?.interrupt()
-        pollThread?.interrupt()
-        acceptThread = null
-        pollThread = null
+        val epoch = invalidateSession(aborted = false)
         val discardedBytes = mutableListOf<ByteArray>()
         synchronized(lock) {
             entries.values.forEach { entry -> entry.bytes?.let(discardedBytes::add) }
@@ -340,20 +338,20 @@ class HlsPrefetchProxy(
             startupWaitMs = -1L
             startupCapMs = -1L
             firstSegmentElapsedMs = null
-            // start() calls stop() first, so this is where a session's cancellation window begins.
+            // A new session starts counting cancellations after all prior work is detached.
             sessionCancelledBase = cancelledDownloads.get()
             startupSessionStartedNs = 0L
             startupLastProgressNs = 0L
             startupProgressBytes = 0L
-            try { activeStreamSocket?.close() } catch (_: Exception) { }
-            activeStreamSocket = null
             lock.notifyAll()
         }
         // 清零在锁外做:整窗几十 MB 的 fill(0) 不阻塞播放单服务。
         discardedBytes.forEach { it.fill(0) }
         clearSource()
+        return epoch
     }
 
+    @Synchronized
     override fun close() {
         stop()
         downloader.shutdownNow()
@@ -365,8 +363,9 @@ class HlsPrefetchProxy(
 
     /** Cancels only a caller currently waiting for the local continuous-stream response headers. */
     fun cancelPendingStream() {
-        val socket = pendingContinuousSocket
-        pendingContinuousSocket = null
+        val socket = synchronized(lock) {
+            pendingContinuousSocket.also { pendingContinuousSocket = null }
+        }
         try { socket?.close() } catch (_: Exception) { }
     }
 
@@ -376,18 +375,28 @@ class HlsPrefetchProxy(
      * single preparation queue for its complete network timeout after the user changes channel.
      */
     fun abortPendingSession() {
-        generation++
-        running = false
-        cancelPendingStream()
-        try { server?.close() } catch (_: Exception) { }
-        server = null
-        acceptThread?.interrupt()
-        pollThread?.interrupt()
-        try { activeStreamSocket?.close() } catch (_: Exception) { }
-        activeStreamSocket = null
-        // Downloads that may still be in flight for the superseded generation are cancellations.
-        cancelledDownloads.incrementAndGet()
+        invalidateSession(aborted = true)
+    }
+
+    private fun invalidateSession(aborted: Boolean): Long {
+        val epoch: Long
         val cancelledConnections = synchronized(lock) {
+            epoch = generationCounter.incrementAndGet()
+            sessionCancelled = { true }
+            running = false
+            pathToken = ""
+            latestTsObservation = null
+            cancelPendingStream()
+            try { server?.close() } catch (_: IOException) { }
+            server = null
+            acceptThread?.interrupt()
+            pollThread?.interrupt()
+            acceptThread = null
+            pollThread = null
+            try { activeStreamSocket?.close() } catch (_: IOException) { }
+            activeStreamSocket = null
+            activeStreamSequence = null
+            if (aborted) cancelledDownloads.incrementAndGet()
             cancelDownloadsLocked()
             connections.keys.toList().also {
                 connections.clear()
@@ -395,6 +404,7 @@ class HlsPrefetchProxy(
             }
         }
         cancelledConnections.forEach { runCatching { it.disconnect() } }
+        return epoch
     }
 
     /**
@@ -403,23 +413,29 @@ class HlsPrefetchProxy(
      * cancellation lifecycle.
      */
     fun openContinuousStream(isCancelled: () -> Boolean = { false }): ContinuousStream? {
-        if (!running) return null
-        val localServer = server ?: return null
-        val socket = Socket()
-        pendingContinuousSocket = socket
+        val epoch: Long
+        val port: Int
+        val token: String
+        val socket = synchronized(lock) {
+            if (!running) return null
+            port = server?.localPort ?: return null
+            epoch = generation
+            token = pathToken
+            Socket().also { pendingContinuousSocket = it }
+        }
         try {
-            if (isCancelled()) {
+            if (isCancelled() || generation != epoch) {
                 socket.close()
                 return null
             }
-            socket.connect(InetSocketAddress("127.0.0.1", localServer.localPort), LOCAL_SOCKET_CHECK_TIMEOUT_MS)
+            socket.connect(InetSocketAddress("127.0.0.1", port), LOCAL_SOCKET_CHECK_TIMEOUT_MS)
             socket.soTimeout = (playlistWaitMs + LOCAL_STREAM_RESPONSE_GRACE_MS).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            if (isCancelled()) {
+            if (isCancelled() || generation != epoch) {
                 socket.close()
                 return null
             }
             val output = socket.getOutputStream().bufferedWriter(Charsets.US_ASCII)
-            output.write("GET /stream.ts HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            output.write("GET /$token/stream.ts HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             output.flush()
             val input = BufferedInputStream(socket.getInputStream())
             val status = readHttpStatus(input)
@@ -429,20 +445,28 @@ class HlsPrefetchProxy(
                 socket.close()
                 return null
             }
-            if (isCancelled()) {
+            if (isCancelled() || generation != epoch) {
                 input.close()
                 socket.close()
                 return null
             }
             debugLog("local pipe source connected=true status=200")
-            pendingContinuousSocket = null
-            return ContinuousStream(input, socket)
+            synchronized(lock) {
+                if (generation != epoch || pendingContinuousSocket !== socket) {
+                    socket.close()
+                    return null
+                }
+                pendingContinuousSocket = null
+                return ContinuousStream(input, socket)
+            }
         } catch (failure: Exception) {
             debugLog("local pipe source connected=false category=${failure.javaClass.simpleName}")
             try { socket.close() } catch (_: Exception) { }
             return null
         } finally {
-            if (pendingContinuousSocket === socket) pendingContinuousSocket = null
+            synchronized(lock) {
+                if (pendingContinuousSocket === socket) pendingContinuousSocket = null
+            }
         }
     }
 
@@ -458,7 +482,7 @@ class HlsPrefetchProxy(
 
     private fun readAsciiLine(input: InputStream): String? {
         val bytes = ByteArrayOutputStream()
-        repeat(MAX_LOCAL_RESPONSE_LINE_BYTES) {
+        repeat(MAX_LOCAL_LINE_BYTES) {
             when (val value = input.read()) {
                 -1 -> return null
                 '\n'.code -> return String(bytes.toByteArray(), Charsets.US_ASCII).trimEnd('\r')
@@ -479,7 +503,7 @@ class HlsPrefetchProxy(
                 val delay = synchronized(lock) { max(pollFloorMs, playlist?.targetDurationMs?.div(2) ?: pollFloorMs) }
                 try { Thread.sleep(delay) } catch (_: InterruptedException) { return }
                 if (!running || generation != epoch) return
-                refreshPlaylist() // A later unsupported response simply stops proxy refresh; it never changes player state.
+                refreshPlaylist(epoch) // A later unsupported response simply stops proxy refresh; it never changes player state.
             }
         } finally {
             debugLog("poll ended generation=$epoch running=$running currentGeneration=$generation")
@@ -487,10 +511,14 @@ class HlsPrefetchProxy(
     }
 
     /** Null means the current source is supported; errors intentionally omit source details. */
-    private fun refreshPlaylist(): StartResult.Fallback? {
-        val observedGeneration = generation
-        val currentUri = sourceUri ?: return StartResult.Fallback(Reason.NETWORK)
-        val currentHeaders = sourceHeaders
+    private fun refreshPlaylist(observedGeneration: Long): StartResult.Fallback? {
+        val currentUri: URI
+        val currentHeaders: Map<String, String>
+        synchronized(lock) {
+            if (generation != observedGeneration) return StartResult.Fallback(Reason.NETWORK)
+            currentUri = sourceUri ?: return StartResult.Fallback(Reason.NETWORK)
+            currentHeaders = sourceHeaders
+        }
         val body = try { fetch(currentUri, requestHeaders = currentHeaders, observedGeneration = observedGeneration) } catch (failure: Exception) {
             debugLog("playlist failed generation=$observedGeneration category=${failure.javaClass.simpleName}")
             return StartResult.Fallback(Reason.NETWORK)
@@ -591,12 +619,11 @@ class HlsPrefetchProxy(
      *
      * [initialStreamSegments] is a test-only compatibility override used by synthetic fixtures.
      */
-    private fun awaitVerifiedStartupFallback(): Reason? {
+    private fun awaitVerifiedStartupFallback(observedGeneration: Long): Reason? {
         if (initialStreamSegments != null) {
-            startupOutcome = PrefetchStartupPolicy.StartupOutcome.INDEPENDENT_SEGMENTS
+            synchronized(lock) { startupOutcome = PrefetchStartupPolicy.StartupOutcome.INDEPENDENT_SEGMENTS }
             return null
         }
-        val observedGeneration = generation
         val startedAtNs = System.nanoTime()
         return synchronized(lock) {
             val current = playlist ?: run {
@@ -800,7 +827,7 @@ class HlsPrefetchProxy(
                 // Bytes fetched by an obsolete generation are discarded, never served to the next
                 // session or the next candidate. Zeroing happens outside the lock below.
                 discardData = true
-                cancelledDownloads.incrementAndGet()
+                if (generation == observedGeneration) cancelledDownloads.incrementAndGet()
             } else {
                 val entry = entries[segment.sequence]
                 when {
@@ -892,7 +919,9 @@ class HlsPrefetchProxy(
                 if (generation != epoch || sessionCancelled() || Thread.currentThread().isInterrupted) {
                     throw IOException("cancelled")
                 }
-                if (host != null) synchronized(lock) { rangeUnsupportedHosts += host }
+                if (host != null) synchronized(lock) {
+                    if (generation == epoch) rangeUnsupportedHosts += host
+                }
             }
         }
         return fetch(
@@ -978,7 +1007,7 @@ class HlsPrefetchProxy(
         limit: Long = 2L * 1024 * 1024,
         readTimeoutMs: Int = PLAYLIST_READ_TIMEOUT_MS,
         requestHeaders: Map<String, String> = sourceHeaders,
-        observedGeneration: Long = generation,
+        observedGeneration: Long,
         trackStartupProgress: Boolean = false,
         inspectResponse: (HttpURLConnection) -> Unit = {},
     ): ByteArray {
@@ -988,11 +1017,11 @@ class HlsPrefetchProxy(
             readTimeout = readTimeoutMs
             requestHeaders.forEach { (name, value) -> setRequestProperty(name, value) }
         }
-        synchronized(lock) {
-            if (generation != observedGeneration || sessionCancelled()) throw IOException("cancelled")
-            connections[connection] = observedGeneration
-        }
         try {
+            synchronized(lock) {
+                if (generation != observedGeneration || sessionCancelled()) throw IOException("cancelled")
+                connections[connection] = observedGeneration
+            }
             if (connection.responseCode !in 200..299) throw IllegalStateException("HTTP failure")
             inspectResponse(connection)
             connection.inputStream.use { input ->
@@ -1006,7 +1035,7 @@ class HlsPrefetchProxy(
                     if (count < 0) break
                     if (output.size().toLong() + count > limit) throw IllegalStateException("response too large")
                     output.write(buffer, 0, count)
-                    if (trackStartupProgress) recordStartupProgress(count)
+                    if (trackStartupProgress) recordStartupProgress(count, observedGeneration)
                 }
                 return output.toByteArray()
             }
@@ -1016,10 +1045,10 @@ class HlsPrefetchProxy(
         }
     }
 
-    private fun recordStartupProgress(byteCount: Int) {
+    private fun recordStartupProgress(byteCount: Int, epoch: Long) {
         if (byteCount <= 0) return
         synchronized(lock) {
-            if (startupSessionStartedNs <= 0L) return
+            if (generation != epoch || startupSessionStartedNs <= 0L) return
             startupProgressBytes = (startupProgressBytes + byteCount).coerceAtMost(Long.MAX_VALUE)
             startupLastProgressNs = System.nanoTime()
             lock.notifyAll()
@@ -1027,7 +1056,7 @@ class HlsPrefetchProxy(
     }
 
     private fun acceptLoop(localServer: ServerSocket, epoch: Long) {
-        while (running) {
+        while (running && generation == epoch) {
             val socket = try { localServer.accept() } catch (_: Exception) { return }
             try {
                 clients.execute {
@@ -1050,14 +1079,14 @@ class HlsPrefetchProxy(
      * Debug-only loopback proof. It uses a fixed, non-media path, records only the numeric HTTP
      * status or exception class, and never consumes a stream segment or exposes source state.
      */
-    private fun verifyLocalSocket(port: Int, epoch: Long) {
+    private fun verifyLocalSocket(port: Int, epoch: Long, token: String) {
         if (!running || generation != epoch) return
         try {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress("127.0.0.1", port), LOCAL_SOCKET_CHECK_TIMEOUT_MS)
                 socket.soTimeout = LOCAL_SOCKET_CHECK_TIMEOUT_MS
                 val output = socket.getOutputStream().bufferedWriter(Charsets.US_ASCII)
-                output.write("GET /health-check HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                output.write("GET /$token/health-check HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 output.flush()
                 val firstLine = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
                 val status = Regex("^HTTP/\\d(?:\\.\\d)? ([1-5]\\d{2}) ").find(firstLine)
@@ -1073,22 +1102,28 @@ class HlsPrefetchProxy(
         socket.use {
             if (generation != epoch) return
             it.soTimeout = 5_000
-            val input = it.getInputStream().bufferedReader(Charsets.US_ASCII)
-            val request = input.readLine() ?: return
-            // Consume headers without retaining them; localhost players may send arbitrary headers.
+            val input = BufferedInputStream(it.getInputStream())
+            val request = readAsciiLine(input) ?: return respond(it, 400, "text/plain", ByteArray(0))
+            var remaining = MAX_REQUEST_HEADER_BYTES - request.length - 2
+            var headers = 0
             while (true) {
-                val header = input.readLine() ?: return
+                val header = readAsciiLine(input) ?: return respond(it, 400, "text/plain", ByteArray(0))
+                remaining -= header.length + 2
+                if (remaining < 0 || ++headers > MAX_REQUEST_HEADERS) return respond(it, 431, "text/plain", ByteArray(0))
                 if (header.isEmpty()) break
             }
-            if (!running || generation != epoch) return
-            val parts = request.split(' ')
-            val method = parts.firstOrNull()?.uppercase() ?: "UNKNOWN"
-            val path = localRequestPath(parts.getOrNull(1), it.localPort) ?: return respond(
-                it,
-                404,
-                "text/plain",
-                ByteArray(0),
-            )
+            val token = synchronized(lock) {
+                if (!running || generation != epoch) return
+                pathToken
+            }
+            val parts = request.split(' ', limit = 3)
+            val method = parts.first()
+            if (method != "GET") return respond(it, 405, "text/plain", ByteArray(0))
+            val target = localRequestPath(parts.getOrNull(1), it.localPort)
+            if (token.isEmpty() || target == null || !target.startsWith("/$token/")) {
+                return respond(it, 404, "text/plain", ByteArray(0))
+            }
+            val path = target.removePrefix("/$token")
             val pathKind = when {
                 path == "/playlist.m3u8" -> "playlist"
                 path == "/stream.ts" -> "stream"
@@ -1116,9 +1151,9 @@ class HlsPrefetchProxy(
         val uri = runCatching { URI(target) }.getOrNull() ?: return null
         val isLoopback = uri.host.equals("127.0.0.1", ignoreCase = true) ||
             uri.host.equals("localhost", ignoreCase = true) ||
-            uri.host == "::1"
+            uri.host == "::1" || uri.host == "[::1]"
         return uri.rawPath.takeIf {
-            uri.scheme.equals("http", ignoreCase = true) && isLoopback && uri.port == localPort
+            uri.scheme.equals("http", ignoreCase = true) && isLoopback && uri.userInfo == null && uri.port == localPort
         }
     }
 
@@ -1161,6 +1196,7 @@ class HlsPrefetchProxy(
             if (generation != observedGeneration) return
             try { activeStreamSocket?.close() } catch (_: IOException) { }
             activeStreamSocket = socket
+            activeStreamSequence = null
         }
         try {
             serveContinuousTransportStreamBody(socket, observedGeneration)
@@ -1207,8 +1243,7 @@ class HlsPrefetchProxy(
         var sequence = firstSequence
         debugLog("stream start relativeSequence=${relativeSequenceLocked(sequence)}")
         while (running && generation == observedGeneration && !socket.isClosed) {
-            activeStreamSequence = sequence
-            val data = waitForSegment(sequence, observedGeneration) ?: break
+            val data = waitForSegment(sequence, observedGeneration, socket) ?: break
             try {
                 output.write(data)
                 output.flush()
@@ -1223,9 +1258,10 @@ class HlsPrefetchProxy(
         debugLog("stream ended nextRelativeSequence=${relativeSequenceLocked(sequence)} running=$running")
     }
 
-    private fun waitForSegment(sequence: Long, observedGeneration: Long): ByteArray? = synchronized(lock) {
+    private fun waitForSegment(sequence: Long, observedGeneration: Long, socket: Socket): ByteArray? = synchronized(lock) {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SEGMENT_READ_TIMEOUT_MS.toLong())
-        while (running && generation == observedGeneration) {
+        while (running && generation == observedGeneration && activeStreamSocket === socket) {
+            activeStreamSequence = sequence
             entries[sequence]?.bytes?.let { return@synchronized it.copyOf() }
             val current = playlist
             if (current?.endList == true && sequence > (current.segments.lastOrNull()?.sequence ?: -1L)) {
@@ -1271,7 +1307,7 @@ class HlsPrefetchProxy(
             }
             segments.forEach { segment ->
                 segment.tags.forEach(::appendLine)
-                appendLine("/segment/${segment.sequence}")
+                appendLine("/$pathToken/segment/${segment.sequence}")
             }
             if (current.endList && segments.last().sequence == current.segments.last().sequence) appendLine("#EXT-X-ENDLIST")
         }
@@ -1374,7 +1410,7 @@ class HlsPrefetchProxy(
         val runs = ArrayList<List<Segment>>()
         for (segment in candidates) {
             val ready = entries[segment.sequence]?.status == SegmentStatus.READY
-            val startsNewDiscontinuity = segment.tags.any { it == "#EXT-X-DISCONTINUITY" }
+            val startsNewDiscontinuity = publishedEndSequence == null && segment.tags.any { it == "#EXT-X-DISCONTINUITY" }
             if (ready && (current.isEmpty() ||
                     (segment.sequence == current.last().sequence + 1 && !startsNewDiscontinuity))) {
                 current += segment
@@ -1390,6 +1426,9 @@ class HlsPrefetchProxy(
     private fun respond(socket: Socket, code: Int, type: String, body: ByteArray) {
         val status = when (code) {
             200 -> "OK"
+            400 -> "Bad Request"
+            405 -> "Method Not Allowed"
+            431 -> "Request Header Fields Too Large"
             503 -> "Service Unavailable"
             else -> "Not Found"
         }
@@ -1420,7 +1459,10 @@ class HlsPrefetchProxy(
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> sequence = line.substringAfter(':').toLongOrNull() ?: return null
                 line.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:") ->
                     discontinuitySequence = line.substringAfter(':').toLongOrNull() ?: return null
-                line.startsWith("#EXT-X-TARGETDURATION:") -> targetMs = (line.substringAfter(':').toDoubleOrNull()?.times(1000))?.toLong() ?: return null
+                line.startsWith("#EXT-X-TARGETDURATION:") -> {
+                    val seconds = line.substringAfter(':').toDoubleOrNull() ?: return null
+                    targetMs = if (seconds.isFinite()) (seconds.coerceIn(1.0, 60.0) * 1_000).toLong() else 6_000L
+                }
                 line == "#EXT-X-ENDLIST" -> endList = true
                 line == "#EXT-X-INDEPENDENT-SEGMENTS" -> independentSegments = true
                 line.startsWith("#EXTINF:") ||
@@ -1516,8 +1558,10 @@ class HlsPrefetchProxy(
     private companion object {
         const val LOCAL_SOCKET_CHECK_TIMEOUT_MS = 1_000
         const val LOCAL_STREAM_RESPONSE_GRACE_MS = 5_000L
+        const val MAX_REQUEST_HEADERS = 64
+        const val MAX_REQUEST_HEADER_BYTES = 16 * 1024
         const val MAX_LOCAL_RESPONSE_HEADERS = 32
-        const val MAX_LOCAL_RESPONSE_LINE_BYTES = 8 * 1024
+        const val MAX_LOCAL_LINE_BYTES = 8 * 1024
         const val PLAYLIST_READ_TIMEOUT_MS = 8_000
         const val SEGMENT_READ_TIMEOUT_MS = 30_000
         const val PLAYLIST_WINDOW_SEGMENTS = 6

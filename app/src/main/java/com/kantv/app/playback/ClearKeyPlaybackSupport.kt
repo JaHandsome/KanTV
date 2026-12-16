@@ -2,6 +2,7 @@ package com.kantv.app.playback
 
 import androidx.media3.common.C
 import com.kantv.app.catalog.HubClearKey
+import java.util.UUID
 
 /**
  * Media3 播放 ClearKey 所需的**声明式**配置。
@@ -55,6 +56,17 @@ object ClearKeyPlaybackSupport {
      */
     val FALLBACK_UUID: String = C.CLEARKEY_UUID.toString()
 
+    /** Common PSSH may identify the MPD data, but Media3 forbids it as a DRM provider UUID. */
+    internal fun providerUuid(declared: String): UUID? {
+        val parsed = runCatching { UUID.fromString(declared) }.getOrNull() ?: return null
+        if (!parsed.toString().equals(declared, ignoreCase = true)) return null
+        return when (parsed) {
+            C.CLEARKEY_UUID -> parsed
+            C.COMMON_PSSH_UUID -> C.CLEARKEY_UUID
+            else -> null
+        }
+    }
+
     /**
      * 为 dash-clearkey 线路构造配置。非该 route、或缺少内联密钥时返回 null。
      * 默认即采用「显式 uuid + 挂 provider + setMediaItem」这条正确路径。
@@ -64,9 +76,11 @@ object ClearKeyPlaybackSupport {
     fun specFor(plan: HubRoutePlan): ClearKeyDrmSpec? {
         if (!plan.requiresClearKey) return null
         val clearKey = plan.clearKey ?: return null
+        val declared = plan.drmUuid ?: FALLBACK_UUID
+        if (providerUuid(declared) == null) return null
         val keyResponse = keyResponseJson(clearKey) ?: return null
         return ClearKeyDrmSpec(
-            uuid = plan.drmUuid?.takeIf { it.isNotBlank() } ?: FALLBACK_UUID,
+            uuid = declared,
             keyResponseJson = keyResponse,
             useMediaItem = true,
             attachDrmSessionManagerProvider = true,
@@ -91,7 +105,7 @@ object ClearKeyPlaybackSupport {
     /** 校验配置是否满足两个源码级坑的要求。 */
     fun defectOf(spec: ClearKeyDrmSpec): ClearKeyDefect? = when {
         spec.keyResponseJson.isBlank() -> ClearKeyDefect.MISSING_KEYS
-        spec.uuid.isBlank() || !spec.explicitUuidProvider -> ClearKeyDefect.IMPLICIT_WIDEVINE_DEFAULT
+        providerUuid(spec.uuid) == null || !spec.explicitUuidProvider -> ClearKeyDefect.IMPLICIT_WIDEVINE_DEFAULT
         !spec.attachDrmSessionManagerProvider -> ClearKeyDefect.PROVIDER_NOT_ATTACHED
         !spec.useMediaItem -> ClearKeyDefect.MEDIA_SOURCE_BYPASSES_PROVIDER
         else -> null

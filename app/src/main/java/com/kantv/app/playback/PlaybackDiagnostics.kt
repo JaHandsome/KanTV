@@ -169,6 +169,11 @@ class PlaybackDiagnostics(
             PlaybackTechnicalUpdate.PreparingPlayback -> snapshot
             is PlaybackTechnicalUpdate.RuntimeGeneration -> snapshot.copy(
                 runtimeGeneration = update.generation,
+                lastAudioClockMs = if (snapshot.runtimeGeneration == update.generation) snapshot.lastAudioClockMs else -1L,
+                audioSinkPositionUs = if (snapshot.runtimeGeneration == update.generation) snapshot.audioSinkPositionUs else -1L,
+                audioSinkPositionAvailability = if (snapshot.runtimeGeneration == update.generation) {
+                    snapshot.audioSinkPositionAvailability
+                } else ObservationAvailability.UNKNOWN,
                 nativeAvSync = if (snapshot.runtimeGeneration == update.generation) snapshot.nativeAvSync else null,
                 m3uLive = if (snapshot.runtimeGeneration == update.generation) snapshot.m3uLive else null,
                 m3uLoad = if (snapshot.runtimeGeneration == update.generation) snapshot.m3uLoad else null,
@@ -211,6 +216,7 @@ class PlaybackDiagnostics(
                     lastVideoPtsUs = -1,
                     audioInputPtsUs = -1,
                     audioSinkPositionUs = -1,
+                    lastAudioClockMs = -1,
                     audioSinkPositionAvailability = ObservationAvailability.UNKNOWN,
                     audioOutputConfiguration = null,
                     audioUnderrunDetails = null,
@@ -261,6 +267,9 @@ class PlaybackDiagnostics(
             )
             PlaybackTechnicalUpdate.AudioSinkDiscontinuity -> snapshot.copy(
                 audioSinkDiscontinuityCount = snapshot.audioSinkDiscontinuityCount + 1,
+                lastAudioClockMs = -1,
+                audioSinkPositionUs = -1,
+                audioSinkPositionAvailability = ObservationAvailability.UNKNOWN,
             )
             is PlaybackTechnicalUpdate.AudioTrackReleased -> snapshot.copy(audioTrackReleased = true)
             is PlaybackTechnicalUpdate.VideoAboutToRender -> snapshot.copy(
@@ -341,6 +350,11 @@ class PlaybackDiagnostics(
     }
 
     @Synchronized
+    internal fun endSource(sessionId: Long) {
+        if (current?.sessionId == sessionId) current = null
+    }
+
+    @Synchronized
     fun currentSnapshot(): PlaybackDiagnosticSnapshot? = current
 
     /**
@@ -351,14 +365,15 @@ class PlaybackDiagnostics(
     @Synchronized
     fun audioClockDelta(sessionId: Long): Long {
         val snapshot = current?.takeIf { it.sessionId == sessionId } ?: return -1L
-        val clock = snapshot.audioTiming?.clockMs ?: return -1L
-        return if (clock >= snapshot.lastAudioClockMs) clock - snapshot.lastAudioClockMs else -1L
+        if (snapshot.audioSinkPositionUs < 0L) return -1L
+        if (snapshot.lastAudioClockMs < 0L) return 0L
+        return (snapshot.audioSinkPositionUs / 1_000L - snapshot.lastAudioClockMs).coerceAtLeast(0L)
     }
 
     @Synchronized
     fun markAudioClock(sessionId: Long) {
         val snapshot = current?.takeIf { it.sessionId == sessionId } ?: return
-        val clock = snapshot.audioTiming?.clockMs ?: return
-        current = snapshot.copy(lastAudioClockMs = clock)
+        val clock = if (snapshot.audioSinkPositionUs < 0L) -1L else snapshot.audioSinkPositionUs / 1_000L
+        if (snapshot.lastAudioClockMs != clock) current = snapshot.copy(lastAudioClockMs = clock)
     }
 }

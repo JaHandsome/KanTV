@@ -49,7 +49,11 @@ class CatalogSnapshotTest {
             {"hub_schema":2,"channels":[{"channel_id":"news","routes":[
               {"route":"dash-clearkey","url":"https://fixture.invalid/missing"},
               {"route":"dash-clearkey","url":"https://fixture.invalid/bad","clearkey":{"k":"ff","kid":"!"}},
-              {"route":"dash-clearkey","url":"https://fixture.invalid/flat","clearkey":{"k":"ff","kid":"00"}},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/short","clearkey":{"k":"ff","kid":"00"}},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/wrong-scheme","drm_uuid":"not-clearkey",
+               "clearkey":{"k":"${"ff".repeat(16)}","kid":"${"00".repeat(16)}"}},
+              {"route":"dash-clearkey","url":"https://fixture.invalid/flat",
+               "clearkey":{"k":"${"ff".repeat(16)}","kid":"${"00".repeat(16)}"}},
               {"route":"dash-clearkey","url":"https://fixture.invalid/jwk",
                "clearkey":{"keys":[{"kty":"oct","k":"_-7dzLuqmYh3ZlVEMyIRAA","kid":"ABEiM0RVZneImaq7zN3u_w"}]}},
               {"route":"hls-ts","url":"https://fixture.invalid/free"}

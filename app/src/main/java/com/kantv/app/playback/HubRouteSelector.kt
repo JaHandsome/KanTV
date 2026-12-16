@@ -75,7 +75,8 @@ object HubRouteSelector {
      * `dash-clearkey` 必须带内联 `clearkey`；否则本机无法解密，投递了也只会黑屏。
      */
     private fun isPlayable(route: com.kantv.app.catalog.HubRoute): Boolean = when (route.route) {
-        HubRouteType.DASH_CLEARKEY -> route.clearkey != null
+        HubRouteType.DASH_CLEARKEY -> route.clearkey != null &&
+            (route.drmUuid == null || ClearKeyPlaybackSupport.providerUuid(route.drmUuid) != null)
         else -> true
     }
 

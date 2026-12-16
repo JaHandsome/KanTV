@@ -15,6 +15,15 @@ class PictureMotionTrackerTest {
     private fun luma(value: Double, size: Int = 16) = DoubleArray(size) { value }
 
     @Test
+    fun blackFrameDoesNotReplaceTheLastJudgeableSignature() {
+        tracker.onSample(0, 1, luma(120.0), 8)
+        assertEquals(PictureMotion.UNVERIFIABLE, tracker.onSample(100, 1, luma(0.0), 8).motion)
+        val next = tracker.onSample(200, 1, luma(120.0), 8)
+        assertEquals(PictureMotion.STILL, next.motion)
+        assertEquals(200L, next.millisSincePictureVerified)
+    }
+
+    @Test
     fun firstJudgeableSampleEstablishesBaselineAndCountsAsVerified() {
         val observation = tracker.onSample(nowMs = 0L, sourceGeneration = 1L, signature = luma(120.0), captureMs = 12L)
         assertEquals(PictureMotion.MOVING, observation.motion)

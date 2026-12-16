@@ -6,6 +6,28 @@ import org.junit.Test
 
 class PlaybackDiagnosticsTest {
     @Test
+    fun audioClockUsesSinkMillisecondsAndRestartsAtEachMediaItem() {
+        val diagnostics = PlaybackDiagnostics()
+        diagnostics.beginSource(7, "channel", 1, 1)
+        fun position(us: Long) {
+            diagnostics.recordTechnical(7, PlaybackTechnicalUpdate.AudioSinkPosition(us, ObservationAvailability.AVAILABLE))
+        }
+        position(0)
+        assertEquals(0L, diagnostics.audioClockDelta(7))
+        diagnostics.markAudioClock(7)
+        position(54_000)
+        assertEquals(54L, diagnostics.audioClockDelta(7))
+        assertEquals(-1L, diagnostics.audioClockDelta(8))
+        diagnostics.recordTechnical(7, PlaybackTechnicalUpdate.RuntimeGeneration(2))
+        position(96_000)
+        assertEquals(0L, diagnostics.audioClockDelta(7))
+        diagnostics.markAudioClock(7)
+        diagnostics.recordTechnical(7, PlaybackTechnicalUpdate.AudioSinkDiscontinuity)
+        position(150_000)
+        assertEquals(0L, diagnostics.audioClockDelta(7))
+    }
+
+    @Test
     fun cachedPlaylistStrategyIsAppendedWithoutChangingExistingOrdinals() {
         assertEquals(0, StreamDeliveryStrategy.DIRECT.ordinal)
         assertEquals(1, StreamDeliveryStrategy.HLS_PARALLEL_PREFETCH.ordinal)

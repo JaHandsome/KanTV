@@ -6,6 +6,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -51,6 +52,8 @@ internal class LoopbackDataSource private constructor(
         fun factory(upstreamFactory: DataSource.Factory): DataSource.Factory =
             DataSource.Factory { LoopbackDataSource(upstreamFactory) }
 
+        private val tokenPath = Regex("/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/(?:playlist[.]m3u8|segment/[0-9]+)")
+
         /** Do not broaden this exception to localhost, ::1, or private network addresses. */
         internal fun shouldBypassSystemProxy(uri: String): Boolean = runCatching {
             val parsed = java.net.URI(uri)
@@ -59,24 +62,31 @@ internal class LoopbackDataSource private constructor(
                 parsed.host == "127.0.0.1" &&
                 parsed.port in 1..65_535 &&
                 parsed.userInfo == null &&
-                (path == "/playlist.m3u8" || path.startsWith("/segment/"))
+                (path == "/playlist.m3u8" || path.startsWith("/segment/") || tokenPath.matches(path))
         }.getOrDefault(false)
     }
 }
 
 /** A deliberately small HTTP reader for the in-process proxy; it opens with [Proxy.NO_PROXY]. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private class NoProxyHttpDataSource : BaseDataSource(true) {
+internal class NoProxyHttpDataSource(
+    private val connect: (DataSpec) -> HttpURLConnection = {
+        URL(it.uri.toString()).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    },
+) : BaseDataSource(true) {
     private var connection: HttpURLConnection? = null
     private var input: InputStream? = null
-    private var openedUri: Uri? = null
+    private var openedSpec: DataSpec? = null
+    private var bytesRemaining = C.LENGTH_UNSET.toLong()
     private var responseHeaders: Map<String, List<String>> = emptyMap()
     private var transferOpen = false
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         try {
-            val http = (URL(dataSpec.uri.toString()).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+            val http = connect(dataSpec)
+            connection = http
+            http.apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
@@ -100,37 +110,66 @@ private class NoProxyHttpDataSource : BaseDataSource(true) {
                     responseCode,
                     http.responseMessage,
                     null,
-                    http.headerFields,
+                    responseHeaders,
                     dataSpec,
                     body,
                 )
             }
-            connection = http
-            openedUri = dataSpec.uri
-            input = http.inputStream
-            transferStarted(dataSpec)
-            transferOpen = true
+            openedSpec = dataSpec
+            val stream = http.inputStream
+            input = stream
+            // The local proxy returns the complete segment with 200 even for a retry Range.
+            // A 206 response already begins at the requested offset.
+            val offset = if (responseCode == HttpURLConnection.HTTP_OK) dataSpec.position else 0L
             val contentLength = http.contentLengthLong
-            return when {
+            if (contentLength >= 0 && offset > contentLength) throw EOFException()
+            var left = offset
+            while (left > 0) {
+                val skipped = stream.skip(left)
+                if (skipped > 0) left -= skipped
+                else if (stream.read() == -1) throw EOFException()
+                else left--
+            }
+            bytesRemaining = when {
                 dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-                contentLength >= 0 -> contentLength
+                contentLength >= 0 -> contentLength - offset
                 else -> C.LENGTH_UNSET.toLong()
             }
-        } catch (error: IOException) {
-            close()
-            throw HttpDataSource.HttpDataSourceException.createForIOException(error, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN)
+            transferStarted(dataSpec)
+            transferOpen = true
+            return bytesRemaining
+        } catch (error: Exception) {
+            try {
+                close()
+            } catch (cleanup: IOException) {
+                error.addSuppressed(cleanup)
+            }
+            if (error is HttpDataSource.HttpDataSourceException || error !is IOException) throw error
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                error, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+            )
         }
     }
 
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = try {
-        val read = requireNotNull(input).read(buffer, offset, length)
-        if (read > 0) bytesTransferred(read)
-        read
-    } catch (error: IOException) {
-        throw HttpDataSource.HttpDataSourceException.createForIOException(error, checkNotNull(openedUri).let { DataSpec(it) }, HttpDataSource.HttpDataSourceException.TYPE_READ)
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val count = if (bytesRemaining < 0) length else minOf(bytesRemaining, length.toLong()).toInt()
+        return try {
+            val read = requireNotNull(input).read(buffer, offset, count)
+            if (read > 0) {
+                if (bytesRemaining > 0) bytesRemaining -= read
+                bytesTransferred(read)
+            }
+            read
+        } catch (error: IOException) {
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                error, checkNotNull(openedSpec), HttpDataSource.HttpDataSourceException.TYPE_READ,
+            )
+        }
     }
 
-    override fun getUri(): Uri? = openedUri
+    override fun getUri(): Uri? = openedSpec?.uri
 
     override fun getResponseHeaders(): Map<String, List<String>> = responseHeaders
 
@@ -139,7 +178,7 @@ private class NoProxyHttpDataSource : BaseDataSource(true) {
             input = null
             connection?.disconnect()
             connection = null
-            openedUri = null
+            openedSpec = null
             responseHeaders = emptyMap()
             if (transferOpen) {
                 transferOpen = false
@@ -150,6 +189,6 @@ private class NoProxyHttpDataSource : BaseDataSource(true) {
 
     private companion object {
         const val CONNECT_TIMEOUT_MS = 8_000
-        const val READ_TIMEOUT_MS = 8_000
+        const val READ_TIMEOUT_MS = 40_000 // 35 s playlist wait plus response time
     }
 }

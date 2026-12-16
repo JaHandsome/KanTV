@@ -43,6 +43,7 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import com.kantv.app.BuildConfig
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class Media3PlaybackEngine(
@@ -60,16 +61,16 @@ class Media3PlaybackEngine(
     private var playbackRequested = false
     @Volatile private var activeSessionId: Long = 0L
     private var forceHlsForActiveSession = false
-    private var lastProgressSignalMs = 0L
+    @Volatile private var progress = MediaProgressSignals()
     private var lastTsObservation: TransportStreamObservation? = null
-    /** Presentation time must advance for playback to be considered alive. */
-    private var lastReportedPtsUs = -1L
     private val prefetchExecutor = Executors.newSingleThreadExecutor()
     /** 正在运行的预检会话:reopen 时复用,避免重跑预检、丢弃已下载分片。 */
     @Volatile private var activePrefetchOriginalUri: String? = null
     @Volatile private var activePrefetchLocalPlaylistUri: String? = null
     /** 已被证明不适合代理的 host(确定性源形状原因);引擎生命周期内跳过其预检。 */
     private val prefetchUnsupportedHosts = HashMap<String, HlsPrefetchProxy.Reason>()
+    // A proxy can outlive multiple MediaItems, including AdaptivePlaybackEngine's new internal ids.
+    @Volatile private var prefetchGeneration = 0L
     @Volatile private var openGeneration = 0L
     @Volatile private var released = false
     private var lastMediaLoadDurationMs = -1L
@@ -162,6 +163,7 @@ class Media3PlaybackEngine(
             ))
         }
         player.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
+            val signals = progress
             val observedSessionId = activeSessionId
             val observedGeneration = openGeneration
             val callbackNanoTime = if (BuildConfig.KANTV_DIAGNOSTICS) System.nanoTime() else 0L
@@ -170,19 +172,17 @@ class Media3PlaybackEngine(
             // 帧推进上报按 PROGRESS_SIGNAL_INTERVAL_MS 节流:原实现每帧(25-60fps)post 主线程
             // 并构造技术事件,是持续播放期的固定主线程开销。lastReportedPtsUs 仍逐帧推进,
             // 冻结检测的精度不受影响。
-            if (now - lastProgressSignalMs < PROGRESS_SIGNAL_INTERVAL_MS) {
-                if (BuildConfig.KANTV_DIAGNOSTICS && presentationTimeUs > lastReportedPtsUs) lastReportedPtsUs = presentationTimeUs
+            if (now - signals.lastProgressSignalMs.get() < PROGRESS_SIGNAL_INTERVAL_MS) {
+                if (BuildConfig.KANTV_DIAGNOSTICS) signals.advancePts(presentationTimeUs)
                 return@setVideoFrameMetadataListener
             }
             mainHandler.post {
                 if (observedSessionId == 0L || observedSessionId != activeSessionId) return@post
                 // A metadata callback from a superseded open must not look like picture progress.
-                if (observedGeneration != openGeneration) return@post
-                lastProgressSignalMs = now
+                if (observedGeneration != openGeneration || signals !== progress) return@post
+                signals.lastProgressSignalMs.set(now)
                 if (BuildConfig.KANTV_DIAGNOSTICS) {
-                    val advanced = presentationTimeUs > lastReportedPtsUs
-                    if (advanced) {
-                        lastReportedPtsUs = presentationTimeUs
+                    if (signals.advancePts(presentationTimeUs)) {
                         listener(PlaybackEvent.Technical(
                             observedSessionId,
                             PlaybackTechnicalUpdate.VideoFrameAdvanced(presentationTimeUs, sessionRenderedFirstFrame),
@@ -222,10 +222,7 @@ class Media3PlaybackEngine(
                 if (eventTime.timeline.isEmpty && player.currentTimeline.isEmpty) {
                     audioSinkDispatcher?.onPeriod(null, 0)
                 }
-                if (owningSessionId(eventTime) != null && eventTime.timeline.getWindow(
-                        eventTime.windowIndex, Timeline.Window(),
-                    ).mediaItem.mediaId == "$activeSessionId:$openGeneration"
-                ) {
+                if (owningSessionId(eventTime) != null) {
                     reportLiveContext(activeSessionId)
                     val timeline = eventTime.timeline
                     audioSinkDispatcher?.onPeriod(
@@ -523,6 +520,8 @@ class Media3PlaybackEngine(
                 ) {
                     forceHlsForActiveSession = true
                     debugLog("retry_original_hls session=$sessionId")
+                    abortPrefetch()
+                    prefetchExecutor.execute { hlsPrefetchProxy.stop() }
                     activeRequest?.let { prepare(it, resetPosition = true) }
                     return
                 }
@@ -539,8 +538,6 @@ class Media3PlaybackEngine(
         playbackRequested = true
         activeSessionId = sessionId
         firstFrameSessionGate.begin(sessionId, SystemClock.elapsedRealtime())
-        sessionRenderedFirstFrame = false
-        lastReportedPtsUs = -1L
         activeRequest = request
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverrides()
@@ -559,17 +556,12 @@ class Media3PlaybackEngine(
             )
             .build()
         forceHlsForActiveSession = false
-        lastProgressSignalMs = 0L
         lastTsObservation = null
         open(request)
     }
 
     override fun reopen(sessionId: Long) {
         if (sessionId != activeSessionId) return
-        // A reopen keeps the same external session but starts a new Media3 open generation, so the
-        // picture has to render again before it counts as "presented".
-        sessionRenderedFirstFrame = false
-        lastReportedPtsUs = -1L
         activeRequest?.let(::open)
     }
 
@@ -625,6 +617,7 @@ class Media3PlaybackEngine(
 
     override fun stop() {
         stopForSelectionChange()
+        clearHttpFactories()
         player.stop()
         player.clearMediaItems()
     }
@@ -640,12 +633,8 @@ class Media3PlaybackEngine(
         activeSessionId = 0L
         forceHlsForActiveSession = false
         activeDrmSessionManager = null
-        activePrefetchOriginalUri = null
-        activePrefetchLocalPlaylistUri = null
-        lastProgressSignalMs = 0L
         sessionRenderedFirstFrame = false
-        lastReportedPtsUs = -1L
-        hlsPrefetchProxy.abortPendingSession()
+        abortPrefetch()
         prefetchExecutor.execute { hlsPrefetchProxy.stop() }
         // 不调用 player.stop()/clearMediaItems():解码器与渲染链保持热备,下一次 play()
         // 通过 setMediaSource/setMediaItem 直接复用。
@@ -657,26 +646,44 @@ class Media3PlaybackEngine(
         audioSinkDispatcher?.close()
         released = true
         openGeneration++
-        hlsPrefetchProxy.abortPendingSession()
+        abortPrefetch()
+        clearHttpFactories()
+        activeRequest = null
+        activeDrmSessionManager = null
         playerView.player = null
         player.release()
         prefetchExecutor.execute { hlsPrefetchProxy.close() }
         prefetchExecutor.shutdown()
     }
 
+    private fun abortPrefetch() {
+        prefetchGeneration++
+        activePrefetchOriginalUri = null
+        activePrefetchLocalPlaylistUri = null
+        hlsPrefetchProxy.abortPendingSession()
+    }
+
     private fun open(request: PlaybackRequest) {
         lastMediaLoadDurationMs = -1
         lastMediaLoadBytes = -1
         lastLoadErrorCode = -1
-        val observedGeneration = ++openGeneration
         val observedSessionId = activeSessionId
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.activate(observedGeneration)
-        audioSinkDispatcher?.activate(AudioSinkDispatchToken(observedSessionId, observedGeneration))
-        listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration)))
-        hlsPrefetchProxy.abortPendingSession()
+        // reopen 复用:同一源的预检会话仍在运行时直接使用其 localhost 播放单,
+        // 不重跑预检,已下载分片继续服务。
+        val runningLocalUri = activePrefetchLocalPlaylistUri
+        if (runningLocalUri != null && activePrefetchOriginalUri == request.uri &&
+            request.isOrdinaryHlsCandidate() && hlsPrefetchProxy.canReuse(request.requestHeaders)
+        ) {
+            reportDelivery(
+                observedSessionId,
+                StreamDeliveryStrategy.HLS_CACHED_PLAYLIST,
+                StreamDeliveryReason.PREFETCH_ENABLED,
+            )
+            prepare(cachedHlsPlaybackRequest(request, runningLocalUri), resetPosition = true)
+            return
+        }
+        abortPrefetch()
         if (!request.isOrdinaryHlsCandidate()) {
-            activePrefetchOriginalUri = null
-            activePrefetchLocalPlaylistUri = null
             prefetchExecutor.execute { hlsPrefetchProxy.stop() }
             reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT)
             reportPrefetchStartup(
@@ -699,25 +706,11 @@ class Media3PlaybackEngine(
             prepare(request, resetPosition = true)
             return
         }
-        // reopen 复用:同一源的预检会话仍在运行时直接使用其 localhost 播放单,
-        // 不重跑预检,已下载分片继续服务。
-        val runningLocalUri = activePrefetchLocalPlaylistUri
-        if (runningLocalUri != null && activePrefetchOriginalUri == request.uri) {
-            reportDelivery(
-                observedSessionId,
-                StreamDeliveryStrategy.HLS_CACHED_PLAYLIST,
-                StreamDeliveryReason.PREFETCH_ENABLED,
-            )
-            prepare(cachedHlsPlaybackRequest(request, runningLocalUri), resetPosition = true)
-            return
-        }
         val host = runCatching { Uri.parse(request.uri).host }.getOrNull()
         val remembered = host?.let(prefetchUnsupportedHosts::get)
         if (remembered != null) {
             // 该 host 的源形状已被证明不适合代理(主播放单/加密/字节范围等确定性原因),
             // 跳过预检直接起播,省掉每次换台的一次探测往返。
-            activePrefetchOriginalUri = null
-            activePrefetchLocalPlaylistUri = null
             prefetchExecutor.execute { hlsPrefetchProxy.stop() }
             reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, remembered.toDeliveryReason())
             prepare(request, resetPosition = true)
@@ -725,20 +718,19 @@ class Media3PlaybackEngine(
         }
         // 起播与预检并行:先直连 prepare 让画面尽快出现,预检在后台验证可解码起点;
         // 验证通过后同会话内切到 localhost 缓存播放单,获得分片预取的抗抖动能力。
-        activePrefetchOriginalUri = null
-        activePrefetchLocalPlaylistUri = null
+        val observedPrefetch = prefetchGeneration
         reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.PREFETCH_PENDING)
         prepare(request, resetPosition = true)
         prefetchExecutor.execute {
-            if (released || observedGeneration != openGeneration) return@execute
+            if (released || observedPrefetch != prefetchGeneration) return@execute
             val result = hlsPrefetchProxy.start(request.uri, request.requestHeaders) {
-                released || observedGeneration != openGeneration || observedSessionId != activeSessionId
+                released || observedPrefetch != prefetchGeneration
             }
             val status = hlsPrefetchProxy.status()
             mainHandler.post {
                 if (
                     released ||
-                    observedGeneration != openGeneration ||
+                    observedPrefetch != prefetchGeneration ||
                     observedSessionId == 0L ||
                     observedSessionId != activeSessionId
                 ) return@post
@@ -785,45 +777,39 @@ class Media3PlaybackEngine(
             HlsPrefetchProxy.Reason.BYTERANGE,
             HlsPrefetchProxy.Reason.GAP,
             HlsPrefetchProxy.Reason.LOW_LATENCY_HLS,
-            HlsPrefetchProxy.Reason.UNSUPPORTED_CODEC,
             -> prefetchUnsupportedHosts[host] = reason
+            // A single TS window cannot establish the codec of every channel on this host.
+            HlsPrefetchProxy.Reason.UNSUPPORTED_CODEC,
             HlsPrefetchProxy.Reason.NETWORK,
             HlsPrefetchProxy.Reason.UNVERIFIED_BOOTSTRAP,
             -> Unit
         }
     }
 
-    /**
-     * 每个请求头的 HTTP 工厂缓存。DefaultHttpDataSource 不带连接池,但同一工厂实例至少
-     * 共享 HttpURLConnection 的 keep-alive 语义;避免每次 prepare 重建对象。
-     * 键是请求头内容(Referer/UA 等),不同头的源互不串扰。
-     */
-    private val httpFactoryCache = HashMap<Map<String, String>, DefaultHttpDataSource.Factory>()
+    private val httpFactoryCache = RequestHttpFactoryCache()
 
-    private fun httpFactoryFor(headers: Map<String, String>): DefaultHttpDataSource.Factory =
-        httpFactoryCache.getOrPut(headers) {
-            DefaultHttpDataSource.Factory()
-                .setConnectTimeoutMs(8_000)
-                .setReadTimeoutMs(8_000)
-                // 允许 http→https 等跨协议跳转:部分 CDN 入口是 http 但跳到 https。
-                .setAllowCrossProtocolRedirects(true)
-                .setDefaultRequestProperties(headers)
-        }
+    private fun clearHttpFactories() {
+        httpFactoryCache.clear()
+        requestHttpFactory = DefaultHttpDataSource.Factory()
+    }
 
     private fun prepare(request: PlaybackRequest, resetPosition: Boolean) {
-        // A new candidate begins here. Forget the previous candidate's MediaPeriod ownership first:
-        // the media item id carries the session id only, so without this fence a late callback from
-        // the replaced candidate would look like the current one.
+        // Every replacement needs a distinct owner, even inside one preflight or extractor retry.
+        val observedGeneration = ++openGeneration
+        val observedSessionId = activeSessionId
         firstFrameSessionGate.forgetPeriods()
-        val httpFactory = httpFactoryFor(request.requestHeaders)
+        sessionRenderedFirstFrame = false
+        progress = MediaProgressSignals()
+        if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.activate(observedGeneration)
+        audioSinkDispatcher?.activate(AudioSinkDispatchToken(observedSessionId, observedGeneration))
+        listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration)))
+        val httpFactory = httpFactoryCache.forHeaders(request.requestHeaders)
         requestHttpFactory = httpFactory
         val isLocalPrefetch = Uri.parse(request.uri).host == "127.0.0.1"
         val delegateFactory: DataSource.Factory = DefaultDataSource.Factory(
             appContext,
             LoopbackDataSource.factory(httpFactory),
         )
-        val observedGeneration = openGeneration
-        val observedSessionId = activeSessionId
         val dataSourceFactory = if (BuildConfig.KANTV_DIAGNOSTICS) {
             val pipeline = nativeLoadTracker.preparePipeline(observedGeneration, request.drm == null)
             reportLiveContext(observedSessionId)
@@ -845,7 +831,7 @@ class Media3PlaybackEngine(
             // The external session remains stable while the coordinator tries another candidate.
             // Include the open generation so a late Loading/Ready/Error from the replaced MediaItem
             // is rejected by Media3EventOwnership instead of contaminating the new candidate.
-            .setMediaId("$activeSessionId:$openGeneration")
+            .setMediaId("$observedSessionId:$observedGeneration")
             .setUri(request.uri)
             .apply { request.mimeType?.let(::setMimeType) }
             .build()
@@ -858,6 +844,14 @@ class Media3PlaybackEngine(
             // DRM 路径必须让 player 自己的 MediaSourceFactory（含 DrmSessionManagerProvider）生效，
             // 因此使用 setMediaItem 而不是 setMediaSource。
             activeDrmSessionManager = clearKeySessionManager(request.drm)
+            if (activeDrmSessionManager == null) {
+                listener(PlaybackEvent.Error(
+                    observedSessionId,
+                    PlaybackErrorKind.UNSUPPORTED_FORMAT,
+                    PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED,
+                ))
+                return
+            }
             // 不先 stop():setMediaItem 替换媒体项时渲染器链保持热备,同编码流可复用解码器。
             player.setMediaItem(mediaItem, resetPosition)
             player.prepare()
@@ -880,18 +874,16 @@ class Media3PlaybackEngine(
         player.playWhenReady = playbackRequested
     }
 
-    /**
-     * 构造 ClearKey 的 DRM 会话管理器。
-     * 显式指定 ClearKey uuid（默认值是 Widevine，会导致黑屏），密钥来自内联 key response。
-     * 构造失败时不抛出：返回 null 让内容走「无 DRM」路径，由播放错误路径给出用户可见失败。
-     */
-    private fun clearKeySessionManager(drm: DrmRequest): DrmSessionManager? = try {
-        DefaultDrmSessionManager.Builder()
-            .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
-            .build(LocalMediaDrmCallback(drm.keyResponseJson.toByteArray(Charsets.UTF_8)))
-    } catch (_: Exception) {
-        debugLog("clearkey_manager_failed")
-        null
+    private fun clearKeySessionManager(drm: DrmRequest): DrmSessionManager? {
+        val uuid = ClearKeyPlaybackSupport.providerUuid(drm.uuid) ?: return null
+        return try {
+            DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(uuid, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .build(LocalMediaDrmCallback(drm.keyResponseJson.toByteArray(Charsets.UTF_8)))
+        } catch (_: Exception) {
+            debugLog("clearkey_manager_failed")
+            null
+        }
     }
 
     /**
@@ -922,8 +914,10 @@ class Media3PlaybackEngine(
         if (eventTime.timeline.isEmpty) return null
         val index = eventTime.windowIndex
         if (index !in 0 until eventTime.timeline.windowCount) return null
+        val mediaId = eventTime.timeline.getWindow(index, Timeline.Window()).mediaItem.mediaId
+        if (mediaId != "$activeSessionId:$openGeneration") return null
         return Media3EventOwnership.owningSessionId(
-            eventTimelineMediaId = eventTime.timeline.getWindow(index, Timeline.Window()).mediaItem.mediaId,
+            eventTimelineMediaId = mediaId,
             currentMediaItemMediaId = player.currentMediaItem?.mediaId,
             activeSessionId = activeSessionId,
         )
@@ -957,20 +951,16 @@ class Media3PlaybackEngine(
             timeline.getPeriod(periodIndex, period, true)
             val windowIndex = period.windowIndex
             if (windowIndex !in 0 until timeline.windowCount) continue
-            val sessionId = Media3EventOwnership.sessionIdFromMediaItemId(
-                timeline.getWindow(windowIndex, window).mediaItem.mediaId,
+            firstFrameSessionGate.recordTimelinePeriod(
+                period.uid, timeline.getWindow(windowIndex, window).mediaItem.mediaId, openGeneration,
             )
-                ?: continue
-            firstFrameSessionGate.record(period.uid, sessionId)
         }
     }
 
     /** Diagnostic callbacks cannot borrow the still-playing prior item during a new preflight. */
     private fun nativeObservationSessionId(eventTime: AnalyticsListener.EventTime): Long? {
         if (!BuildConfig.KANTV_DIAGNOSTICS) return null
-        val sessionId = owningSessionId(eventTime) ?: return null
-        val mediaId = eventTime.timeline.getWindow(eventTime.windowIndex, Timeline.Window()).mediaItem.mediaId
-        return sessionId.takeIf { mediaId == "$sessionId:$openGeneration" }
+        return owningSessionId(eventTime)
     }
 
     private fun nativeLoadObservationSessionId(eventTime: AnalyticsListener.EventTime): Long? {
@@ -1047,13 +1037,15 @@ class Media3PlaybackEngine(
      * A callback that names a *different* MediaItem than the one playing is a previous open
      * generation and is dropped.
      */
-    private fun firstFrameSessionId(eventTime: AnalyticsListener.EventTime): Long? =
-        Media3EventOwnership.firstFrameSessionId(
+    private fun firstFrameSessionId(eventTime: AnalyticsListener.EventTime): Long? {
+        if (isFromAnotherMediaItem(eventTime)) return null
+        return Media3EventOwnership.firstFrameSessionId(
             owningSessionId = owningSessionId(eventTime),
             periodUid = eventTime.mediaPeriodId?.periodUid,
             eventRealtimeMs = eventTime.realtimeMs,
             gate = firstFrameSessionGate,
         )
+    }
 
     private fun Format.toTrackInfo(
         kind: PlaybackTrackKind,
@@ -1198,4 +1190,38 @@ class Media3PlaybackEngine(
         const val DEBUG_TAG = "KanTvMedia3"
         const val PROGRESS_SIGNAL_INTERVAL_MS = 1_000L
     }
+}
+
+/** One pair per MediaItem, so a late renderer write cannot change the new item's baseline. */
+internal class MediaProgressSignals {
+    val lastProgressSignalMs = AtomicLong()
+    private val lastReportedPtsUs = AtomicLong(-1L)
+
+    fun advancePts(ptsUs: Long): Boolean {
+        while (true) {
+            val previous = lastReportedPtsUs.get()
+            if (ptsUs <= previous) return false
+            if (lastReportedPtsUs.compareAndSet(previous, ptsUs)) return true
+        }
+    }
+}
+
+/** Main-thread only. A different request header set requires a different factory. */
+@OptIn(UnstableApi::class)
+internal class RequestHttpFactoryCache {
+    private val factories = LinkedHashMap<Map<String, String>, DefaultHttpDataSource.Factory>(8, 0.75f, true)
+
+    fun forHeaders(headers: Map<String, String>): DefaultHttpDataSource.Factory {
+        factories[headers]?.let { return it }
+        if (factories.size >= 8) factories.remove(factories.keys.first())
+        val key = headers.toMap()
+        return DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(8_000)
+            .setAllowCrossProtocolRedirects(true)
+            .setDefaultRequestProperties(key)
+            .also { factories[key] = it }
+    }
+
+    fun clear() = factories.clear()
 }

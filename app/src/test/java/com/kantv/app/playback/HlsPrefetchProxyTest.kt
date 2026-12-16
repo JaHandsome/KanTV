@@ -37,8 +37,10 @@ class HlsPrefetchProxyTest {
                 pollFloorMs = 10, segmentWaitMs = 50).use { proxy ->
                 try {
                     proxy.start("${upstream.url}/live.m3u8", emptyMap())
-                    val refresh = HlsPrefetchProxy::class.java.getDeclaredMethod("refreshPlaylist").apply { isAccessible = true }
-                    repeat(5) { refresh.invoke(proxy) }
+                    val refresh = HlsPrefetchProxy::class.java.getDeclaredMethod("refreshPlaylist", Long::class.javaPrimitiveType)
+                        .apply { isAccessible = true }
+                    val epoch = (proxy.field("generationCounter").get(proxy) as java.util.concurrent.atomic.AtomicLong).get()
+                    repeat(5) { refresh.invoke(proxy, epoch) }
                     val executor = HlsPrefetchProxy::class.java.getDeclaredField("downloader").apply { isAccessible = true }
                         .get(proxy) as java.util.concurrent.ThreadPoolExecutor
                     assertTrue("manifest must not queue one task per segment", executor.queue.size <= 4)
@@ -193,7 +195,7 @@ class HlsPrefetchProxyTest {
                 val stale = listOf("/segment/1", "/playlist.m3u8").map { path ->
                     Socket(url.host, url.port).apply {
                         soTimeout = 1_000
-                        getOutputStream().write("GET $path HTTP/1.0\r\nHost: localhost\r\n".toByteArray())
+                        getOutputStream().write("GET ${url.path.substringBeforeLast('/')}$path HTTP/1.0\r\nHost: localhost\r\n".toByteArray())
                         getOutputStream().flush()
                     }
                 }
@@ -206,6 +208,8 @@ class HlsPrefetchProxyTest {
                     Thread.sleep(40) // Allow both accepted handlers to reach the incomplete header.
                     proxy.stop()
                     val b = proxy.start("${upstream.url}/b.m3u8", emptyMap()) as HlsPrefetchProxy.StartResult.Started
+                    assertFalse(URL(a.localUri).path == URL(b.localUri).path)
+                    assertTrue(LoopbackDataSource.shouldBypassSystemProxy(b.localPlaylistUri))
                     stale.forEach { socket ->
                         val response = try {
                             socket.getOutputStream().write("\r\n".toByteArray())
@@ -423,7 +427,7 @@ class HlsPrefetchProxyTest {
                     ) as HlsPrefetchProxy.StartResult.Started).localUri
                     Socket(URL(local).host, URL(local).port).use { client ->
                         client.getOutputStream().write(
-                            "GET /stream.ts HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray(),
+                            "GET ${URL(local).path} HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray(),
                         )
                         client.getOutputStream().flush()
                         Thread.sleep(30)
@@ -457,7 +461,7 @@ class HlsPrefetchProxyTest {
                     repeat(50) {
                         val local = (proxy.start("${upstream.url}/live.m3u8", emptyMap()) as HlsPrefetchProxy.StartResult.Started).localUri
                         Socket(URL(local).host, URL(local).port).use { client ->
-                            client.getOutputStream().write("GET /stream.ts HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray())
+                            client.getOutputStream().write("GET ${URL(local).path} HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray())
                             client.getOutputStream().flush()
                             proxy.stop()
                         }
@@ -592,12 +596,7 @@ class HlsPrefetchProxyTest {
         }.use { upstream ->
             HlsPrefetchProxy(parallelDownloads = 8, initialStreamSegments = 1).use { proxy ->
                 val started = proxy.start("${upstream.url}/live.m3u8", emptyMap()) as HlsPrefetchProxy.StartResult.Started
-                var rendered = ""
-                repeat(20) {
-                    Thread.sleep(25)
-                    rendered = get(started.localPlaylistUri).text
-                    if (rendered.contains("/segment/107")) return@repeat
-                }
+                val rendered = get(started.localPlaylistUri).text
 
                 assertTrue(rendered.contains("#EXT-X-INDEPENDENT-SEGMENTS"))
                 assertTrue(rendered.contains("#EXT-X-MEDIA-SEQUENCE:100"))
@@ -606,6 +605,18 @@ class HlsPrefetchProxyTest {
                 assertTrue(rendered.contains("#EXTINF:2.0,"))
                 assertTrue(rendered.contains("/segment/100"))
                 assertFalse(rendered.contains("/segment/101"))
+
+                var advanced = rendered
+                repeat(20) {
+                    if (!advanced.contains("/segment/107")) {
+                        Thread.sleep(25)
+                        advanced = get(started.localPlaylistUri).text
+                    }
+                }
+                assertTrue(advanced.contains("/segment/107"))
+                assertTrue(advanced.contains("#EXT-X-MEDIA-SEQUENCE:102"))
+                assertTrue(advanced.contains("#EXT-X-DISCONTINUITY-SEQUENCE:8"))
+                assertTrue(advanced.contains("#EXT-X-DISCONTINUITY\n"))
             }
         }
     }
@@ -1040,8 +1051,8 @@ class HlsPrefetchProxyTest {
             payload.copyInto(packet, offset, 0, minOf(payload.size, packet.size - offset))
             return packet
         }
-        val pat = packet(0, byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe1.toByte(), 0))
-        val pmt = packet(0x100, byteArrayOf(0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, streamType.toByte(), 0xe1.toByte(), 1, 0, 0))
+        val pat = packet(0, byteArrayOf(0, 0, 0xb0.toByte(), 13, 0, 1, 0xc1.toByte(), 0, 0, 0, 1, 0xe1.toByte(), 0))
+        val pmt = packet(0x100, byteArrayOf(0, 2, 0xb0.toByte(), 18, 0, 1, 0xc1.toByte(), 0, 0, 0xe1.toByte(), 1, 0xf0.toByte(), 0, streamType.toByte(), 0xe1.toByte(), 1, 0, 0))
         val pcr = packet(0x101, byteArrayOf(0), pcr = true)
         val videoPayload = if (includeIdr) byteArrayOf(0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 1, 5)
         else byteArrayOf(0, 0, 1, 7, 0, 0, 1, 8)

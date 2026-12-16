@@ -218,11 +218,11 @@ object PrefetchStartupPolicy {
         if (evidence.queued == 0 && evidence.ready == 0 && evidence.unresolvedQueued == 0 && evidence.failed > 0) {
             return StartupStatus.Fallback(StartupOutcome.DOWNLOAD_FAILED)
         }
-        if (evidence.windowResolved && evidence.ready == 0 && evidence.failed > 0) {
-            return StartupStatus.Fallback(StartupOutcome.DOWNLOAD_FAILED)
-        }
-        if (evidence.windowResolved && evidence.failed == 0) {
-            // Everything downloaded and still no decodable start: report it honestly instead of
+        if (evidence.windowResolved) {
+            if (evidence.ready == 0 && evidence.failed > 0) {
+                return StartupStatus.Fallback(StartupOutcome.DOWNLOAD_FAILED)
+            }
+            // No more evidence can arrive for this window: report it honestly instead of
             // publishing a partial GOP. H.264 that we recognise but cannot verify keeps the
             // dedicated reason so the report shows the difference from an unknown codec.
             return StartupStatus.Fallback(

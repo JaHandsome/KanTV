@@ -110,6 +110,20 @@ class PrefetchStartupPolicyTest {
         )
     }
 
+    @Test fun resolvedMixedWindowReturnsTheCodecOrBootstrapReasonWithoutWaiting() {
+        for (known in listOf(true, false)) {
+            val result = PrefetchStartupPolicy.decideStartup(
+                evidence(ready = 1, failed = 1, windowResolved = true, h264Observed = known),
+                deadlineElapsed = false,
+            )
+            assertEquals(
+                if (known) PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP
+                else PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_CODEC,
+                (result as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
+            )
+        }
+    }
+
     @Test fun everyQueuedSegmentFailingIsARealDownloadFailure() {
         val status = PrefetchStartupPolicy.decideStartup(
             evidence(ready = 0, queued = 0, failed = 4, unresolvedQueued = 0),

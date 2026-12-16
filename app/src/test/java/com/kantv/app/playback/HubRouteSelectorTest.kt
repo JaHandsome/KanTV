@@ -122,6 +122,19 @@ class HubRouteSelectorTest {
 
     // ---------- ClearKey：两个源码级坑的回归 ----------
 
+    @Test fun onlyClearKeyAndCommonPsshCanSelectTheClearKeyProvider() {
+        val clear = C.CLEARKEY_UUID
+        assertEquals(clear, ClearKeyPlaybackSupport.providerUuid(clear.toString().uppercase()))
+        assertEquals(clear, ClearKeyPlaybackSupport.providerUuid(C.COMMON_PSSH_UUID.toString()))
+        val candidate = route(HubRouteType.DASH_CLEARKEY)
+        val plan = HubRouteSelector.plans(channel(routes = listOf(candidate))).single()
+        for (invalid in listOf("bad", C.WIDEVINE_UUID.toString(), C.PLAYREADY_UUID.toString())) {
+            assertNull(ClearKeyPlaybackSupport.providerUuid(invalid))
+            assertNull(ClearKeyPlaybackSupport.specFor(plan.copy(drmUuid = invalid)))
+            assertTrue(HubRouteSelector.plans(channel(routes = listOf(candidate.copy(drmUuid = invalid)))).isEmpty())
+        }
+    }
+
     @Test fun `clearkey uuid matches the media3 constant`() {
         assertEquals(C.CLEARKEY_UUID.toString(), ClearKeyPlaybackSupport.FALLBACK_UUID)
     }
