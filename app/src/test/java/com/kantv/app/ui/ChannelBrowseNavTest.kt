@@ -24,6 +24,11 @@ class ChannelBrowseNavTest {
         )
         expected.forEach { (key, action) -> assertEquals(action, ChannelBrowseNav.fullscreenAction(key)) }
         assertNull(ChannelBrowseNav.fullscreenAction(KeyEvent.KEYCODE_VOLUME_UP))
+        listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER).forEach {
+            assertEquals(true, ChannelBrowseNav.isConfirmKey(it))
+        }
+        assertEquals(false, ChannelBrowseNav.isConfirmKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals(false, ChannelBrowseNav.isConfirmKey(KeyEvent.KEYCODE_BACK))
     }
 
     @Test fun leftAndRightCycleInPlaceWithNoEmptyLanding() {

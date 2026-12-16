@@ -17,6 +17,11 @@ object ChannelBrowseNav {
         else -> null
     }
 
+    fun isConfirmKey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+            keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+
     fun cycleGroup(index: Int, offset: Int, count: Int): Int =
         if (count == 0) -1 else (index + offset).mod(count)
 

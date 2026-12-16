@@ -264,6 +264,7 @@ class ChannelBrowsePanel(
 
     fun onHidden() {
         panel = null
+        focusRowKey.clear()
         clearList()
     }
 

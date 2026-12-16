@@ -235,6 +235,7 @@ class MainActivity : AppCompatActivity() {
     }
     private val osdHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val hideChannelOsdRunnable = Runnable { hideChannelOsd() }
+    private val hideStatusRunnable = Runnable { if (::status.isInitialized) status.visibility = View.GONE }
     private val zapDebouncer = ChannelZapDebouncer()
     private val commitZapRunnable = Runnable { commitPendingZap() }
     private var warmOfficialRunnable: Runnable? = null
@@ -536,6 +537,7 @@ class MainActivity : AppCompatActivity() {
         foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
         osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        osdHandler.removeCallbacks(hideStatusRunnable)
         if (::playerView.isInitialized) {
             warmOfficialRunnable?.let(playerView::removeCallbacks)
             postFirstFrameWarmupRunnable?.let(playerView::removeCallbacks)
@@ -576,6 +578,7 @@ class MainActivity : AppCompatActivity() {
         foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
         osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        osdHandler.removeCallbacks(hideStatusRunnable)
         if (::statusView.isInitialized) statusView.hide()
         hideChannelOsd()
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppBackgrounded()
@@ -698,7 +701,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
-        if (key == KeyEvent.KEYCODE_BACK && event.repeatCount > 0) return true
+        if ((key == KeyEvent.KEYCODE_BACK || ChannelBrowseNav.isConfirmKey(key)) && event.repeatCount > 0) return true
         if ((key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) &&
             (screen == Screen.FULLSCREEN || screen == Screen.CHANNELS || screen == Screen.CONTROLS) &&
             !directionalKeyGate.shouldHandleDown(key, event.repeatCount)
@@ -762,10 +765,10 @@ class MainActivity : AppCompatActivity() {
         }
         status = TextView(this).apply {
             setTextColor(ui.textColor)
-            textSize = 18f
+            textSize = 16f
             gravity = Gravity.CENTER
-            setPadding(ui.dp(28))
-            background = ui.surface()
+            setPadding(ui.dp(22), ui.dp(10), ui.dp(22), ui.dp(10))
+            background = ui.capsule()
             visibility = View.GONE
             isFocusable = false
         }
@@ -779,7 +782,11 @@ class MainActivity : AppCompatActivity() {
         channelOsdCard = ui.channelOsdCard(root)
         root.addView(
             status,
-            FrameLayout.LayoutParams(ui.dp(560), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply { setMargins(ui.dp(28), 0, ui.dp(28), ui.dp(28)) },
         )
         setContentView(root)
     }
@@ -1898,16 +1905,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showStatus(text: String) {
+        osdHandler.removeCallbacks(hideStatusRunnable)
         if (::statusView.isInitialized) statusView.hide()
         status.text = text
         status.visibility = View.VISIBLE
         status.bringToFront()
+        if (!importing) osdHandler.postDelayed(hideStatusRunnable, STATUS_HINT_DURATION_MS)
     }
 
     private fun clearOverlay() {
         cancelPendingZap()
         // 仅暂停终态回退计时，不清空 pendingTerminalFallback；回到 FULLSCREEN 后若仍处于终态失败则继续回退。
         cancelFailureOrchestration(clearPendingFallback = false)
+        osdHandler.removeCallbacks(hideStatusRunnable)
         menu = null
         status.visibility = View.GONE
         if (::statusView.isInitialized) statusView.hide()
@@ -1968,5 +1978,6 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
+        const val STATUS_HINT_DURATION_MS = 3_000L
     }
 }

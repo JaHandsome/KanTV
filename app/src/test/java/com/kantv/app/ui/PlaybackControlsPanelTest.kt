@@ -85,6 +85,23 @@ class PlaybackControlsPanelTest {
         assertFalse(choice.label.contains("two"))
     }
 
+    @Test fun multiRouteChannelPrefersRoutesOverPreRenderedAudioWhenRoutesFinishLoading() {
+        val tracks = listOf(audio.copy(selectionId = "a"), audio.copy(selectionId = "b", selected = false))
+        val sections = switchChoices(routes, "two", empty.copy(tracks = tracks))
+        assertEquals(
+            SwitchTab.ROUTES,
+            selectControlTab(sections, currentTab = SwitchTab.AUDIO, favoriteFocused = false, preferRoutes = true),
+        )
+        assertEquals(
+            SwitchTab.AUDIO,
+            selectControlTab(sections, currentTab = SwitchTab.AUDIO, favoriteFocused = false, preferRoutes = false),
+        )
+        assertEquals(
+            SwitchTab.ROUTES,
+            selectControlTab(sections, currentTab = SwitchTab.AUDIO, favoriteFocused = true, preferRoutes = false),
+        )
+    }
+
     @Test fun sourceLabelsKeepActualCandidateIndexOnBackupRoute() {
         val hubCandidate2 = com.kantv.app.playback.PlaybackRequest(
             channelId = "c1",

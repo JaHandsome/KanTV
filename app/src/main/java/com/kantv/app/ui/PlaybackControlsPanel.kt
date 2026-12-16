@@ -73,6 +73,17 @@ internal fun switchChoices(
 
 internal fun favoriteToggleLabel(favorite: Boolean) = if (favorite) "★ 已收藏" else "☆ 收藏"
 
+internal fun selectControlTab(
+    sections: Map<SwitchTab, List<SwitchChoice>>,
+    currentTab: SwitchTab?,
+    favoriteFocused: Boolean,
+    preferRoutes: Boolean,
+): SwitchTab? = when {
+    preferRoutes && SwitchTab.ROUTES in sections -> SwitchTab.ROUTES
+    currentTab != null && currentTab in sections && !favoriteFocused -> currentTab
+    else -> sections.keys.firstOrNull()
+}
+
 /** 右下角快捷切换。只有原生宿主提供轨道快照和选择回调。 */
 internal class PlaybackControlsPanel(
     private val activity: Activity,
@@ -108,12 +119,14 @@ internal class PlaybackControlsPanel(
     private var report: Button? = null
     private var buttons = emptyList<Button>()
     private var favoriteState = false
+    private var routesLoaded = false
     private var userMoved = false
     private var landed = false
 
     fun showControls(current: ChannelEntity) {
         channel = current
         favoriteState = host.isFavorite(current.id)
+        routesLoaded = false
         userMoved = false
         landed = false
         val card = ui.cardPanel(paddingHDp = 18, paddingVDp = 18, radiusDp = 20)
@@ -193,19 +206,28 @@ internal class PlaybackControlsPanel(
                 }
                 Toast.makeText(activity, "线路已更新", Toast.LENGTH_SHORT).show()
             }
+            val firstRoutesLoad = !routesLoaded
+            routesLoaded = true
             requests = latest
-            refreshTrackChoices()
+            refreshTrackChoices(routesJustLoaded = firstRoutesLoad)
         }
     }
 
-    fun refreshTrackChoices() {
+    fun refreshTrackChoices(routesJustLoaded: Boolean = false) {
         val current = channel ?: return
         val snapshot = (host as? NativeTracks)?.snapshot()?.takeIf { it.channelId == current.id }
         val updated = switchChoices(requests, host.activeUri(), snapshot)
-        if (updated == sections) return
+        val preferRoutes = routesJustLoaded && !userMoved && SwitchTab.ROUTES in updated
+        val initialLand = routesJustLoaded && !userMoved && !landed && updated.isNotEmpty()
+        if (updated == sections && !preferRoutes && !initialLand) return
         sections = updated
-        val keepTab = tab?.takeIf { it in sections && favorite?.hasFocus() != true }
-        render(keepTab ?: sections.keys.firstOrNull())
+        val nextTab = selectControlTab(
+            sections = sections,
+            currentTab = tab,
+            favoriteFocused = favorite?.hasFocus() == true,
+            preferRoutes = preferRoutes,
+        )
+        render(nextTab, forceLand = preferRoutes || initialLand)
     }
 
     /** 收藏按钮：未聚焦时已收藏走漆金，未收藏走暖象牙；聚焦一律墨色压象牙底。 */
@@ -219,7 +241,7 @@ internal class PlaybackControlsPanel(
         )
     }
 
-    private fun render(selected: SwitchTab?, focusOptions: Boolean = false) {
+    private fun render(selected: SwitchTab?, focusOptions: Boolean = false, forceLand: Boolean = false) {
         val toggle = favorite ?: return
         val strip = tabs ?: return
         val rows = options ?: return
@@ -272,8 +294,8 @@ internal class PlaybackControlsPanel(
             }.also { rows.addView(it) }
         }
         buttons = listOf(toggle) + entries + listOfNotNull(report)
-        // 首次打开且用户还没动过焦点：直接落到当前选中项，按右键再确认即可换线路。
-        val landing = !userMoved && !landed && entries.isNotEmpty()
+        // 首次打开且用户还没动过焦点：等待线路首次加载完后落到当前选中项（优先线路页），按右键再确认即可换线路。
+        val landing = !userMoved && entries.isNotEmpty() && (forceLand || (routesLoaded && !landed))
         if (landing) landed = true
         when {
             focusOptions -> entries.firstOrNull()?.requestFocus()
@@ -327,6 +349,7 @@ internal class PlaybackControlsPanel(
         report = null
         buttons = emptyList()
         favoriteState = false
+        routesLoaded = false
         userMoved = false
         landed = false
     }

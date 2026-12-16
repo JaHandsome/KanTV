@@ -1996,7 +1996,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (event.action != KeyEvent.ACTION_DOWN) {
             return if (overlay != null && key != KeyEvent.KEYCODE_BACK) super.dispatchKeyEvent(event) else true
         }
-        if (key == KeyEvent.KEYCODE_BACK && event.repeatCount > 0) return true
+        if ((key == KeyEvent.KEYCODE_BACK || ChannelBrowseNav.isConfirmKey(key)) && event.repeatCount > 0) return true
         if ((key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) &&
             !directionalKeyGate.shouldHandleDown(key, event.repeatCount)
         ) return true
