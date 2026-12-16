@@ -47,7 +47,7 @@ cd KanTV
 
 ## 可选：部署自己的列表服务
 
-需要集中维护播放源时，准备 Python 3.11 或更新版本、Docker Engine 和 Docker Compose v2 或更新版本，在仓库根目录执行：
+需要集中维护播放源时，准备 Python 3.12 或更新版本、Docker Engine 和 Docker Compose v2 或更新版本，在仓库根目录执行：
 
 ```sh
 python3 server/tools/init_config.py --output server/runtime/config
@@ -83,10 +83,8 @@ NAS 上的固定内网媒体来源可按 [显式内网授权](server/deploy/READ
 
 ```sh
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
-python3.11 server/tests/run_offline.py
 python3.12 server/tests/run_offline.py
 python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'
-python3.12 tools/native_trace_test.py
 node tools/test_gecko_audio_observer.cjs
 node tools/test_gecko_frame_observer.cjs
 node tools/test_gecko_startup_resource.cjs
@@ -94,7 +92,7 @@ python3 tools/check_public_tree.py
 python3 tools/check_public_history.py
 ```
 
-服务端没有 pip 依赖；CI 在 Python 3.11 和 3.12 上运行服务端离线回归，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
+服务端没有 pip 依赖；CI 与 Docker 镜像统一使用 Python 3.12，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
 
 安装并启动本机 Docker 后，还可运行内网源授权的完整合成验收；CI 的 `server-docker` 任务执行相同入口：
 

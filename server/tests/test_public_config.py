@@ -26,15 +26,17 @@ class PublicConfigTests(unittest.TestCase):
         self.assertIn('M3U', official)
         self.assertNotIn('M3U/TXT', official)
 
-    def test_ci_runs_both_server_runtimes_and_diagnostic_suites(self):
+    def test_ci_and_docker_align_on_python_312_and_diagnostic_suites(self):
         workflow = (SERVER.parent / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         job = workflow.split('  server-offline:', 1)[1].split('  server-docker:', 1)[0]
         self.assertIn('python3.12 server/tests/run_offline.py', job)
         self.assertIn("python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'", job)
         self.assertNotIn('tools/native_trace_test.py', job)
-        self.assertIn('actions/setup-python@', job)
-        self.assertIn("python-version: '3.11'", job)
-        self.assertIn('python3 server/tests/run_offline.py', job.split("python-version: '3.11'")[1])
+        self.assertNotIn("python-version: '3.11'", job)
+        dockerfile = (SERVER / 'Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('ARG BASE_IMAGE=python:3.12-slim', dockerfile)
+        docker_runner = (SERVER / 'tests/run_docker_private_sources.py').read_text(encoding='utf-8')
+        self.assertIn("default='python:3.12-slim'", docker_runner)
 
     def test_example_is_generated_from_safe_defaults(self):
         example = json.loads((SERVER / 'config/settings.example.json').read_text())

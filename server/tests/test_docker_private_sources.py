@@ -104,7 +104,7 @@ class DockerPrivateSourceGuardTests(unittest.TestCase):
         for fail_phase, fail_cleanup in ((True, False), (False, True)):
             with self.subTest(fail_cleanup=fail_cleanup), tempfile.TemporaryDirectory() as temporary:
                 output = runner.create_output_dir(Path(temporary) / 'evidence')
-                acceptance = runner.Acceptance(output, Path(temporary), 'python:3.11-slim')
+                acceptance = runner.Acceptance(output, Path(temporary), 'python:3.12-slim')
                 acceptance.prepare = mock.Mock()
                 acceptance.scenario = mock.Mock(side_effect=RuntimeError('synthetic phase failure') if fail_phase else None)
                 acceptance.cleanup = mock.Mock(side_effect=RuntimeError('synthetic cleanup failure') if fail_cleanup else None)
@@ -118,7 +118,7 @@ class DockerPrivateSourceGuardTests(unittest.TestCase):
     def test_failure_stdout_keeps_failed_command_log_after_successful_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = runner.create_output_dir(Path(temporary) / 'evidence')
-            acceptance = runner.Acceptance(output, Path(temporary), 'python:3.11-slim')
+            acceptance = runner.Acceptance(output, Path(temporary), 'python:3.12-slim')
             (output / 'failure.log').write_text('synthetic build failure evidence\n')
             acceptance.result['commands'] = [{'label': 'build', 'log': 'failure.log',
                 'expected_exit_codes': [0], 'exit_code': 1}]
@@ -134,15 +134,15 @@ class DockerPrivateSourceGuardTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'DOCKER_CONTEXT': 'private-context',
                                              'DOCKER_CUSTOM_HEADERS': 'secret-sentinel',
                                              'DOCKER_TLS_VERIFY': '1'}):
-                acceptance = runner.Acceptance(Path(temporary), Path(temporary), 'python:3.11-slim')
+                acceptance = runner.Acceptance(Path(temporary), Path(temporary), 'python:3.12-slim')
             self.assertNotIn('DOCKER_CONTEXT', acceptance.env)
             self.assertNotIn('DOCKER_CUSTOM_HEADERS', acceptance.env)
             self.assertNotIn('DOCKER_TLS_VERIFY', acceptance.env)
             with mock.patch.object(runner, 'Acceptance') as factory:
                 factory.return_value.execute.return_value = 0
                 self.assertEqual(0, runner.main(['--output-dir', str(Path(temporary) / 'new'),
-                    '--base-image', 'public.ecr.aws/docker/library/python:3.11-slim']))
-                self.assertEqual('public.ecr.aws/docker/library/python:3.11-slim', factory.call_args.args[2])
+                    '--base-image', 'public.ecr.aws/docker/library/python:3.12-slim']))
+                self.assertEqual('public.ecr.aws/docker/library/python:3.12-slim', factory.call_args.args[2])
 
     def test_media_fixture_contains_recognized_video(self):
         self.assertEqual('video(TS:H.264视频)', ts_judge(make_ts_video()))

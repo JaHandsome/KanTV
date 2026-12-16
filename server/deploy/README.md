@@ -1,6 +1,6 @@
 # KanTV 服务端部署
 
-本服务使用 Python 标准库，无需安装 pip 依赖。建议宿主机使用 Python 3.11 或更新版本运行初始化工具；Docker 镜像基于 Python 3.11，CI 在 Python 3.11 和 3.12 上运行服务端离线回归。公开默认配置不包含播放来源，首次启动时列表为空属于预期状态。以下步骤从仓库根目录开始，使用 Docker Compose 和独立的 `server/runtime/` 持久化目录。
+本服务使用 Python 标准库，无需安装 pip 依赖。建议宿主机使用 Python 3.12 或更新版本运行初始化工具；Docker 镜像与 CI 统一使用 Python 3.12。公开默认配置不包含播放来源，首次启动时列表为空属于预期状态。以下步骤从仓库根目录开始，使用 Docker Compose 和独立的 `server/runtime/` 持久化目录。
 
 ## 首次启动
 
@@ -30,12 +30,12 @@ curl -i http://127.0.0.1:8420/live.txt
 
 ## 基础镜像下载失败
 
-默认基础镜像为 Docker Hub 的 `python:3.11-slim`。如果构建在下载镜像或访问 `auth.docker.io` 时失败，先检查 Docker daemon 所用的网络、DNS 和代理；这类错误发生在应用运行之前。不要为了绕过下载问题改服务端代码或换成来源不明的镜像。
+默认基础镜像为 Docker Hub 的 `python:3.12-slim`。如果构建在下载镜像或访问 `auth.docker.io` 时失败，先检查 Docker daemon 所用的网络、DNS 和代理；这类错误发生在应用运行之前。不要为了绕过下载问题改服务端代码或换成来源不明的镜像。
 
 也可以使用 [AWS ECR Public 上的 Docker 官方镜像](https://aws.amazon.com/blogs/containers/docker-official-images-now-available-on-amazon-elastic-container-registry-public/)。Dockerfile 已提供 `BASE_IMAGE` 参数；在 `server/` 目录中执行：
 
 ```sh
-docker compose build --build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.11-slim
+docker compose build --build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim
 docker compose up -d --no-build --pull never
 ```
 
@@ -217,13 +217,13 @@ docker compose config --quiet
 
 ## Docker 内网源自动验收
 
-在 macOS / Linux 的 Git 检出目录中，准备 Python 3.11 或更新版本、已启动的本机 Docker 和 Compose v2 或更新版本，然后从仓库根目录执行：
+在 macOS / Linux 的 Git 检出目录中，准备 Python 3.12 或更新版本、已启动的本机 Docker 和 Compose v2 或更新版本，然后从仓库根目录执行：
 
 ```sh
 python3 server/tests/run_docker_private_sources.py
 ```
 
-这是一项联网构建、只使用合成媒体源的集成测试。首次运行需要 Docker daemon 能下载 `python:3.11-slim`。脚本只允许本机 Unix socket，拒绝 SSH/TCP 远端；请先选中自己的本机 Docker context，不要将 NAS 设置为本次测试目标。它不会部署到 NAS，也不构建或发布 APK。
+这是一项联网构建、只使用合成媒体源的集成测试。首次运行需要 Docker daemon 能下载 `python:3.12-slim`。脚本只允许本机 Unix socket，拒绝 SSH/TCP 远端；请先选中自己的本机 Docker context，不要将 NAS 设置为本次测试目标。它不会部署到 NAS，也不构建或发布 APK。
 
 脚本只导出当前检出目录中已跟踪的公开 Docker 构建输入，再在新的工作目录使用原 Compose 文件及独立覆盖文件运行。测试配置由初始化器全新生成，不读取现有部署配置、令牌、来源或数据。每次创建唯一项目和镜像名，宿主 HTTP 端口只绑定随机回环端口，两个合成媒体服务不发布宿主端口；应用的默认授权仍为空，Hub 默认关闭。
 
@@ -248,7 +248,7 @@ python3 server/tests/run_docker_private_sources.py --output-dir .scratch/docker-
 Docker Hub 下载失败时，可显式选择前文的官方镜像备用路径，不会自动切换镜像来源：
 
 ```sh
-python3 server/tests/run_docker_private_sources.py --base-image public.ecr.aws/docker/library/python:3.11-slim
+python3 server/tests/run_docker_private_sources.py --base-image public.ecr.aws/docker/library/python:3.12-slim
 ```
 
 GitHub Actions 的 `server-docker` 任务在 Ubuntu 上执行相同脚本，使用只读仓库权限；日志属于合成验收，不上传 APK、创建 Release 或执行部署。这项测试验证本机 Docker 中的 IPv4/HTTP 合成流程，不代表家庭 NAS、IPv6/HTTPS 实网或真实电视播放验收。

@@ -1,5 +1,5 @@
 # Python 标准库服务；镜像仅包含程序和合成默认配置，不含部署配置或来源。
-ARG BASE_IMAGE=python:3.11-slim
+ARG BASE_IMAGE=python:3.12-slim
 FROM ${BASE_IMAGE}
 WORKDIR /app
 COPY app/ ./app/
