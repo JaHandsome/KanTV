@@ -110,6 +110,33 @@ internal object PlaybackUxPolicy {
         else -> TerminalFallback.OpenSettings
     }
 
+    enum class ResumePostStopAction {
+        RUN_PENDING_TERMINAL_FALLBACK,
+        RUN_TERMINAL_FALLBACK_FOR_FAILED,
+        RENDER_CURRENT_STATE,
+        NONE,
+    }
+
+    /**
+     * Decides how `onStart()` should recover UI/fallback after `onStop()` cancelled in-flight
+     * failure Hub sync or terminal fallback delays and hid the overlay spinner.
+     */
+    fun decideResumePostStopAction(
+        isFullscreen: Boolean,
+        hasPendingTerminalFallback: Boolean,
+        state: PlaybackUiState,
+    ): ResumePostStopAction = when {
+        !isFullscreen -> ResumePostStopAction.NONE
+        hasPendingTerminalFallback -> ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK
+        state is PlaybackUiState.Failed && state.autoRetryInMs == null ->
+            ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED
+        state is PlaybackUiState.Failed ||
+            state is PlaybackUiState.Loading ||
+            state is PlaybackUiState.Buffering ||
+            state is PlaybackUiState.Recovering -> ResumePostStopAction.RENDER_CURRENT_STATE
+        else -> ResumePostStopAction.NONE
+    }
+
     sealed interface NativeStatusDisplay {
         data object Hidden : NativeStatusDisplay
         data class Spinner(val line: PlaybackStatusCopy.Line) : NativeStatusDisplay

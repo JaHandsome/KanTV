@@ -202,6 +202,70 @@ class PlaybackUxPolicyTest {
         )
     }
 
+    @Test fun resumePostStopRecoversInterruptedFallbackOrFailureStatusCleanly() {
+        // Interrupted during onBlocked fallback delay (currentPlaybackState == Idle)
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = true,
+                state = PlaybackUiState.Idle,
+            ),
+        )
+        // Interrupted while failure Hub sync was in flight on terminal Failed
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = false,
+                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null),
+            ),
+        )
+        // Interrupted while failure Hub sync was in flight on cooldown Failed -> re-render cooldown status
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = false,
+                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.TEMPORARY_NETWORK, autoRetryInMs = 30_000L),
+            ),
+        )
+        // Loading / Buffering / Recovering re-render calm spinner after onStop hid statusView
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = false,
+                state = PlaybackUiState.Loading("c1"),
+            ),
+        )
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = false,
+                state = PlaybackUiState.Recovering("c1", 1),
+            ),
+        )
+        // Ready / Idle without pending fallback or non-fullscreen overlays do nothing
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.NONE,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = true,
+                hasPendingTerminalFallback = false,
+                state = PlaybackUiState.Ready("c1"),
+            ),
+        )
+        assertEquals(
+            PlaybackUxPolicy.ResumePostStopAction.NONE,
+            PlaybackUxPolicy.decideResumePostStopAction(
+                isFullscreen = false,
+                hasPendingTerminalFallback = true,
+                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null),
+            ),
+        )
+    }
+
     // ---- Unified Native status copy (PlaybackStatusCopy) ----
 
     @Test fun nativeLoadingHidesSecondsUnderTenAndRecoveringHidesRetryCap() {

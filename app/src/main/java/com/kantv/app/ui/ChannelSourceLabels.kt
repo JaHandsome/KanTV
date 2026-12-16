@@ -30,6 +30,25 @@ internal object ChannelSourceLabels {
         }
     }
 
+    /** Formats the currently playing candidate using its real 1-based position across the active lineup. */
+    fun activeLabelForRequest(
+        request: PlaybackRequest,
+        sourceIndex: Int,
+        sourceCount: Int,
+    ): String {
+        val page = SupportedWebLivePage.from(request.uri)
+        if (page != null) return officialLabel(page)
+        if (request.uri in OfficialWebChannelCatalog.retiredOfficialUrls) return "央视官网"
+        val ordinal = sourceIndex.coerceAtLeast(1)
+        val position = if (sourceCount > 1) "$ordinal / $sourceCount" else "$ordinal"
+        return if (request.routeSourceKind == RouteSourceKind.HUB) {
+            val quality = request.mediaLabel?.takeIf(badge::matches)
+            "线路 $position" + (quality?.let { " · $it" } ?: "")
+        } else {
+            "自定义线路 $position"
+        }
+    }
+
     private fun officialLabel(page: SupportedWebLivePage): String = when (page.provider) {
         OfficialWebProvider.CCTV -> "央视官网"
         OfficialWebProvider.YANGSHIPIN -> "央视频"

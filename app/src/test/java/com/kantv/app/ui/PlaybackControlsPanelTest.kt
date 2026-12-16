@@ -93,4 +93,45 @@ class PlaybackControlsPanelTest {
         assertEquals("CCTV-1 · 正在识别音轨", controlsSummaryText("CCTV-1", null))
         assertFalse(controlsSummaryText("CCTV-1", "中文").contains("媒体播放"))
     }
+
+    @Test fun releasePlaybackInfoReflectsActualCandidateIndexWhenOnBackupRoute() {
+        val hubCandidate2 = com.kantv.app.playback.PlaybackRequest(
+            channelId = "c1",
+            uri = "https://example.invalid/backup.m3u8",
+            routeSourceKind = com.kantv.app.playback.RouteSourceKind.HUB,
+            mediaLabel = "1080p · 50fps",
+        )
+        val hubCandidate3 = com.kantv.app.playback.PlaybackRequest(
+            channelId = "c1",
+            uri = "https://example.invalid/backup3.m3u8",
+            routeSourceKind = com.kantv.app.playback.RouteSourceKind.HUB,
+            mediaLabel = null,
+        )
+        val customCandidate2 = com.kantv.app.playback.PlaybackRequest(
+            channelId = "c1",
+            uri = "https://example.invalid/custom2.m3u8",
+        )
+        val official = com.kantv.app.playback.PlaybackRequest(
+            channelId = "c1",
+            uri = "https://www.gdtv.cn/tvChannelDetail/43",
+        )
+
+        val label2 = ChannelSourceLabels.activeLabelForRequest(hubCandidate2, sourceIndex = 2, sourceCount = 3)
+        val label3 = ChannelSourceLabels.activeLabelForRequest(hubCandidate3, sourceIndex = 3, sourceCount = 3)
+        val custom2 = ChannelSourceLabels.activeLabelForRequest(customCandidate2, sourceIndex = 2, sourceCount = 3)
+        val officialLabel = ChannelSourceLabels.activeLabelForRequest(official, sourceIndex = 2, sourceCount = 3)
+
+        assertEquals("线路 2 / 3 · 1080p · 50fps", label2)
+        assertEquals("线路 3 / 3", label3)
+        assertEquals("自定义线路 2 / 3", custom2)
+        assertEquals("广东荔枝网", officialLabel)
+
+        val info = formatPlaybackInfoText(
+            channelName = "CCTV-1",
+            snapshot = empty,
+            diagnosticDetail = false,
+            activeSourceLabel = label2,
+        )
+        assertTrue(info.endsWith("线路：线路 2 / 3 · 1080p · 50fps"))
+    }
 }

@@ -165,9 +165,15 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private data class PendingTerminalFallback(
+        val channelId: String,
+        val reasonMessage: String?,
+    )
+
     private var channels: List<ChannelEntity> = emptyList()
     private var recentChannelIds: List<String> = emptyList()
     private var favoriteChannelIds: List<String> = emptyList()
+    @Volatile
     private var latestEpgGuide: EpgGuide? = null
     private var activeChannelId: String? = null
     private var activeChannel: ChannelEntity? = null
@@ -176,6 +182,9 @@ class MainActivity : AppCompatActivity() {
     private var hadRecoveryThisSession = false
     private var failureHubSyncAttemptedForSession = false
     private var syncingHubAfterFailure = false
+    private var failureHubSyncJob: Job? = null
+    private var terminalFallbackJob: Job? = null
+    private var pendingTerminalFallback: PendingTerminalFallback? = null
     private var foregroundHubSyncJob: Job? = null
     private val openingHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var openingChannelId: String? = null
@@ -473,6 +482,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pendingPlayOnStart = null
         cancelPendingZap()
+        cancelFailureOrchestration(clearPendingFallback = true)
         foregroundHubSyncJob?.cancel()
         foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
@@ -510,10 +520,13 @@ class MainActivity : AppCompatActivity() {
         activityStarted = false
         lifecycleEpoch++
         cancelPendingZap()
+        cancelFailureOrchestration(clearPendingFallback = false)
         foregroundHubSyncJob?.cancel()
         foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
         osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        if (::statusView.isInitialized) statusView.hide()
+        hideChannelOsd()
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppBackgrounded()
         if (::coordinator.isInitialized) coordinator.pause()
         // 切后台/熄屏时释放播放占用标志，避免后台或下次前台恢复时被旧占用锁死。
@@ -544,18 +557,43 @@ class MainActivity : AppCompatActivity() {
             pendingPlayOnStart = null
             if (pending != null && coordinator.isSelectionPending(pending.selection)) {
                 play(pending.channel, pending.sourceIndex)
-            } else if (::coordinator.isInitialized &&
-                resumeToken != null &&
-                coordinator.currentSelectionToken().sameSelection(resumeToken)
-            ) {
-                if (PlaybackUxPolicy.shouldReacquireNativePlaybackOnResume(
+            } else {
+                val sameSession = ::coordinator.isInitialized &&
+                    resumeToken != null &&
+                    coordinator.currentSelectionToken().sameSelection(resumeToken)
+                if (sameSession) {
+                    if (PlaybackUxPolicy.shouldReacquireNativePlaybackOnResume(
+                            state = currentPlaybackState,
+                            hasActiveNativeRequest = coordinator.activeRequest() != null,
+                        )
+                    ) {
+                        PlaybackActivityFlag.acquire(nativePlaybackOwner)
+                    }
+                    coordinator.resume()
+                }
+                when (
+                    PlaybackUxPolicy.decideResumePostStopAction(
+                        isFullscreen = screen == Screen.FULLSCREEN,
+                        hasPendingTerminalFallback = pendingTerminalFallback != null,
                         state = currentPlaybackState,
-                        hasActiveNativeRequest = coordinator.activeRequest() != null,
                     )
                 ) {
-                    PlaybackActivityFlag.acquire(nativePlaybackOwner)
+                    PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK -> {
+                        val fallback = pendingTerminalFallback
+                        pendingTerminalFallback = null
+                        if (fallback != null) {
+                            handleTerminalPlaybackFailure(fallback.channelId, fallback.reasonMessage)
+                        }
+                    }
+                    PlaybackUxPolicy.ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED -> {
+                        val failed = currentPlaybackState as? PlaybackUiState.Failed
+                        if (failed != null) handleTerminalPlaybackFailure(failed.channelId)
+                    }
+                    PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE -> {
+                        renderPlaybackState(currentPlaybackState)
+                    }
+                    PlaybackUxPolicy.ResumePostStopAction.NONE -> Unit
                 }
-                coordinator.resume()
             }
             // 回到前台继续累计"用户在看"的墙钟（无活跃附着时收集器内部直接忽略）。
             feedbackCollector.onWatchingStarted()
@@ -828,7 +866,6 @@ class MainActivity : AppCompatActivity() {
                 PlaybackActivityFlag.release(nativePlaybackOwner)
                 feedbackCollector.recordNativeFailure(state.kind)
                 finishHubFeedback()
-                applyDeferredHubSubscription()
                 when (
                     PlaybackUxPolicy.decideFailureAction(
                         state = state,
@@ -837,6 +874,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 ) {
                     PlaybackUxPolicy.FailureAction.SYNC_HUB_FIRST -> {
+                        // syncOnPlaybackFailed -> refresh 内部会在同一 store.mutate 锁里消费 pendingPayload，
+                        // 这里不再并发调用 applyDeferredHubSubscription，避免竞态吞掉单次自动重试。
                         failureHubSyncAttemptedForSession = true
                         syncingHubAfterFailure = true
                         renderPlaybackState(state)
@@ -844,12 +883,14 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
                     PlaybackUxPolicy.FailureAction.TERMINAL_FALLBACK -> {
+                        applyDeferredHubSubscription()
                         syncingHubAfterFailure = false
                         renderPlaybackState(state)
                         handleTerminalPlaybackFailure(state.channelId)
                         return
                     }
                     PlaybackUxPolicy.FailureAction.WAIT_FOR_AUTO_RETRY -> {
+                        applyDeferredHubSubscription()
                         syncingHubAfterFailure = false
                     }
                 }
@@ -933,55 +974,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelFailureOrchestration(clearPendingFallback: Boolean) {
+        failureHubSyncJob?.cancel()
+        failureHubSyncJob = null
+        terminalFallbackJob?.cancel()
+        terminalFallbackJob = null
+        syncingHubAfterFailure = false
+        if (clearPendingFallback) pendingTerminalFallback = null
+    }
+
     /** 播放失败后立刻向枢纽做一次条件同步；命中新订阅则自动重试一次，否则按终态回退或等待冷却。 */
     private fun triggerFailureHubSyncAndRetryOrFallback(state: PlaybackUiState.Failed) {
         val attempt = playAttemptId
         val failedChannelId = state.channelId
-        scope.launch {
-            val appliedNewerPayload = withContext(Dispatchers.IO) {
-                runCatching {
-                    val before = hubStore.state()
-                    val outcome = HubWiring.syncOnPlaybackFailed(
-                        context = this@MainActivity,
-                        repository = repository,
-                        playbackActive = PlaybackActivityFlag::isActive,
-                    )
-                    val after = hubStore.state()
-                    outcome is HubRefreshOutcome.Applied && (
-                        after.appliedPayload != before.appliedPayload ||
-                            (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
-                            after.lastAppliedSeq != before.lastAppliedSeq
+        failureHubSyncJob?.cancel()
+        failureHubSyncJob = scope.launch {
+            try {
+                val appliedNewerPayload = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val before = hubStore.state()
+                        val outcome = HubWiring.syncOnPlaybackFailed(
+                            context = this@MainActivity,
+                            repository = repository,
+                            playbackActive = PlaybackActivityFlag::isActive,
                         )
-                }.getOrDefault(false)
-            }
-            if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
-                activeChannelId != failedChannelId || currentPlaybackState !is PlaybackUiState.Failed
-            ) {
-                return@launch
-            }
-            syncingHubAfterFailure = false
-            when (PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload, state.autoRetryInMs)) {
-                PlaybackUxPolicy.PostFailureHubSyncAction.RETRY_ONCE -> {
-                    val target = activeChannel?.takeIf { it.id == failedChannelId }
-                        ?: channels.firstOrNull { it.id == failedChannelId }
-                    if (target != null) {
-                        play(
-                            channel = target,
-                            sourceIndex = null,
-                            forceRestart = true,
-                            recordPreviousForFallback = false,
-                            preserveFailureRetryUsed = true,
-                        )
-                    } else {
+                        val after = hubStore.state()
+                        outcome is HubRefreshOutcome.Applied && (
+                            after.appliedPayload != before.appliedPayload ||
+                                (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
+                                after.lastAppliedSeq != before.lastAppliedSeq
+                            )
+                    }.getOrDefault(false)
+                }
+                syncingHubAfterFailure = false
+                if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
+                    activeChannelId != failedChannelId || currentPlaybackState !is PlaybackUiState.Failed
+                ) {
+                    return@launch
+                }
+                when (PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload, state.autoRetryInMs)) {
+                    PlaybackUxPolicy.PostFailureHubSyncAction.RETRY_ONCE -> {
+                        val target = activeChannel?.takeIf { it.id == failedChannelId }
+                            ?: channels.firstOrNull { it.id == failedChannelId }
+                        if (target != null) {
+                            play(
+                                channel = target,
+                                sourceIndex = null,
+                                forceRestart = true,
+                                recordPreviousForFallback = false,
+                                preserveFailureRetryUsed = true,
+                            )
+                        } else {
+                            handleTerminalPlaybackFailure(failedChannelId)
+                        }
+                    }
+                    PlaybackUxPolicy.PostFailureHubSyncAction.TERMINAL_FALLBACK -> {
                         handleTerminalPlaybackFailure(failedChannelId)
                     }
+                    PlaybackUxPolicy.PostFailureHubSyncAction.WAIT_FOR_AUTO_RETRY -> {
+                        renderPlaybackState(state)
+                    }
                 }
-                PlaybackUxPolicy.PostFailureHubSyncAction.TERMINAL_FALLBACK -> {
-                    handleTerminalPlaybackFailure(failedChannelId)
-                }
-                PlaybackUxPolicy.PostFailureHubSyncAction.WAIT_FOR_AUTO_RETRY -> {
-                    renderPlaybackState(state)
-                }
+            } finally {
+                syncingHubAfterFailure = false
             }
         }
     }
@@ -992,6 +1047,8 @@ class MainActivity : AppCompatActivity() {
         reasonMessage: String? = null,
     ) {
         val attempt = playAttemptId
+        terminalFallbackJob?.cancel()
+        terminalFallbackJob = null
         val channelName = activeChannel?.takeIf { it.id == failedChannelId }?.name
             ?: channels.firstOrNull { it.id == failedChannelId }?.name
             ?: "这个频道"
@@ -1003,22 +1060,27 @@ class MainActivity : AppCompatActivity() {
         when (fallback) {
             is PlaybackUxPolicy.TerminalFallback.PreviousChannel -> {
                 val previous = channels.firstOrNull { it.id == fallback.channelId }
-                previousChannelIdForFallback = null
                 if (previous != null) {
+                    pendingTerminalFallback = PendingTerminalFallback(failedChannelId, reasonMessage)
                     val line = PlaybackStatusCopy.fallingBack(previous.name)
                     if (screen == Screen.FULLSCREEN) showPlaybackLoadingCard(line)
-                    scope.launch {
+                    terminalFallbackJob = scope.launch {
                         delay(PlaybackUxPolicy.TERMINAL_FALLBACK_DELAY_MS)
                         if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
                             screen != Screen.FULLSCREEN
                         ) return@launch
+                        pendingTerminalFallback = null
+                        previousChannelIdForFallback = null
                         play(previous, sourceIndex = null, forceRestart = true, recordPreviousForFallback = false)
                     }
                     return
                 }
+                pendingTerminalFallback = null
+                previousChannelIdForFallback = null
                 if (screen == Screen.FULLSCREEN) showChannelGroups()
             }
             PlaybackUxPolicy.TerminalFallback.OpenBrowse -> {
+                pendingTerminalFallback = PendingTerminalFallback(failedChannelId, reasonMessage)
                 if (screen == Screen.FULLSCREEN) {
                     showPlaybackLoadingCard(
                         PlaybackStatusCopy.Line(
@@ -1027,15 +1089,17 @@ class MainActivity : AppCompatActivity() {
                         ),
                     )
                 }
-                scope.launch {
+                terminalFallbackJob = scope.launch {
                     delay(PlaybackUxPolicy.TERMINAL_FALLBACK_DELAY_MS)
                     if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
                         screen != Screen.FULLSCREEN
                     ) return@launch
+                    pendingTerminalFallback = null
                     showCurrentChannelList()
                 }
             }
             PlaybackUxPolicy.TerminalFallback.OpenSettings -> {
+                pendingTerminalFallback = null
                 if (screen == Screen.FULLSCREEN) {
                     settingsPanel.showSettings(reasonMessage ?: "还没有可播放的频道，请刷新频道列表或在高级管理中添加")
                 }
@@ -1242,6 +1306,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         cancelPendingZap()
+        cancelFailureOrchestration(clearPendingFallback = true)
         playAttemptId++
         pendingPlayOnStart = null
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
@@ -1691,7 +1756,11 @@ class MainActivity : AppCompatActivity() {
         override fun toggleFavorite(channel: ChannelEntity): Boolean = toggleFavoriteChannel(channel)
         override fun activeSourceLabel(): String? {
             val active = coordinator.activeRequest() ?: return null
-            return ChannelSourceLabels.labelsForRequests(listOf(active), active.uri).firstOrNull()
+            return ChannelSourceLabels.activeLabelForRequest(
+                request = active,
+                sourceIndex = coordinator.sourceIndex,
+                sourceCount = coordinator.sourceCount,
+            )
         }
         override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?) =
             coordinator.selectTrack(sessionId, kind, id)
@@ -1778,8 +1847,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
+                val latestCount = withContext(Dispatchers.IO) {
+                    runCatching { repository.observeChannels().first().size }.getOrDefault(channels.size)
+                }
                 if (isFinishing || isDestroyed) return@launch
-                onStatus(channelListRefreshResultText(hubOutcome, hasCustomSubs, channels.size))
+                onStatus(channelListRefreshResultText(hubOutcome, hasCustomSubs, latestCount))
             }
         }
     }
@@ -1837,9 +1909,11 @@ class MainActivity : AppCompatActivity() {
     private fun prewarmEpgAndCheckUpdate() {
         val snapshot = channels
         if (snapshot.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
-                runCatching { epgRepository.load(snapshot.map { it.toEpgChannelRef() }) }
-                    .onSuccess { guide -> latestEpgGuide = guide }
+            scope.launch {
+                val guide = withContext(Dispatchers.IO) {
+                    runCatching { epgRepository.load(snapshot.map { it.toEpgChannelRef() }) }.getOrNull()
+                }
+                if (guide != null) latestEpgGuide = guide
             }
         }
         com.kantv.app.update.LanUpdateManager.checkForUpdate(this)
@@ -1987,6 +2061,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearOverlay() {
         cancelPendingZap()
+        cancelFailureOrchestration(clearPendingFallback = true)
         sourceMenu?.dismiss()
         status.visibility = View.GONE
         if (::statusView.isInitialized) statusView.hide()
