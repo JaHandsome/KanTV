@@ -39,9 +39,9 @@
 
 ## 3. SQLite 核心表（`app/schema.py`）
 
-- **来源与归因**：`sources`（物理源、`url_hash` 字面唯一键、`url_key` 剥离签名后的物理身份键、容器/加密/DRM/投递画像 `profile`/质量分与退避状态）、`source_origins`（多来源溯源）。
+- **来源与归因**：`sources`（物理源、`url_hash` 字面唯一键、`url_key` 剥离签名后的物理身份键、容器/加密/DRM/投递画像 `profile`/质量分与退避状态）、`source_origins`（多来源溯源）、`repos`（上游仓库同步状态）。
 - **验证与健康**：`verifications`（媒体深度验证记录）、`health_checks` / `health_events`（探活与状态跃迁）、`throughput_checks`（实时下载比窗口）、`lineups`（最终入选频道线路快照）。
-- **Hub 回流与元数据**：`playback_reports`（客户端真机播放与冻结字段回流，遵循 §4.1 只记不自动删源/拉黑）、`playback_notices`（协议级通知计数）、`meta`（`schema_version`、`url_key` 名单指纹与统计锚点）。
+- **Hub 回流与元数据**：`playback_reports`（客户端真机播放与冻结字段回流，遵循 §4.1 只记不自动删源/拉黑）、`hub_notices`（协议级通知计数）、`meta`（`schema_version`、`url_key` 名单指纹与统计锚点）。
 
 ## 4. HTTP 端点一览
 
