@@ -21,7 +21,7 @@ from app.config import DEFAULT_SETTINGS
 from app.db import Database
 from app.discovery import SourceDiscovery
 from app.health import HealthMonitor
-from app.httpserver import _BoundedHTTPServer, _make_handler
+from app.httpserver import HttpServer, _BoundedHTTPServer, _make_handler
 from app.hub import Hub
 from app.net import NetBodyLimitError, NetClient
 from app.parser import ChannelParser, Entry, _strip_quality_suffix
@@ -407,13 +407,29 @@ class TestThroughputEvidence(unittest.TestCase):
 
 class TestHandlerWithoutSocket(unittest.TestCase):
     def handler(self):
-        cls = _make_handler('', hub_provider=mock.Mock())
+        cls = _make_handler(None, hub_provider=mock.Mock())
         handler = object.__new__(cls)
         handler.headers = http.client.HTTPMessage()
         handler.rfile = io.BytesIO(b'{}')
         handler._send = mock.Mock()
         handler.close_connection = False
         return handler
+
+    def test_static_routes_follow_output_directory_reload(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = SimpleNamespace(output_dir=root, lock=mock.MagicMock(), settings=DEFAULT_SETTINGS)
+            with mock.patch('app.httpserver._BoundedHTTPServer') as factory:
+                HttpServer(cfg)
+            handler = object.__new__(factory.call_args.args[1])
+            handler.path, handler.headers, handler._send = '/live.m3u', {}, mock.Mock()
+            for name in ('first', 'second'):
+                directory = Path(root) / name
+                directory.mkdir()
+                (directory / 'live.m3u').write_bytes(name.encode())
+                cfg.output_dir = directory
+                handler.do_GET()
+                self.assertEqual(handler._send.call_args.args[2], name.encode())
+            self.assertEqual(cfg.lock.__enter__.call_count, 2)
 
     def test_invalid_absolute_target_returns_400_and_is_safe_to_log(self):
         for method in ('GET', 'HEAD', 'POST'):
@@ -460,7 +476,8 @@ class TestInboundBoundary(unittest.TestCase):
         class Server(_BoundedHTTPServer):
             max_requests = 1
         with tempfile.TemporaryDirectory() as root:
-            server = Server(('127.0.0.1', 0), _make_handler(root))
+            cfg = SimpleNamespace(output_dir=root, lock=threading.Lock())
+            server = Server(('127.0.0.1', 0), _make_handler(cfg))
             request = mock.Mock()
             with mock.patch.object(server, 'process_request_thread'), mock.patch('socketserver.ThreadingMixIn.process_request') as start:
                 self.assertTrue(server._request_slots.acquire(False))
@@ -494,7 +511,8 @@ class TestInboundBoundary(unittest.TestCase):
             def feedback_response(self, auth, body): return 202, {}, b'accepted'
         provider = Provider()
         with tempfile.TemporaryDirectory() as root:
-            server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(root, hub_provider=provider))
+            cfg = SimpleNamespace(output_dir=root, lock=threading.Lock())
+            server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(cfg, hub_provider=provider))
             server.request_timeout = .18
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()

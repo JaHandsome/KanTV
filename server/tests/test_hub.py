@@ -502,6 +502,14 @@ class TestFeedback(unittest.TestCase):
         self.db.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
+    def test_feedback_schema_buckets_are_bounded_ascii_integers(self):
+        from app.hub import HUB_SCHEMA_COUNTS_META
+        bad = ['+1', '１２', '1\n', '1' * 5000, 1000000, -1000000, True, None, {}, 1.0]
+        for raw in [1, '000002', '-999999', *bad]:
+            self.hub.record_feedback({'hub_schema': raw})
+        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)),
+                         {'1': 1, '000002': 1, '-999999': 1, 'invalid': len(bad)})
+
     def test_feedback_counts_serialized_including_empty_and_notices(self):
         from app.hub import HUB_SCHEMA_COUNTS_META
         requests = [{'hub_schema': True}, {'hub_schema': False, 'results': []},
@@ -509,7 +517,7 @@ class TestFeedback(unittest.TestCase):
                     {'hub_schema': 1, 'results': [{'url_key': self.url_key}]}] * 10
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(self.hub.record_feedback, requests))
-        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'unset': 20, '1': 20})
+        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'invalid': 20, '1': 20})
         self.assertEqual(len(self.db.query('SELECT 1 FROM hub_notices')), 10)
         self.assertEqual(len(self.db.query('SELECT 1 FROM playback_reports')), 10)
 
@@ -527,7 +535,7 @@ class TestFeedback(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(record, [self.hub, other]))
-        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'unset': 60})
+        self.assertEqual(json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META)), {'invalid': 60})
 
     def test_count_and_reports_rollback_together(self):
         from app.hub import HUB_SCHEMA_COUNTS_META
@@ -706,6 +714,18 @@ class TestFeedbackSummary(unittest.TestCase):
         self.hub.record_feedback({'client': 'kantv', 'results': [
             {'channel_id': channel, 'url_key': url_key, 'outcome': outcome,
              'route': 'hls-ts'}]})
+
+    def test_undeliverable_or_wrong_channel_is_not_probe_ok(self):
+        self._report(self.ok_key, 'fail')
+        for tier, container, channel in [('pending', 'hls', 'TVB翡翠台'),
+                                         ('slow', 'hls', 'TVB翡翠台'),
+                                         ('rejected', 'hls', 'TVB翡翠台'),
+                                         ('qualified', 'flv', 'TVB翡翠台'),
+                                         ('qualified', 'hls', 'CCTV1')]:
+            with self.subTest(tier=tier, container=container, channel=channel):
+                self.db.execute('UPDATE sources SET quality_tier=?,container=?,channel_key=? WHERE id=?',
+                                (tier, container, channel, self.ok_id))
+                self.assertEqual(self.hub.feedback_summary()['conflicts'], [])
 
     def test_假阳性冲突(self):
         self._report(self.ok_key, 'fail')          # 探测 ok 但真机 fail
@@ -1317,11 +1337,11 @@ class TestF6Notices(unittest.TestCase):
         p3['hub_schema'] = 999          # 未知/更高 schema 也照收，只计数
         self.hub.record_feedback(p3)
         p4 = self._payload(None)
-        p4['hub_schema'] = {'x': 1}     # 非标量 -> 'unset'
+        p4['hub_schema'] = {'x': 1}     # 非标量 -> 'invalid'
         self.hub.record_feedback(p4)
         counts = json.loads(self.db.get_meta(HUB_SCHEMA_COUNTS_META))
-        # _payload 默认自带 hub_schema=1（3 次），999 一次，dict 非标量 -> unset 一次
-        self.assertEqual(counts, {'1': 3, '999': 1, 'unset': 1})
+        # _payload 默认自带 hub_schema=1（3 次），999 一次，dict 非标量 -> invalid 一次
+        self.assertEqual(counts, {'1': 3, '999': 1, 'invalid': 1})
 
     def test_结果与notices可同行(self):
         sid = add_source(self.db, HLS_URL, 'TVB翡翠台', settings=self.cfg.settings)
@@ -1490,6 +1510,14 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
             self.cfg.settings['hub']['feedback_token'] = value
             self.assertEqual(self.hub.token(), '')
             self.assertFalse(self.hub.feedback_authorized('Bearer ' + str(value)))
+
+    def test_shared_display_requires_explicit_alias(self):
+        self.cfg.channels.update(channels=['A', 'B', 'C'], aliases={},
+                                 epg_names={'A': '共享', 'B': '共享', 'C': '唯一', 'gone': '唯一'})
+        self.assertIsNone(self.hub.resolve_channel_id('共享'))
+        self.assertEqual(self.hub.alias_table()['唯一'], 'C')
+        self.cfg.channels['aliases']['共享'] = 'B'
+        self.assertEqual(self.hub.resolve_channel_id('共享'), 'B')
 
     def test_display_then_converted_lookup_and_explicit_alias_priority(self):
         self.cfg.channels.update(channels=['新闻台', '其他'], t2s_map={'聞': '闻', '臺': '台'},

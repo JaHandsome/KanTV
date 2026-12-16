@@ -82,18 +82,27 @@ def _strip_quality_suffix(name):
 
 def _b64_url_decode16(s):
     """base64 / base64url（含无填充）解码为 16 字节；失败返回 None。"""
-    s = (s or '').strip()
-    if not s:
+    if not isinstance(s, str) or not re.fullmatch(r'(?:[A-Za-z0-9+/]{22}|[A-Za-z0-9_-]{22})(?:==)?', s):
         return None
-    pad = '=' * (-len(s) % 4)
-    for cand in (s, s.replace('-', '+').replace('_', '/')):
-        try:
-            b = base64.b64decode(cand + pad)
-        except (ValueError, binascii.Error):
-            continue
-        if len(b) == 16:
-            return b
-    return None
+    return base64.b64decode(s[:22] + '==', altchars=b'-_', validate=True)
+
+
+def clearkey_kid(obj):
+    """仅当首个 JWK 或扁平 hex 对同时包含 128 位 k 和 kid 时返回规范化 kid。"""
+    if not isinstance(obj, dict):
+        return ''
+    if 'keys' in obj:
+        keys = obj['keys']
+        if not isinstance(keys, list) or not keys or not isinstance(keys[0], dict):
+            return ''
+        jwk = keys[0]
+        kid = _b64_url_decode16(jwk.get('kid'))
+        return kid.hex() if kid and _b64_url_decode16(jwk.get('k')) else ''
+    for field in ('k', 'kid'):
+        value = obj.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', value):
+            return ''
+    return obj['kid'].lower()
 
 
 class ChannelParser(object):
@@ -185,10 +194,13 @@ class ChannelParser(object):
         """
         out = {}
         cur = {}
+        pending_extinf = False
         for raw in (playlist_text or '').splitlines():
             line = raw.strip()
             if line.startswith('#EXTINF'):
-                cur = {}
+                if pending_extinf:
+                    cur = {}
+                pending_extinf = True
                 continue
             if line.startswith('#KODIPROP'):
                 body = line.split(':', 1)[1] if ':' in line else ''
@@ -199,6 +211,7 @@ class ChannelParser(object):
                         cur[short] = v.strip()
                 continue
             if line and not line.startswith('#'):
+                pending_extinf = False
                 if cur:
                     raw_lk = cur.get('license_key')
                     obj = None
@@ -206,7 +219,7 @@ class ChannelParser(object):
                         try:
                             parsed = json.loads(raw_lk)
                             obj = parsed if isinstance(parsed, dict) else None
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             obj = None
                     out[line] = {
                         'manifest_type': cur.get('manifest_type'),

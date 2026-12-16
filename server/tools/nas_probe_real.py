@@ -12,7 +12,6 @@ import os
 import re
 import sys
 import urllib.error
-import urllib.request
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 _THIS = os.path.dirname(os.path.abspath(__file__))
@@ -26,43 +25,27 @@ sys.path.insert(0, ROOT)
 
 from app.config import Config          # noqa: E402
 from app.net import NetClient          # noqa: E402
-from app.parser import ChannelParser   # noqa: E402
+from app.parser import ChannelParser, clearkey_kid  # noqa: E402
 from app import verifier               # noqa: E402
 
 from app.manifests import direct_baseurl
 
 ET = verifier.ET
+MAX_TIMELINE_POINTS = 4096
 
 
 # ----------------------------- 网络小工具 -----------------------------
-class _Recorder(urllib.request.HTTPRedirectHandler):
-    """记录每一次重定向（code + Location + 落点），用于还原 302 链。"""
-
-    def __init__(self):
-        self.hops = []
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self.hops.append({'code': code, 'from': req.full_url,
-                          'location': headers.get('Location'), 'to': newurl})
-        return super(_Recorder, self).redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def trace_redirects(net, url, timeout=12):
-    """手工跟随重定向并记录每一跳（只读 GET，读 1 字节即断开）。"""
-    rec = _Recorder()
-    opener = urllib.request.build_opener(
-        rec, urllib.request.HTTPSHandler(context=net._ssl_ctx))
-    req = urllib.request.Request(url, headers={'User-Agent': net.ua,
-                                               'Accept-Encoding': 'identity'})
+    """复用 NetClient 的逐跳地址校验、重定向上限和整链时限。"""
+    hops = []
     try:
-        r = opener.open(req, timeout=timeout)
-        out = {'final_status': r.status, 'final_url': r.geturl(), 'hops': rec.hops}
-        r.read(1)
-        return out
+        status, _, _, final = net.fetch_ex(url, limit=1, timeout=timeout, budget_s=timeout,
+                                           redirect_hops=hops)
+        return {'final_status': status, 'final_url': final, 'hops': hops}
     except urllib.error.HTTPError as e:
-        return {'error': 'HTTPError', 'code': e.code, 'hops': rec.hops}
+        return {'error': 'HTTPError', 'code': e.code, 'hops': hops}
     except Exception as e:  # noqa: BLE001
-        return {'error': type(e).__name__, 'msg': str(e)[:150], 'hops': rec.hops}
+        return {'error': type(e).__name__, 'msg': str(e)[:150], 'hops': hops}
 
 
 def _attach_query(url, base_final_url):
@@ -129,8 +112,10 @@ def expand_timeline(timeline_el, tmpl_duration=0):
         r = int(r) if (r is not None and str(r).isdigit()) else 0
         if t is None:
             t = 0
-        for i in range(r + 1):
+        for i in range(min(r + 1, MAX_TIMELINE_POINTS - len(times))):
             times.append(t + i * d)
+        if len(times) >= MAX_TIMELINE_POINTS:
+            break
         cur = t + (r + 1) * d
     return times
 
@@ -163,11 +148,7 @@ def report_one(cfg, p, net, entry, kodiprop, probe_limit):
     lt = (kp.get('license_type') or '').strip().lower()
     obj = kp.get('license_key_obj')
     exp_drm = 'clearkey' if lt == 'clearkey' else None
-    exp_kid = None
-    if exp_drm and isinstance(obj, dict):
-        keys = obj.get('keys') or []
-        if keys and isinstance(keys[0], dict):
-            exp_kid = ChannelParser.kid_hex(keys[0].get('kid'))
+    exp_kid = clearkey_kid(obj) if exp_drm else None
     out = {'name': entry.name, 'url': url,
            'manifest_type': kp.get('manifest_type'), 'license_type': kp.get('license_type'),
            'expect_drm': exp_drm, 'expect_kid': exp_kid}

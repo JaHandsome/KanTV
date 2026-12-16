@@ -107,6 +107,8 @@ def _is_public_ip(ip):
     if isinstance(ip, str):
         ip = ipaddress.ip_address(ip)
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            return False
         mapped = ip.ipv4_mapped
         if mapped is not None:
             return _is_public_ip(mapped)
@@ -430,6 +432,11 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
         new = urllib.request.HTTPRedirectHandler.redirect_request(
             self, req, fp, code, msg, headers, newurl)
         if new is not None:
+            hops = getattr(req, 'redirect_hops', None)
+            if hops is not None:
+                hops.append({'code': code, 'from': req.full_url,
+                             'location': headers.get('Location'), 'to': newurl})
+                new.redirect_hops = hops
             deadline = getattr(req, _DEADLINE_ATTR, None)
             if deadline is not None:
                 setattr(new, _DEADLINE_ATTR, deadline)
@@ -640,6 +647,9 @@ class NetClient(object):
 
     def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False, timing=None):
         """响应体分块读取：每次阻塞读前把 socket 超时收紧到剩余预算内。"""
+        expected_length = getattr(r, 'length', None)
+        if require_complete and expected_length is not None and expected_length > limit:
+            raise NetBodyLimitError('Content-Length exceeds byte limit')
         read1 = getattr(r, 'read1', None)
         if not callable(read1) or self._response_socket(r) is None:
             # 继续调用普通 read() 会重新引入 slow-drip 无上限；遇到非标准响应
@@ -648,7 +658,6 @@ class NetClient(object):
         chunks = []
         total = 0
         eof = False
-        expected_length = getattr(r, 'length', None)
         while total < limit:
             if stopping(self):
                 raise InterruptedError('scheduler stopped')
@@ -687,13 +696,14 @@ class NetClient(object):
         return b''.join(chunks)
 
     def fetch_ex(self, url, ua=None, limit=None, timeout=None, budget_s=None,
-                 require_complete=False, timing=None):
+                 require_complete=False, timing=None, redirect_hops=None):
         """单次 GET，额外暴露重定向后的**最终 URL**：返回 (status, body, ct, final_url)。
 
         - final_url 取自 ``response.geturl()``；Python 3.9 urllib 默认跟随
           301/302/303/307，故
           final_url 即最终落点。DASH 媒体分片 base、HLS 签名/会话重定向，均须以 final_url
           为基准解析（否则分片 403 —— 见 HK_MPD_ROUTE_DESIGN §3 / H1 实测）。
+        - redirect_hops 非 None 时逐跳追加重定向记录，仅供诊断工具使用。
         - limit=None 时取 393216（保持 fetch 的历史默认）。
         - require_complete=True 时，已知长度须完全匹配，未知长度须读到 EOF；
           未知长度恰好触顶无法证明完整则保守拒绝，读取量不超过 limit。
@@ -729,6 +739,8 @@ class NetClient(object):
             headers={'User-Agent': ua or self.ua, 'Accept-Encoding': 'identity'})
         # 初始请求携带全局 deadline，重定向链每一跳都会继承它。
         setattr(req, _DEADLINE_ATTR, deadline)
+        if redirect_hops is not None:
+            req.redirect_hops = redirect_hops
 
         acquired = False
         try:
@@ -753,6 +765,9 @@ class NetClient(object):
                 final_url = r.geturl()
                 body = self._read_body(r, limit, deadline, timeout, require_complete, timing)
                 return (status, body, ct, final_url)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
         finally:
             if acquired:
                 self.gate.release()
@@ -800,6 +815,8 @@ class NetClient(object):
             except NetPolicyError:
                 raise
             except urllib.error.HTTPError as e:
+                if not e.closed:
+                    e.close()
                 if not retryable_status(e.code):
                     raise
                 last_exc = e

@@ -28,7 +28,7 @@ from app.db import delivery_profile, utcnow, iso_plus_hours
 from app.net import completed_probes, ipv6_disabled, stopping
 from app.schema import COLLISION_ORPHAN_STATUS
 from app.logutil import get_logger, redact_exc
-from app.parser import ChannelParser
+from app.parser import ChannelParser, clearkey_kid
 
 log = get_logger('discovery')
 
@@ -508,19 +508,13 @@ class UrlListProvider(object):
             kp = props.get(url) or {}
             if (kp.get('manifest_type') or '').strip().lower() == KP_MANIFEST_MPD:
                 rec['container'] = 'dash'
-            obj = kp.get('license_key_obj')
-            if (kp.get('license_type') or '').strip().lower() == KP_LICENSE_CLEARKEY \
-                    and isinstance(obj, dict):
+            if ((kp.get('license_type') or '').strip().lower() == KP_LICENSE_CLEARKEY
+                    and (kid := clearkey_kid(kp.get('license_key_obj')))):
                 rec['drm'] = KP_LICENSE_CLEARKEY
                 rec['encryption'] = ENC_CENC
                 rec['keyformat'] = CLEARKEY_KEYFORMAT
-                keys = obj.get('keys') or []
-                if isinstance(keys, list) and keys and isinstance(keys[0], dict):
-                    kid = ChannelParser.kid_hex(keys[0].get('kid'))
-                    if kid:
-                        rec['kid'] = kid
-                if kp.get('license_key'):
-                    rec['drm_key'] = kp['license_key']   # 原始 JSON 原样（base64url 保留）
+                rec['kid'] = kid
+                rec['drm_key'] = kp['license_key']   # 原始 JSON 原样（base64url 保留）
                 rec['caps_required'] = json.dumps(DASH_CLEARKEY_CAPS)
             out.append(rec)
         return out

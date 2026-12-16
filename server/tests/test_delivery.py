@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from offline_fixtures import HD_MEDIA
+from offline_fixtures import HD_MEDIA, LICENSE
 from app.builder import OutputBuilder                        # noqa: E402
 from offline_fixtures import make_config  # noqa: E402
 from app.db import Database, utcnow                          # noqa: E402
@@ -160,7 +160,7 @@ class TestDeliveryIsolation(unittest.TestCase):
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (url, url, 'CCTV1', 'CCTV1', 'test', 'candidate', None, 10, now, now,
              'direct', 'dash', 'cenc', 'clearkey',
-             '{"keys":[{"kty":"oct","k":"AAAA"}]}'))
+             LICENSE))
         sid = self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
         self.cfg.settings['client_caps'] = {'version': 'test', 'caps': {'dash_clearkey': True}}
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
@@ -197,7 +197,7 @@ class TestDeliveryIsolation(unittest.TestCase):
         """AC-5.8：GET /live.media3.json 返回 200 + JSON，可 json.load。"""
         self._add('http://x/d4.m3u8', 'CCTV1', profile='direct')
         OutputBuilder(self.cfg, self.db).build()
-        handler = _make_handler(self.cfg.output_dir, None)
+        handler = _make_handler(self.cfg, None)
         srv = _BoundedHTTPServer(('127.0.0.1', 0), handler)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)

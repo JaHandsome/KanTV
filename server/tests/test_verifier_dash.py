@@ -25,8 +25,7 @@ from app.verifier import (CLEARKEY_KEYFORMAT, _fetch_ex,        # noqa: E402
 GOOD_KID_UUID = 'c1ce80ff-bae2-0972-c279-64491e9fc2c6'
 GOOD_KID_HEX = 'c1ce80ffbae20972c27964491e9fc2c6'
 BAD_KID_HEX = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-LICENSE_J = ('{"keys": [{"kty": "oct", "k": "22Q4E0SDl+0TWap5BmJG3Q", '
-             '"kid": "VmA7Zfodc4O27w5zua5p+g"}], "type": "temporary"}')
+LICENSE_J = '{"k":"' + BAD_KID_HEX + '","kid":"' + GOOD_KID_HEX + '"}'
 
 # 典型 TVB MPD：dynamic + mp4protection(default_KID) + Widevine + PlayReady（无 ClearKey 节点）
 MPD_DYN = (
@@ -184,6 +183,18 @@ class TestProbeDash(unittest.TestCase):
         r = probe_dash(net, 'http://x/v.mpd', None)
         self.assertFalse(r['alive'])
         self.assertEqual(r['why'], '非MPD')
+
+    def test_fragment_does_not_change_dash_routing_or_reach_fetch(self):
+        net = _dash_net()
+        result = probe(net, 'http://x/v.mpd#channel')
+        self.assertEqual(result['type'], 'DASH')
+        self.assertEqual(net.requested[0], 'http://x/v.mpd')
+
+    def test_default_kid_alone_is_not_a_key(self):
+        result = probe_dash(_dash_net(), 'http://x/v.mpd', None, expect_drm='clearkey')
+        self.assertTrue(result['alive'])
+        self.assertFalse(result['key_present'])
+        self.assertEqual(classify_verdict(result, {})[0], 'need_key')
 
     def test_clearkey_manifest_first_not_downgraded(self):
         """★ expect_drm='clearkey' + 非零 default_KID：即便 MPD 含 Widevine/PlayReady 也不降级。"""
@@ -401,6 +412,20 @@ class TestRecordKeepsManifestDrm(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_invalid_inline_key_cannot_activate_even_with_probe_kid_or_caps_change(self):
+        result = probe_dash(_dash_net(), 'http://x/v.mpd', None,
+                            expect_drm='clearkey', expect_kid=GOOD_KID_HEX)
+        for raw in (None, '{bad', '{}', '{"keys":[{"k":"AAAA"}]}',
+                    '{"k":"' + GOOD_KID_HEX + '","kid":"' + BAD_KID_HEX + '"}'):
+            with self.subTest(raw=raw):
+                self.db.execute("UPDATE sources SET drm_key=?,quality_tier='qualified',media_verified_at=?",
+                                (raw, utcnow()))
+                row = self.db.query_one('SELECT * FROM sources')
+                self.assertEqual(self.v.record(row, result, 5), 'need_key')
+                self.db.execute("UPDATE sources SET quality_tier='qualified',media_verified_at=?", (utcnow(),))
+                self.assertEqual(self.v.reevaluate_drm_pool()['promoted'], 0)
+                self.assertEqual(self.db.query_one('SELECT profile FROM sources')['profile'], 'need-key')
 
     def test_drm_key_and_drm_preserved(self):
         row = self.db.query_one('SELECT * FROM sources WHERE id=?', (self.sid,))

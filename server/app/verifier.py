@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlparse, urlsplit
 from app import bitstream, urlkey
 from app.bitstream import parse_ts, quality_label_for
 from app.manifests import best_variant, dash_track, parse_media_playlist
-from app.delivery import active_routes, pending_channels
+from app.delivery import active_routes, parse_clearkey, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, utcnow
@@ -23,7 +23,7 @@ from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
 from app.logutil import get_logger, redact_exc
 from app.net import (NetClient, NetBodyLimitError, completed_probes, ipv6_disabled,
                      retryable_status, stopping)
-from app.parser import ChannelParser
+from app.parser import ChannelParser, clearkey_kid
 
 log = get_logger('verifier')
 
@@ -352,18 +352,19 @@ def parse_ext_x_key(playlist_text):
     其后所有分片，直到下一个 KEY；METHOD=NONE 之后的分片 keys[i]=None。逐行扫描，
     遇非注释行（分片 URI）即把"当前生效 KEY"追加进 keys，保证 keys 与 segs 同序同长。
 
-    返回：{'keys':list[dict|None], 'segs':list[str], 'media_sequence':int, 'all':list[dict]}。
+    maps 与 segs 同序，每项记录初始化段 URI 及 MAP 声明时的 KEY，未声明时为 None。
     每个 KEY dict：{'method','uri','iv','keyformat','keyformatversions'}。
     """
-    segs, keys, all_keys = [], [], []
+    segs, keys, maps, all_keys = [], [], [], []
+    current_map = None
     media_sequence = 0
     current = None
     for raw in (playlist_text or '').splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.startswith('#EXT-X-KEY'):
-            body = line.split(':', 1)[1] if ':' in line else ''
+        if line.startswith(('#EXT-X-KEY:', '#EXT-X-MAP:')):
+            body = line.split(':', 1)[1]
             attrs = {}
             for m in _EXT_X_KEY_ATTR_RE.finditer(body):
                 name = m.group(1).upper()
@@ -371,6 +372,9 @@ def parse_ext_x_key(playlist_text):
                 if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
                     val = val[1:-1]
                 attrs[name] = val
+            if line.startswith('#EXT-X-MAP:'):
+                current_map = (attrs.get('URI', '').strip(), current)
+                continue
             key = {
                 'method': (attrs.get('METHOD') or '').strip(),
                 'uri': (attrs.get('URI') or '').strip(),
@@ -388,7 +392,8 @@ def parse_ext_x_key(playlist_text):
         elif not line.startswith('#'):
             segs.append(line)
             keys.append(current)
-    return {'keys': keys, 'segs': segs, 'media_sequence': media_sequence, 'all': all_keys}
+            maps.append(current_map)
+    return {'keys': keys, 'segs': segs, 'maps': maps, 'media_sequence': media_sequence, 'all': all_keys}
 
 
 # DRM KEYFORMAT 识别：既有可读子串（widevine / playready），也有标准 UUID 形态
@@ -820,6 +825,22 @@ def _strongest_hls_facts(facts):
                 keyformat=strongest['keyformat'], key_present=present)
 
 
+def _hls_init(net, base, ua, mapping):
+    uri, key = mapping
+    if not uri:
+        raise ValueError('missing MAP URI')
+    aes = None
+    if classify_encryption(key)[0] == 'aes128':
+        # RFC 8216 §4.3.2.5：初始化段没有可用于推导 IV 的分片序号。
+        if _parse_hls_iv(key['iv']) is None:
+            raise ValueError('encrypted MAP requires explicit IV')
+        aes = _resolve_aes(net, base, ua, key, 0, 0, 524288)
+        if not aes:
+            raise ValueError('missing MAP key')
+    _, data, _, _ = _fetch_ex(net, urljoin(base, net.enc(uri)), ua, 524288)
+    return _aes_cbc_decrypt(data, aes['key'], aes['iv']) if aes else data
+
+
 def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     settings = _settings_from_net(net)
     pl = pl.removeprefix(b'\xef\xbb\xbf')
@@ -832,36 +853,43 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture):
     segs = kv['segs']
     if not segs:
         return {'alive': False, 'why': '媒体列表无分片'}
-    window = [_hls_key_facts(key) for key in kv['keys'][-3:]]
+    window = []
+    for key, mapping in zip(kv['keys'][-3:], kv['maps'][-3:]):
+        facts = _hls_key_facts(key)
+        # 媒体片可以在 MAP 后切回明文，但播放仍依赖初始化段密钥。
+        if not facts['encryption'] and mapping and classify_encryption(mapping[1])[0] == 'aes128':
+            facts = _hls_key_facts(mapping[1])
+        window.append(facts)
     out = dict(alive=True, container='hls', kid='', **_strongest_hls_facts(window))
     durations, target_ms, _ = parse_media_playlist(text)
     size = throughput_max_bytes(settings)
     probe_bytes = aes_probe_bytes or settings.get('aes_probe_bytes', 65536)
-    init = None
-    mapm = re.search(r'#EXT-X-MAP:.*?URI="([^"]+)"', text)
-    if mapm:
-        try:
-            _, init, _, _ = _fetch_ex(net, urljoin(cur, net.enc(mapm[1])), ua, 524288)
-        except Exception as exc:
-            return dict(out, **_fail_result(exc), verdict_reason='init_undetermined')
-        if capture is not None:
-            capture.append(init)
+    init = last_map = None
     samples = []
     infos = []
     failure = None
     sampled_facts = []
     expected = len(window)
     for idx, facts in enumerate(window, start=len(segs)-expected):
+        mapping = kv['maps'][idx]
+        if mapping is not None and mapping is not last_map:
+            try:
+                init = _hls_init(net, cur, ua, mapping)
+            except Exception as exc:
+                return dict(out, **_fail_result(exc), verdict_reason='init_undetermined')
+            last_map = mapping
+            if capture is not None:
+                capture.append(init)
         key = kv['keys'][idx]
-        enc = facts['encryption']
         aes = None
-        if enc == 'aes128':
+        if classify_encryption(key)[0] == 'aes128':
             try:
                 aes = _resolve_aes(net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
             except Exception as exc:
                 return dict(out, **_fail_result(exc), verdict_reason='key_unreachable')
             if not aes:
                 return dict(out, alive=False, why='key_unreachable', verdict_reason='key_unreachable')
+        if facts['encryption'] == 'aes128':
             facts['key_present'] = True
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
@@ -1016,6 +1044,7 @@ def _dash_facts(video, expect_drm, expect_kid, audio=None):
     if kid and set(kid) == {'0'}:
         kid = ''                       # 全零 default_KID 视为缺失
 
+    want = ''
     if expect_drm == 'clearkey':
         # 清单优先：先过 kid 一致性护栏，再据 default_KID 存在性分流
         want = ChannelParser.kid_hex(expect_kid) if expect_kid else ''
@@ -1053,7 +1082,7 @@ def _dash_facts(video, expect_drm, expect_kid, audio=None):
                             why='音轨保护信息与视频不一致')
 
     return dict(alive=True, container='dash', type='DASH', encryption=enc_value,
-                drm=drm, keyformat=kf, kid=kid, key_present=bool(drm == 'clearkey' and kid),
+                drm=drm, keyformat=kf, kid=kid, key_present=bool(want and kid == want),
                 declared_width=video['width'], declared_height=video['height'],
                 av='未判定(init段未判定)', note='MPD:dynamic')
 
@@ -1135,6 +1164,7 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
     expect_drm / expect_kid：可选，来自清单（source.drm / source.kid），仅对 .mpd 生效，
     供 probe_dash 做"清单优先"的 DRM 分类与 kid 一致性护栏；缺省 None 时既有语义不变。
     """
+    url = url.partition('#')[0]
     if ipv6_disabled(url, _settings_from_net(net)):
         return dict(unsupported=True, alive=False, reason='ipv6_disabled',
                     verdict_reason='ipv6_disabled', type='unsupported')
@@ -1220,6 +1250,11 @@ def media_score(result, host):
         base += 50 if ms < 300 else 30 if ms < 800 else 10 if ms < 1500 else -40
     base += min(20, max(0, ChannelParser.host_score(host) // 5))
     return base, int(round(base * throughput_factor(result.get('ratio') or 0)))
+
+
+def _has_clearkey(raw, kid):
+    inline_kid = clearkey_kid(parse_clearkey(raw))
+    return bool(inline_kid and (not kid or inline_kid == ChannelParser.kid_hex(kid)))
 
 
 def classify_verdict(result, client_caps, quality=None):
@@ -1346,7 +1381,7 @@ class Verifier(object):
         expect_drm 漂移、源被永久踢出 media3-json 投递。drm_key 任何分支都不写。
 
         ★ 有效事实（effective facts）：判定前先把 container/encryption/drm 合成为
-        "探针明确值优先、库中现值回退"，并令 key_present = 探针明确值 or 库内非空 drm_key，
+        "探针明确值优先、库中现值回退"，ClearKey 必须另验库内密钥，
         再交给 classify_verdict。这样存量 DRM 源遇到"未携带 DRM 事实"的探针结果时，
         profile 仍由 delivery_profile 派生（media3-json），不会漂移成 active/direct；
         能力门禁（caps_required）也基于同一份有效事实。失败探针不得清空 provenance。
@@ -1391,9 +1426,9 @@ class Verifier(object):
         ns_kid = cur_kid or res_kid
 
         # 有效事实（effective facts）：探针明确值优先、库中现值回退，供 classify_verdict 使用。
-        # ★ key_present：探针明确值 **或** 库中已有非空内联密钥（drm_key）——否则明明存有
-        #   ClearKey JSON 也会被缺失 DRM 事实的探针结果误判成 missing_key（need_key）。
-        key_present = bool(result.get('key_present')) or bool(_src('drm_key'))
+        # MPD 只能确认 KID，不能证明本地有可用密钥。
+        key_present = (_has_clearkey(_src('drm_key'), kid) if drm == 'clearkey'
+                       else bool(result.get('key_present')))
         effective = dict(result)
         effective.update({'container': container, 'encryption': encryption,
                           'drm': drm, 'key_present': key_present})
@@ -1543,7 +1578,7 @@ class Verifier(object):
 
         仅扫 status='drm' 的源；输入是库内已存 caps_required；**不发起任何网络请求**、
         **不写 verifications**、原子提交。密钥缺口（verdict_reason 标记）不受能力变更
-        影响，保持 need_key；但库内已有非空内联密钥（drm_key）时不存在缺口，按能力重判。
+        影响，保持 need_key；但库内已有有效内联密钥时不存在缺口，按能力重判。
         投递画像统一由唯一叶子 ``db.delivery_profile`` 派生。返回 {'scanned':n,'promoted':m}。
         """
         caps = self._client_caps()
@@ -1553,9 +1588,8 @@ class Verifier(object):
             for r in rows:
                 scanned += 1
                 reason = r.get('verdict_reason') or ''
-                # 有效 key 事实：库内已有非空内联密钥 -> 不存在密钥缺口（不因历史 reason 停留 need-key）
-                has_inline_key = bool(r.get('drm_key'))
-                if not has_inline_key and reason in ('missing_key', 'key_unreachable'):
+                needs_key = r['drm'] == 'clearkey' or reason in ('missing_key', 'key_unreachable')
+                if needs_key and not _has_clearkey(r['drm_key'], r['kid']):
                     new_status, new_profile, new_reason = 'drm', 'need-key', 'missing_key'
                 else:
                     allowed, missing = check_caps(

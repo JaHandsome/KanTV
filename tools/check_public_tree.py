@@ -133,18 +133,23 @@ def staged_files(root: Path, *, export_candidate: bool = False) -> list[tuple[st
     return [(name, blobs[oid]) for name, oid in entries]
 
 
+def _private_path(name: str) -> bool:
+    return bool(PRIVATE_FILE.search(name) or PRIVATE_DIR.search(name) or name in {
+        'docs/PLAYBACK_STABLE_BASELINE.json', 'docs/M3U_BASELINE_GECKO_20261014.json',
+        'docs/GITHUB_CLOSEOUT_V53_20261014.json',
+    })
+
+
 def violations(name: str, data: bytes, *, symlink: bool = False) -> list[tuple[int, str]]:
     hits = []
     if symlink:
         target = os.path.normpath(os.path.join(os.path.dirname(name), os.fsdecode(data)))
-        if PRIVATE_FILE.search(target) or PRIVATE_DIR.search(target):
+        if (os.path.isabs(target) or target == '..' or target.startswith('..' + os.sep)
+                or _private_path(target)):
             hits.append((0, 'private-link-target'))
     if name in LEGACY_FFMPEG_AAR_PATHS or hashlib.sha256(data).hexdigest() == LEGACY_FFMPEG_AAR_SHA256:
         hits.append((0, 'legacy-ffmpeg-binary'))
-    if PRIVATE_FILE.search(name) or PRIVATE_DIR.search(name) or name in {
-        'docs/PLAYBACK_STABLE_BASELINE.json', 'docs/M3U_BASELINE_GECKO_20261014.json',
-        'docs/GITHUB_CLOSEOUT_V53_20261014.json',
-    }:
+    if _private_path(name):
         hits.append((0, 'private-file'))
     # Only skip known binary formats with the corresponding magic bytes.
     suffix = Path(name).suffix.lower()

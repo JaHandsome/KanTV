@@ -37,6 +37,7 @@ class _Cfg(object):
     """HttpServer 所需最小配置面（不读真实 config/）。"""
 
     def __init__(self, output_dir):
+        self.lock = threading.Lock()
         self.output_dir = output_dir
         self.settings = {'http': {'host': '127.0.0.1', 'port': 0}}
 
@@ -68,7 +69,7 @@ class TestResponseDeadline(unittest.TestCase):
         server = Mock(request_timeout=15.0, response_timeout=1.0)
         hub = Mock()
         hub.subscription_response.return_value = (200, {}, b'x' * (512 * 1024))
-        _make_handler('', hub_provider=hub)(sock, ('local', 1), server)
+        _make_handler(_Cfg(''), hub_provider=hub)(sock, ('local', 1), server)
         return sock
 
     def test_headers_and_chunks_share_one_nonrenewable_deadline(self):

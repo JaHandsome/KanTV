@@ -112,6 +112,17 @@ class TestMigrationWindow(unittest.TestCase):
         self.assertEqual([r['source_id'] for r in self.lineups()], [1, 7, 8, 9])
         self.assertEqual(hub.subscription_response('hls-ts')[0], 200)
 
+    def test_non_video_pending_does_not_block_cached_or_fresh_subscription(self):
+        self.db.migrate()
+        self.db.execute("UPDATE sources SET av='audio-only',quality_tier='rejected'")
+        hub = Hub(self.cfg, self.db)
+        self.assertEqual(hub.subscription_response('hls-ts')[0], 200)
+        self.db.execute("UPDATE sources SET quality_tier='pending' WHERE id=1")
+        for reader in (hub, Hub(self.cfg, self.db)):
+            self.assertEqual(reader.subscription_response('hls-ts')[0], 200)
+        self.db.execute("UPDATE sources SET av='video' WHERE id=1")
+        self.assertEqual(hub.subscription_response('hls-ts')[0], 503)
+
     def test_empty_cold_start_still_serves_200(self):
         self.db.execute("UPDATE sources SET status='candidate'")
         self.db.migrate()

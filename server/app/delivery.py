@@ -233,7 +233,7 @@ def parse_clearkey(drm_key):
         return None
     try:
         parsed = json.loads(drm_key)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -260,7 +260,8 @@ def pending_channels(db, channels=None):
     if scope is None:
         return set()
     return {r['channel_key'] for r in db.query(
-        "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND quality_tier='pending' AND "
+        "SELECT DISTINCT channel_key FROM sources WHERE status='active' AND av LIKE 'video%' "
+        "AND quality_tier='pending' AND "
         + scope, params)}
 
 

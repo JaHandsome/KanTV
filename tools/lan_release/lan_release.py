@@ -583,7 +583,8 @@ def atomic_write_text(path: str, text: str) -> None:
 def make_apk_readable(path):
     # 同名同哈希重试和原地打包也可能遇到旧的 0600 文件，不跟随符号链接。
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as apk:
-        os.fchmod(apk.fileno(), 0o644)
+        if os.fstat(apk.fileno()).st_mode & 0o644 != 0o644:
+            os.fchmod(apk.fileno(), 0o644)
 
 
 def atomic_copy_file(source: str, destination: str, *, replace: bool = False) -> None:

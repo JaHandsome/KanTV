@@ -135,6 +135,7 @@ class TestMedia3Clearkey(unittest.TestCase):
         ln = self._line_by_url(BADKEY_MPD)
         self.assertIsNotNone(ln)
         self.assertIsNone(ln['clearkey'])
+        self.assertFalse(ln['key_present'])
 
     # 6
     def test_isolation_drm_url_absent_from_m3u(self):

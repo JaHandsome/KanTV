@@ -186,7 +186,7 @@ def _parse_target(path):
         return None
 
 
-def _make_handler(output_dir, status_provider=None, hub_provider=None):
+def _make_handler(cfg, status_provider=None, hub_provider=None):
     class Handler(BaseHTTPRequestHandler):
         """只读静态文件 + 状态端点 + 枢纽三端点 handler。"""
 
@@ -266,6 +266,8 @@ def _make_handler(output_dir, status_provider=None, hub_provider=None):
                     self._send(404, 'text/plain; charset=utf-8', b'not found')
                     return
                 filename, ctype = route
+                with cfg.lock:
+                    output_dir = cfg.output_dir
                 fpath = os.path.join(output_dir, filename)
                 try:
                     with open(fpath, 'rb') as f:
@@ -468,7 +470,7 @@ class HttpServer(object):
         http = cfg.settings['http']
         self.httpd = _BoundedHTTPServer(
             (http['host'], int(http['port'])),
-            _make_handler(cfg.output_dir, status_provider, hub_provider))
+            _make_handler(cfg, status_provider, hub_provider))
         self.httpd.timeout = .25
         self._accept_stopped = threading.Event()
         self._accept_stopped.set()

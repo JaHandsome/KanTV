@@ -31,6 +31,13 @@ class PublicTreeTests(unittest.TestCase):
             self.assertIn((2, 'secret-format'), violations('fake.jar', bad))
             self.assertEqual([], violations('real.jar', b'PK\x03\x04' + bad))
 
+    def test_symlink_target_uses_repository_relative_private_paths(self):
+        for target in (b'../docs/PLAYBACK_STABLE_BASELINE.json',
+                       b'../docs/M3U_BASELINE_GECKO_20261014.json',
+                       b'../docs/GITHUB_CLOSEOUT_V53_20261014.json', b'../..', b'../../outside'):
+            self.assertIn((0, 'private-link-target'), violations('sub/link', target, symlink=True))
+        self.assertFalse(violations('sub/link', b'../docs/README.md', symlink=True))
+
     def test_broken_symlink_is_checked_as_link_text_in_both_modes(self):
         import contextlib
         import io

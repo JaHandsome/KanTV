@@ -25,7 +25,7 @@ if ROOT not in sys.path:
 
 import app.verifier as verifier_module                       # noqa: E402
 from offline_fixtures import write_test_config  # noqa: E402
-from offline_fixtures import HD_MEDIA
+from offline_fixtures import HD_MEDIA, LICENSE
 from app.config import Config                                  # noqa: E402
 from app.db import Database, utcnow                            # noqa: E402
 from app.net import NetResolveError                            # noqa: E402
@@ -471,6 +471,32 @@ class TestClassifyEncryption(unittest.TestCase):
 
 class TestAesHlsFixture(unittest.TestCase):
     """AC-1.1：AES-128 加密 HLS fixture 解出 video 且 encryption='aes128'。"""
+
+    def test_map_follows_segment_and_uses_key_at_map_declaration(self):
+        iv = bytes(range(16))
+        pl = (b'#EXTM3U\n#EXT-X-MAP:URI="old"\n#EXTINF:1,\na\n'
+              b'#EXT-X-KEY:METHOD=AES-128,URI="key",IV=0x' + iv.hex().encode() + b'\n'
+              b'#EXT-X-MAP:URI="new"\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nb\n#EXTINF:1,\nc\n')
+        responses = {'live': pl, 'old': b'first', 'new': _cbc_encrypt(b'second', KEY16, iv),
+                     'key': KEY16, 'a': b'a', 'b': b'b', 'c': b'c'}
+        net = RecordingFakeNet({'http://x/'+k: (200, v, '') for k, v in responses.items()})
+        capture = []
+        with mock.patch('app.verifier._inspect', return_value=HD_MEDIA) as inspect:
+            result = probe_m3u8(net, 'http://x/live', None, capture=capture)
+        self.assertEqual((result['encryption'], result['key_present']), ('aes128', True))
+        self.assertEqual([c.args for c in inspect.call_args_list],
+                         [(b'a', b'first'), (b'b', b'second'), (b'c', b'second')])
+        self.assertEqual(capture, [b'first', b'a', b'second', b'b', b'c'])
+        self.assertEqual(net.requested.count('http://x/new'), 1)
+
+    def test_encrypted_map_without_iv_cannot_borrow_segment_sequence(self):
+        pl = (b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n'
+              b'#EXT-X-MAP:URI="init"\n#EXTINF:1,\na\n')
+        net = RecordingFakeNet({'http://x/live': (200, pl, '')})
+        result = probe_m3u8(net, 'http://x/live', None)
+        self.assertFalse(result['alive'])
+        self.assertEqual(result['verdict_reason'], 'init_undetermined')
+        self.assertEqual(net.requested, ['http://x/live'])
 
     def test_plain_tail_cannot_clear_aes128_or_its_key(self):
         pl = (b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin",KEYFORMAT="identity"\n'
@@ -1072,12 +1098,10 @@ class TestRecordSixClass(unittest.TestCase):
         self.assertEqual(cur['encryption'], 'aes128')
 
     # ---------- DRM/profile 派生漂移修复：探针未携带 DRM 事实时的有效事实 ----------
-    _CLEARKEY_JSON = '{"keys":[{"kty":"oct","k":"AAAA"}],"type":"temporary"}'
-
     def _stored_drm_source(self):
         return _insert(
             self.db, 'http://x/stored.mpd', encryption='cenc', container='dash',
-            drm='clearkey', drm_key=self._CLEARKEY_JSON,
+            drm='clearkey', drm_key=LICENSE,
             caps_required='{"dash_clearkey": true}', profile='direct')
 
     def test_stored_drm_without_probe_facts_never_direct(self):
@@ -1273,7 +1297,7 @@ class TestReevaluateDrmPool(unittest.TestCase):
         """库内已有非空内联密钥 -> 不存在缺口，按能力提升为 media3-json（非 need-key/direct）。"""
         sid = _insert(self.db, 'http://x/wk.mpd', status='drm', encryption='cenc',
                       container='dash', profile='need-key', drm='clearkey',
-                      drm_key='{"keys":[{"kty":"oct","k":"AAAA"}]}',
+                      drm_key=LICENSE,
                       caps_required='{"dash_clearkey": true}', verdict_reason='missing_key')
         self.db.execute("UPDATE sources SET quality_tier='qualified', media_verified_at=? WHERE id=?",
                         (utcnow(), sid))

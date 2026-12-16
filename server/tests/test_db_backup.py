@@ -87,6 +87,30 @@ class TestDbBackup(unittest.TestCase):
         self.assertEqual(self._count(
             self.dst, 'SELECT COUNT(*) FROM sources WHERE url=?', (MARKER,)), 1)
 
+    def test_journal_removed_before_publish_or_replace_is_blocked(self):
+        self._make_old_target()
+        before = self._meta(self.dst)
+        journal = self.dst + '-journal'
+        os.mkdir(journal)
+        with mock.patch('app.dbbackup.os.replace') as replace:
+            with self.assertRaises(OSError):
+                online_backup(self.src, self.dst)
+            replace.assert_not_called()
+        self.assertEqual(self._meta(self.dst), before)
+        self._assert_no_temp_leftover()
+        os.rmdir(journal)
+        with open(journal, 'wb') as f:
+            f.write(b'stale')
+        real_replace = os.replace
+
+        def publish(src, dst):
+            self.assertFalse(os.path.lexists(journal))
+            real_replace(src, dst)
+
+        with mock.patch('app.dbbackup.os.replace', side_effect=publish):
+            online_backup(self.src, self.dst)
+        self.assertTrue(_quick_check_ok(self.dst))
+
     def test_backup_target_passes_quick_check(self):
         online_backup(self.src, self.dst)
         self.assertTrue(_quick_check_ok(self.dst))

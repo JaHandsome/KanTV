@@ -98,8 +98,8 @@ def check_healthz(opener: urllib.request.OpenerDirector, base_url: str, *, timeo
         return CheckResult("healthz", "FAIL", "JSON root must be an object")
     if data.get("status") != "ok":
         return CheckResult("healthz", "FAIL", f"status is {data.get('status')!r}, expected 'ok'")
-    if data.get("scheduler_alive") is False:
-        return CheckResult("healthz", "FAIL", "scheduler_alive is False")
+    if data.get("scheduler_alive") is not True:
+        return CheckResult("healthz", "FAIL", "scheduler_alive must be true")
     return CheckResult(
         "healthz",
         "PASS",

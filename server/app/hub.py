@@ -23,13 +23,14 @@
 
 本模块的"已知契约偏差"清单见 `docs/HUB_CONTRACT_CHANGELOG.md`（D1–D9）。
 """
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import datetime
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -56,7 +57,7 @@ MAX_FEEDBACK_RESULTS = 5000
 # 客户端会**丢掉这个 413 响应**（表现为 connection reset），比 413 本身更糟。
 MAX_DRAIN_BYTES = 8 * 1024 * 1024
 # ARCH P2-7：回流请求 hub_schema 的只计数 meta 键（JSON dict，键 = str(hub_schema)，
-# 未携带/非标量计入 'unset'）。只累加、不校验、不拒绝——旧客户端不带也照收。
+# 缺省或格式异常统一计入 'invalid'）。只计数，不拒绝旧客户端回流。
 HUB_SCHEMA_COUNTS_META = 'feedback_hub_schema_counts'
 # notices（§4 的协议级事件）单请求上限
 MAX_FEEDBACK_NOTICES = 100
@@ -216,10 +217,11 @@ class Hub(object):
         for key in ids:                               # 2) channel_id 自身精确
             table.setdefault(key, key)
         epg_names = ch.get('epg_names') or {}
-        for key in ids:
-            display = epg_names.get(key)
-            if display:
-                table.setdefault(str(display), key)
+        displays = {key: str(epg_names[key]) for key in ids if epg_names.get(key)}
+        counts = Counter(displays.values())
+        for key, display in displays.items():
+            if counts[display] == 1:
+                table.setdefault(display, key)
         for name, key in list(table.items()):         # 3) t2s 变体（不覆盖已有键）
             conv = self._t2s(name)
             if conv and conv != name and conv not in table:
@@ -983,7 +985,9 @@ class Hub(object):
     def _count_feedback_hub_schema(conn, payload):
         """每个请求计一次，含空结果和纯 notices。与回流写入共享事务和连接锁。"""
         raw = payload.get('hub_schema')
-        key = str(raw) if type(raw) in (int, str) else 'unset'
+        key = str(raw) if type(raw) in (int, str) else ''
+        if not re.fullmatch(r'-?[0-9]{1,6}', key):
+            key = 'invalid'
         row = conn.execute('SELECT value FROM meta WHERE key=?', (HUB_SCHEMA_COUNTS_META,)).fetchone()
         try:
             counts = json.loads(row[0]) if row else {}
@@ -1058,7 +1062,8 @@ class Hub(object):
             batch = report_keys[start:start + 500]
             marks = ','.join('?' * len(batch))
             for r in self.db.query(
-                    f'SELECT channel_key, url_key, status, av, profile, last_verified '
+                    'SELECT channel_key, url_key, status, av, profile, last_verified, '
+                    'quality_tier, container, encryption, drm, url '
                     f'FROM sources WHERE url_key IN ({marks})', batch):
                 probe[r['url_key']] = r
 
@@ -1081,9 +1086,12 @@ class Hub(object):
                 continue
             uk = r['url_key']
             src = probe.get(uk)
-            probe_ok = bool(src and src.get('status') == 'active'
-                            and str(src.get('av') or '').startswith('video')
-                            and src.get('profile') in deliverables)
+            probe_ok = bool(src and src['channel_key'] == cid and src['status'] == 'active'
+                            and (src['av'] or '').lower().startswith('video')
+                            and src['quality_tier'] not in ('pending', 'slow', 'rejected')
+                            and src['profile'] in deliverables
+                            and media3_deliverable_route(src['container'], src['encryption'],
+                                                         src['drm'], src['url']))
             n = int(r['n'] or 0)
             n_ok = int(r['ok'] or 0)
             n_fail = int(r['fail'] or 0)

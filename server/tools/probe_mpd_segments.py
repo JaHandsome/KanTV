@@ -21,7 +21,6 @@ import argparse
 import base64
 import json
 import re
-import ssl
 import sys
 import time
 import urllib.error
@@ -30,9 +29,7 @@ from urllib.parse import urljoin
 
 UA = ('Mozilla/5.0 (Linux; Android 9; SHIELD Android TV Build/PPR1.180610.011) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36')
-_ctx = ssl.create_default_context()
-_ctx.check_hostname = False
-_ctx.verify_mode = ssl.CERT_NONE
+MAX_TIMELINE_POINTS = 4096
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -48,7 +45,8 @@ def get(url, limit=8 << 20, follow=True, timeout=25):
         with op.open(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read(limit), r.geturl()
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read(4096), url
+        with e:
+            return e.code, dict(e.headers), e.read(4096), url
     except Exception:  # noqa: BLE001
         return None, {}, b'', url
 
@@ -76,15 +74,17 @@ def expand_timeline(adaptation_set):
     m = re.search(r'<SegmentTimeline>(.*?)</SegmentTimeline>', adaptation_set, re.S)
     if not m:
         return None
-    times, t = [], None
-    for s in re.findall(r'<S\b[^>]*/?>', m.group(1)):
-        g = dict(re.findall(r'(\w+)="(-?\d+)"', s))
+    times, t = [], 0
+    for s in re.finditer(r'<S\b[^>]*/?>', m.group(1)):
+        g = dict(re.findall(r'(\w+)="(-?\d+)"', s.group()))
         if 't' in g:
             t = int(g['t'])
         d, r = int(g['d']), int(g.get('r', 0))
-        for _ in range(r + 1):
+        for _ in range(min(r + 1, MAX_TIMELINE_POINTS - len(times))):
             times.append(t)
             t += d
+        if len(times) >= MAX_TIMELINE_POINTS:
+            break
     return times
 
 

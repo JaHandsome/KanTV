@@ -23,7 +23,7 @@ from app.throughput import throughput_factor
 from app.verifier import (Verifier, _RoundExpired, _RoundNet, _media_phase, _sample, classify_verdict,
                           media_score, probe, probe_m3u8)
 from docker_private_sources_fixture import avc, make_ts_video, packet
-from offline_fixtures import HD_MEDIA, make_config
+from offline_fixtures import HD_MEDIA, LICENSE, make_config
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
 
@@ -106,6 +106,13 @@ class TestBitstream(unittest.TestCase):
         flv = b'FLV\1\5\0\0\0\11' + bytes(4) + b'\11' + len(tag).to_bytes(3, 'big') + bytes(7) + tag
         self.assertEqual(bitstream.inspect_flv(flv)['width'], 1920)
 
+    def test_short_video_tag_does_not_hide_following_audio(self):
+        header = b'FLV\1\5\0\0\0\11' + bytes(4)
+        audio = b'\x08\0\0\1' + bytes(7) + b'\x20'
+        for code in (7, 12):
+            video = b'\x09\0\0\1' + bytes(7) + bytes([code]) + bytes(4)
+            self.assertTrue(bitstream.inspect_flv(header + video + audio)['has_audio'])
+
     def test_bad_input_is_bounded(self):
         rng = random.Random(7)
         for parser in (bitstream.inspect_ts, bitstream.inspect_mp4, bitstream.inspect_flv,
@@ -142,6 +149,9 @@ class TestQuality(unittest.TestCase):
         row = self.source(url)
         result = dict(HD_MEDIA, alive=True, av='video', container='hls')
         result.update(extra)
+        if result.get('drm') == 'clearkey':
+            self.db.execute('UPDATE sources SET drm_key=? WHERE id=?', (LICENSE, row['id']))
+            row['drm_key'] = LICENSE
         self.assertEqual(self.verifier.record(row, result, 42), 'ok')
         return self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
 
@@ -490,7 +500,7 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(lineup, [dict(source_id=route['id'])])
         for i in range(15):
             self.source(ROOT + str(i) + ('/master' if i % 2 else '/live.mpd'))
-        self.db.execute("UPDATE sources SET drm='clearkey' WHERE url LIKE '%.mpd'")
+        self.db.execute("UPDATE sources SET drm='clearkey',drm_key=? WHERE url LIKE '%.mpd'", (LICENSE,))
 
         # Real workers and semaphore, virtual download times. All manifests start at t=0.
         playlists = threading.Barrier(16, timeout=1)

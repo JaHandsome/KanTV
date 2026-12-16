@@ -468,8 +468,8 @@ def inspect_flv(data):
             if payload and kind == 9:
                 code = payload[0] & 15
                 video = {7: 'H.264', 12: 'H.265'}.get(code, 'unknown')
-                media = code not in (7, 12) or payload[1] == 1
-                if code in (7, 12) and payload[1] == 0:
+                media = code not in (7, 12) or payload[1:2] == b'\x01'
+                if code in (7, 12) and payload[1:2] == b'\x00':
                     dims = _config(payload[5:], code == 12) or dims
             elif payload and kind == 8:
                 audio = {10: 'AAC', 2: 'MP3'}.get(payload[0] >> 4, 'unknown')

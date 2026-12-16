@@ -2,6 +2,7 @@
 """日志脱敏：签名 query 与 userinfo 不得进入日志文本或策略异常。"""
 import os
 import sys
+from types import SimpleNamespace
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -145,7 +146,8 @@ class TestRedactUrl(unittest.TestCase):
         logger.setLevel(logging.INFO)
         try:
             with tempfile.TemporaryDirectory() as output:
-                server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(output, None))
+                cfg = SimpleNamespace(output_dir=output, lock=threading.Lock())
+                server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(cfg))
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
@@ -193,7 +195,8 @@ class TestRedactUrl(unittest.TestCase):
         )
         try:
             with tempfile.TemporaryDirectory() as output:
-                server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(output, None))
+                cfg = SimpleNamespace(output_dir=output, lock=threading.Lock())
+                server = _BoundedHTTPServer(('127.0.0.1', 0), _make_handler(cfg))
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:

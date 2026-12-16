@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import runpy
 import sqlite3
+import ssl
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import Config
 from app.db import Database
+from app.net import NetClient
+from tools import make_hk_test_subscription as hk
+from tools import nas_probe_real as nas
 from offline_fixtures import write_test_config
 from tools import export_urlkey_vectors as vectors
 from tools import probe_mpd_segments as mpd
@@ -91,6 +95,38 @@ class TestMaintenanceTools(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertTrue(any('private-marker' in v['url'] for v in json.loads(out.read_text())))
         self.assertFalse('://' in self.output.getvalue() or 'private-marker' in self.output.getvalue())
+
+    def test_redirect_trace_uses_bounded_pinned_fetch(self):
+        net = NetClient(self.cfg)
+        url = 'https://fixture.invalid/start'
+        with (patch('urllib.request.build_opener') as raw,
+              patch.object(net, 'fetch_ex', return_value=(200, b'x', '', url)) as fetch):
+            trace = nas.trace_redirects(net, url)
+        raw.assert_not_called()
+        self.assertEqual(trace['final_status'], 200)
+        self.assertEqual(fetch.call_args.kwargs['limit'], 1)
+        self.assertEqual(fetch.call_args.kwargs['budget_s'], 12)
+        self.assertIs(fetch.call_args.kwargs['redirect_hops'], trace['hops'])
+
+    def test_timeline_caps_total_repeats(self):
+        xml = '<SegmentTimeline><S t="4" d="2" r="10000"/><S d="4" r="10000"/></SegmentTimeline>'
+        for times in (mpd.expand_timeline(xml), nas.expand_timeline(nas.ET.fromstring(xml))):
+            self.assertEqual(times[:3], [4, 6, 8])
+            self.assertLessEqual(len(times), 4096)
+
+    def test_list_fetch_verifies_tls_and_rejects_overflow_before_writing(self):
+        target = self.root / 'list.m3u'
+        target.write_bytes(b'previous')
+        with patch.object(hk.urllib.request, 'urlopen') as get:
+            response = get.return_value.__enter__.return_value
+            response.read.return_value = b'x' * ((2 << 20) + 1)
+            with self.assertRaises(ValueError):
+                hk.fetch_list(target)
+            response.read.assert_called_once_with((2 << 20) + 1)
+            ctx = get.call_args.kwargs['context']
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(target.read_bytes(), b'previous')
 
     def test_probe_never_echoes_credentials_or_response_fields(self):
         kid, key = bytes(range(16)), bytes(range(16, 32))

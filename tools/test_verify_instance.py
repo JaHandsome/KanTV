@@ -100,6 +100,13 @@ def _healthy_state() -> dict:
 
 
 class VerifyInstanceTests(unittest.TestCase):
+    def test_healthz_requires_literal_true_scheduler(self):
+        for fields in ({}, *({"scheduler_alive": x} for x in (None, False, "false", 1, True))):
+            payload = json.dumps({"status": "ok", **fields}).encode()
+            with mock.patch.object(vi, "_http_get", return_value=(200, {}, payload)):
+                result = vi.check_healthz(mock.Mock(), "http://example.invalid")
+            self.assertEqual(result.status, "PASS" if fields.get("scheduler_alive") is True else "FAIL")
+
     def test_healthy_instance_with_hub_and_304_passes(self):
         state = _healthy_state()
         server, base_url = _start_mock_server(state)

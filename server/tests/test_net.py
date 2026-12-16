@@ -2,6 +2,7 @@
 """net 单测：并发闸门 + CDN URL 构造 + 网络硬时限 + SSRF 边界（全部离线，不依赖外网 DNS）。"""
 import ipaddress
 import http.client
+import io
 import os
 import socket
 import ssl
@@ -382,6 +383,7 @@ class TestRedirectHandlerDeadline(unittest.TestCase):
         handler, opened = self._make_handler()
         deadline = time.monotonic() + 5.0
         req = self._request(timeout=30.0, deadline=deadline)
+        req.redirect_hops = []
         fp = _FakeRedirectFP()
         result = handler.http_error_302(
             req, fp, 302, 'Found', self._headers('http://public.example/final'))
@@ -391,6 +393,9 @@ class TestRedirectHandlerDeadline(unittest.TestCase):
         self.assertEqual(len(opened), 1)
         new_req, timeout = opened[0]
         self.assertEqual(new_req.full_url, 'http://public.example/final')
+        self.assertIs(new_req.redirect_hops, req.redirect_hops)
+        self.assertEqual(req.redirect_hops, [{'code': 302, 'location': new_req.full_url,
+                                              'to': new_req.full_url, 'from': req.full_url}])
         # deadline 继承到下一跳 Request
         self.assertEqual(getattr(new_req, netmod._DEADLINE_ATTR), deadline)
         # 以剩余预算收紧 timeout：>0 且不超过原 timeout / 剩余预算
@@ -503,6 +508,10 @@ class TestAddressPolicy(unittest.TestCase):
         for addr in ('8.8.8.8', '1.1.1.1', '93.184.216.34'):
             self.assertTrue(netmod._is_public_ip(ipaddress.ip_address(addr)),
                             addr)
+
+    def test_site_local_ipv6_is_not_public(self):
+        for address in ('fec0::1', 'feff::1'):
+            self.assertFalse(netmod._is_public_ip(address))
 
     def test_blocks_special_ipv6(self):
         self._assert_blocked(
@@ -1013,6 +1022,30 @@ class TestFetchRetry(unittest.TestCase):
 
     def _expected_backoff(self):
         return [self.BACKOFF * (2 ** i) for i in range(self.RETRIES)]
+
+    def test_http_responses_closed_before_retry_and_on_permanent_failure(self):
+        for code in (503, 404):
+            fp = io.BytesIO()
+            error = urllib.error.HTTPError(self.URL, code, 'error', {}, fp)
+
+            def responses():
+                yield error
+                self.assertTrue(fp.closed)
+                yield 200, b'ok', ''
+
+            _, _, result, raised = self._invoke(responses())
+            self.assertTrue(fp.closed)
+            if code == 503:
+                self.assertEqual(result, b'ok')
+            else:
+                self.assertIs(raised, error)
+
+    def test_complete_body_rejects_oversize_content_length_before_read(self):
+        response = mock.Mock(length=1025)
+        net = self._make()
+        with self.assertRaises(netmod.NetBodyLimitError):
+            net._read_body(response, 1024, time.monotonic()+1, 1, require_complete=True)
+        response.read1.assert_not_called()
 
     def test_permanent_http_status_fails_once_without_sleep(self):
         for status in self.PERMANENT_STATUSES:

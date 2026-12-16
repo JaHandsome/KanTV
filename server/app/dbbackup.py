@@ -39,7 +39,7 @@ def online_backup(src_path, dst_path):
 
     流程：只读源连接（mode=ro，WAL 可见）-> Connection.backup 写目标同目录唯一临时文件
     -> 关闭连接后以只读连接跑 quick_check -> 严格为 ok 才 os.replace 原子发布。
-    任一步失败都删除临时文件（含其 -wal/-shm/-journal）且保留既有目标不变；
+    失败时清理临时文件并保留原目标主文件。旧目标的陈旧回滚日志在替换前清除；
     拒绝源/目标指向同一真实路径。不修改源库、不主动 checkpoint。返回发布后的目标绝对路径。
     """
     src_real = os.path.realpath(os.path.expanduser(os.fspath(src_path)))
@@ -76,10 +76,14 @@ def online_backup(src_path, dst_path):
             src_conn.close()
         if not _quick_check_ok(tmp_path):
             raise RuntimeError('备份校验失败（quick_check != ok），未发布：%s' % dst_real)
+        # 新快照是 DELETE 模式，发布前必须排除旧热日志被重放到新库的窗口。
+        try:
+            os.remove(dst_real + '-journal')
+        except FileNotFoundError:
+            pass
         os.replace(tmp_path, dst_real)
-        # 旧目标的 sidecar 属于被替换掉的上一版；快照已自包含，清掉防误用。
-        # 仅在替换成功后执行：失败路径不碰它们（保留旧目标完整）。
-        for suffix in ('-wal', '-shm', '-journal'):
+        # 旧 WAL 仅在替换成功后清理。
+        for suffix in ('-wal', '-shm'):
             _remove_quiet(dst_real + suffix)
         return dst_real
     finally:

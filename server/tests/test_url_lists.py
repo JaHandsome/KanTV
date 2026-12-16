@@ -37,7 +37,7 @@ KID2_B64 = 'AAECAwQFBgcICQoLDA0ODw'
 KID2_HEX = '000102030405060708090a0b0c0d0e0f'
 LICENSE_J = ('{"keys": [{"kty": "oct", "k": "22Q4E0SDl+0TWap5BmJG3Q", '
              '"kid": "%s"}], "type": "temporary"}' % GOOD_KID_B64)
-LICENSE_J2 = ('{"keys": [{"kty": "oct", "k": "ERERERERERERERERERER", '
+LICENSE_J2 = ('{"keys": [{"kty": "oct", "k": "EREREREREREREREREREREQ", '
               '"kid": "%s"}], "type": "temporary"}' % KID2_B64)
 
 URL_J_1 = ('http://edgeware-live.edgeware.tvb.com/__cl/slocalr43/__c/ott_J_hevc/'
@@ -118,6 +118,12 @@ class TestParseKodiprop(unittest.TestCase):
         # 上一条完好
         self.assertIsNotNone(p[URL_J_1]['license_key_obj'])
 
+    def test_properties_before_extinf_survive_after_consumed_urls(self):
+        prop = '#KODIPROP:inputstream.adaptive.manifest_type=mpd\n'
+        text = '#EXTINF:-1,plain\nplain\n' + prop + '#EXTINF:-1,A\na\n' + prop + '#EXTINF:-1,B\nb\n'
+        found = ChannelParser.parse_kodiprop(text)
+        self.assertEqual({url: v['manifest_type'] for url, v in found.items()}, {'a': 'mpd', 'b': 'mpd'})
+
     def test_extinf_discards_properties_of_a_missing_or_commented_url(self):
         for skipped in ('', '#http://h/skipped.mpd'):
             text = ('#EXTINF:-1,A\n#KODIPROP:inputstream.adaptive.license_key={}\n'
@@ -177,7 +183,24 @@ class TestUrlListProvider(unittest.TestCase):
         entries = UrlListProvider(self.cfg, None)._entries({}, text)
         by_url = {e['url']: e for e in entries}
         self.assertNotIn('kid', by_url[URL_J_1])
+        self.assertNotIn('drm_key', by_url[URL_J_1])
         self.assertIn(URL_C, by_url)
+
+    def test_clearkey_requires_both_128_bit_values(self):
+        provider = UrlListProvider(self.cfg, None)
+        jwk = {'k': GOOD_KID_B64 + '==', 'kid': KID2_B64}
+        flat = {'k': GOOD_KID_HEX, 'kid': KID2_HEX.upper()}
+        for obj in ({}, {'keys': []}, {'keys': [None]}, {'kid': KID2_HEX}, dict(flat, k='x'*32),
+                    *({'keys': [dict(jwk, **{field: value})]} for field in ('k', 'kid')
+                      for value in (None, [], 'AAAA', KID2_B64 + '!!!!'))):
+            with self.subTest(obj=obj):
+                entries = provider._entries({}, FAKE_M3U.replace(LICENSE_J, json.dumps(obj)))
+                self.assertNotIn('drm_key', next(e for e in entries if e['url'] == URL_J_1))
+        for obj in (flat, {'keys': [jwk]}, {'keys': [dict(jwk, k=GOOD_KID_B64.replace('+', '-'))]}):
+            raw = json.dumps(obj)
+            entries = provider._entries({}, FAKE_M3U.replace(LICENSE_J, raw))
+            good = next(e for e in entries if e['url'] == URL_J_1)
+            self.assertEqual((good['kid'], good['drm_key']), (KID2_HEX, raw))
 
     def test_parse_failure_uses_backoff_and_does_not_advance_success_time(self):
         from app import discovery
