@@ -14,6 +14,33 @@ import java.util.Locale
 import java.util.zip.GZIPOutputStream
 
 class XmlTvParserTest {
+    private fun programmeStartingAt(start: String): EpgProgramme? {
+        val xml = """
+            <tv>
+              <channel id="feed"><display-name>广东卫视</display-name></channel>
+              <programme channel="feed" start="$start" stop="20260911120000 +0800"><title>午间</title></programme>
+            </tv>
+        """.trimIndent()
+        val channel = EpgChannelRef("c", null, "广东卫视")
+        return XmlTvParser.parse(xml.byteInputStream(), listOf(channel))["c"]?.programmes?.singleOrNull()
+    }
+
+    @Test fun utcAndColonOffsetsResolveToTheSameInstantAsLocalTime() {
+        val local = requireNotNull(programmeStartingAt("20260910110000"))
+        for (start in listOf(
+            "20260910110000 +08:00", "20260910030000Z", "20260910030000 z", "20260910030000 UTC",
+            "20260910030000 uTc", "20260910013000 -01:30", "20260910083000+0530",
+        )) {
+            assertEquals(start, local.startAtMs, programmeStartingAt(start)?.startAtMs)
+        }
+    }
+
+    @Test fun unknownOrPartialTimezoneNeverFallsBackToLocalTime() {
+        for (suffix in listOf("GMT", "CST", "+08", "+08:0", "+0800junk", "Z extra", "UTC+8", "+08:99")) {
+            assertNull(suffix, programmeStartingAt("20260910110000 $suffix"))
+        }
+    }
+
     @Test fun emptyChannelDoesNotClaimTheMatchBeforeAPopulatedChannel() {
         val xml = """
             <tv>

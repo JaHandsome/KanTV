@@ -140,7 +140,6 @@ class StallDetector(
             DiagnosticEntryKind.STOP, DiagnosticEntryKind.SWITCH -> active = false
             else -> Unit
         }
-        sampleSuppressed = false
         if (!wasEligible && eligible()) resetWaitingBaseline()
     }
 

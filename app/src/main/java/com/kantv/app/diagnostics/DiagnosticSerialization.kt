@@ -203,9 +203,12 @@ internal val DIAGNOSTIC_SERIALIZED_KEYS = setOf(
 // v15: bounded Gecko engine clock with an exact paired frame; physical AV remains unknown.
 internal const val DIAGNOSTIC_SCHEMA_VERSION = 22
 
+private val DiagnosticPlaybackValues.hasAudioQuery: Boolean
+    get() = geckoTrace.geckoAudioQueryState != "NOT_APPLICABLE" && geckoTrace.geckoAudioQueryState != "NOT_STARTED"
+
 internal fun DiagnosticLogEntry.toSerializableFields(): Map<String, Any?> = linkedMapOf(
-    "geckoAudioQueryJsTickCount" to values.geckoObserver.geckoAudioQueryJsTickCount,
-    "geckoAudioQueryMaxJsTickGapMs" to values.geckoObserver.geckoAudioQueryMaxJsTickGapMs,
+    "geckoAudioQueryJsTickCount" to if (values.hasAudioQuery) values.geckoObserver.geckoAudioQueryJsTickCount else -1L,
+    "geckoAudioQueryMaxJsTickGapMs" to if (values.hasAudioQuery) values.geckoObserver.geckoAudioQueryMaxJsTickGapMs else -1L,
     "geckoAudioRecoveryCount" to values.geckoObserver.geckoAudioRecoveryCount,
     "geckoAudioRetryRemainingMs" to values.geckoObserver.geckoAudioRetryRemainingMs,
     "geckoAudioFirstFaultSeq" to values.geckoObserver.geckoAudioFirstFaultSeq,

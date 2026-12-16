@@ -9,7 +9,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,6 +27,85 @@ class AutomaticUpdateAttemptTest {
         signingCertSha256 = "b".repeat(64),
         publishedAt = "2026-12-16T10:00:00Z",
     )
+
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun failedPermissionRequestAllowsNextForegroundBeforeSixHours() {
+        for (returning in listOf(true, false)) {
+            val attempt = AutomaticUpdateAttempt()
+            assertTrue(attempt.reserve(false))
+            val pending = mutableListOf<Boolean>()
+            val status = LanUpdateManager.automaticPermissionStatus(
+                attempt,
+                returning,
+                setPending = { pending.add(it) },
+                launch = { error("settings unavailable") },
+            )
+            assertTrue(status.contains("下次回到前台时自动重试"))
+            assertEquals(if (returning) listOf(false) else listOf(true, false), pending)
+            assertTrue(attempt.reserveIfDue(false, nowMs = 101, lastCheckAtMs = 100))
+        }
+    }
+
+    @Test fun launchedPermissionRequestStaysReservedUntilReturn() {
+        val attempt = AutomaticUpdateAttempt()
+        assertTrue(attempt.reserve(false))
+        var pending = false
+        LanUpdateManager.automaticPermissionStatus(
+            attempt,
+            returningFromPermission = false,
+            setPending = { pending = it },
+            launch = { assertTrue(pending) },
+        )
+        assertTrue(pending)
+        assertFalse(attempt.reserve(false))
+        assertTrue(attempt.reserve(true))
+    }
+
+    @Test fun rejectedDownloadIsRemovedWithoutPruningOtherPackages() {
+        val older = temporary.newFile("update-59-old.apk")
+        val apk = temporary.newFile("update-60-bad.apk")
+        val identity = ApkIdentity(manifest.applicationId, manifest.versionCode, setOf(manifest.signingCertSha256))
+        val offer = manifest.copy(size = apk.length(), sha256 = LanUpdateArtifactPolicy.sha256(apk))
+        for (archive in listOf(null, identity.copy(versionCode = 59), identity)) {
+            apk.writeBytes(byteArrayOf())
+            val target = if (archive == identity) "arm64-v8a" else null
+            val result = LanUpdateManager.verifyCachedArtifact(offer, apk, target) { archive }
+            assertTrue(result is LanUpdateManager.PreparedArtifact.Failure)
+            assertFalse(apk.exists())
+            assertTrue(older.isFile)
+        }
+    }
+
+    @Test fun archiveInspectionFailureRemovesTheUnverifiedApk() {
+        val apk = temporary.newFile("update-60-failed.apk")
+        val failure = IllegalStateException("inspection failed")
+        val thrown = runCatching {
+            LanUpdateManager.verifyCachedArtifact(manifest, apk, null) { throw failure }
+        }.exceptionOrNull()
+        assertSame(failure, thrown)
+        assertFalse(apk.exists())
+    }
+
+    @Test fun verifiedDownloadPrunesOnlyOlderCachedUpdates() {
+        val apk = temporary.newFile("update-60-current.apk")
+        apk.writeText("fixture")
+        val offer = manifest.copy(size = apk.length(), sha256 = LanUpdateArtifactPolicy.sha256(apk))
+        val older = temporary.newFile("update-59-old.apk")
+        val keep = listOf(
+            apk,
+            temporary.newFile("update-61-new.apk"),
+            temporary.newFile("update-59-old.apk.part"),
+            temporary.newFile("other.apk"),
+            temporary.newFolder("update-58-dir.apk"),
+        )
+        val result = LanUpdateManager.verifyCachedArtifact(offer, apk, null) {
+            ApkIdentity(offer.applicationId, offer.versionCode, setOf(offer.signingCertSha256))
+        }
+        assertEquals(LanUpdateManager.PreparedArtifact.Ready(offer, apk), result)
+        assertFalse(older.exists())
+        assertTrue(keep.all { it.exists() })
+    }
 
     @Test fun receiverCanFinishOrRequestConfirmationBeforeCommitReturns() = runBlocking {
         for (receiver in listOf("等待系统安装确认", "更新安装成功", "系统未完成安装，当前版本保持不变")) {

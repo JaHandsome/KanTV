@@ -281,13 +281,19 @@ internal object XmlTvParser {
         }
     }
 
-    private val timestampPattern = Regex("^(\\d{14})(?:\\s*([+-]\\d{4}|Z))?")
+    private val timestampPattern = Regex(
+        """^(\d{14})(?:\s*([+-]\d{2}:?\d{2}|Z|UTC))?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private fun parseXmlTvTime(value: String?): Long? {
-        val match = value?.let {
-            timestampPattern.find(it.trim())
-        } ?: return null
+        val match = timestampPattern.matchEntire(value?.trim() ?: return null) ?: return null
         val datePart = match.groupValues[1]
-        val zonePart = match.groupValues[2].ifBlank { "+0800" }.replace("Z", "+0000")
+        val zonePart = when (val zone = match.groupValues[2].uppercase(Locale.ROOT)) {
+            "" -> "+0800"
+            "Z", "UTC" -> "+0000"
+            else -> zone.replace(":", "")
+        }
         return dateFormat.get()!!.parse("$datePart $zonePart", ParsePosition(0))?.time
     }
 

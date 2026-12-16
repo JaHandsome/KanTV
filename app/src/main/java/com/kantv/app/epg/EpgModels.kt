@@ -91,11 +91,10 @@ data class EpgChannelSchedule(
             cursor--
         }
         val previousIndex = if (currentIndex >= 0) currentIndex - 1 else firstAfter - 1
-        val nextIndex = if (currentIndex >= 0) currentIndex + 1 else firstAfter
         return EpgProgrammeWindow(
             previous = programmes.getOrNull(previousIndex),
             current = programmes.getOrNull(currentIndex),
-            next = programmes.getOrNull(nextIndex),
+            next = programmes.getOrNull(firstAfter),
         )
     }
 }

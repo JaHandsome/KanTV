@@ -250,6 +250,37 @@ class HubSubscriptionCoordinatorTest {
         assertTrue(aliases.current().isEmpty)
     }
 
+    @Test fun failedDiskRollbackStillRestoresTheInMemoryAliases() = runBlocking {
+        val backing = InMemoryHubSubscriptionPersistence()
+        val diskFailure = IOException("restore failed")
+        val store = HubSubscriptionStore(object : HubSubscriptionPersistence by backing {
+            override fun write(state: HubSubscriptionState) {
+                if (backing.read()?.lastAppliedSeq == 2L) throw diskFailure
+                backing.write(state)
+            }
+        })
+        val aliases = ChannelAliasCache()
+        val original = aliases.current()
+        val transactionFailure = IOException("commit failed")
+        val sink = object : HubCatalogSink {
+            override suspend fun applyHubSubscription(
+                subscription: HubSubscription,
+                startedAtMs: Long,
+                publish: () -> Unit,
+            ): CatalogImportResult {
+                publish()
+                assertFalse(aliases.current().isEmpty)
+                throw transactionFailure
+            }
+        }
+        val sync = coordinator(QueueTransport(response(payload(2, null))), store, sink, aliases)
+        val failure = runCatching { sync.forceSync(nowMs = 100) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals(transactionFailure.message, failure?.message)
+        assertSame(diskFailure, transactionFailure.suppressed.single())
+        assertSame(original, aliases.current())
+    }
+
     @Test fun storeFailureAbortsRoomPublicationAndAllowsAConsistentRetry() = runBlocking {
         val backing = InMemoryHubSubscriptionPersistence()
         var failWrite = true

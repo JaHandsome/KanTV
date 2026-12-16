@@ -1,10 +1,12 @@
 package com.kantv.app.catalog
 
 import com.kantv.app.util.openableHttpUrl
-import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
+import java.util.zip.GZIPInputStream
 
 /** Errors which can safely be persisted as refresh state without retaining a URL or exception text. */
 sealed class PlaylistLoadException : IOException() {
@@ -23,29 +25,42 @@ class PlaylistLoader {
             // 公开清单常带 gzip；解压后的体积仍受 MAX_BYTES 上限约束。
             setRequestProperty("Accept-Encoding", "gzip")
         }
-        try {
-            val status = connection.responseCode
-            if (status !in 200..299) throw PlaylistLoadException.HttpStatus(status)
-            val output = ByteArrayOutputStream()
-            val body = if (connection.getHeaderField("Content-Encoding")?.equals("gzip", ignoreCase = true) == true) {
-                java.util.zip.GZIPInputStream(connection.inputStream)
-            } else {
-                connection.inputStream
-            }
-            body.use { input ->
-                val buffer = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    if (total > MAX_BYTES) throw PlaylistLoadException.TooLarge
-                    output.write(buffer, 0, read)
-                }
-            }
-            return output.toString(Charsets.UTF_8.name())
+        return try {
+            readResponse(connection)
         } finally {
             connection.disconnect()
+        }
+    }
+
+    internal fun readResponse(connection: HttpURLConnection): String {
+        val status = connection.responseCode
+        if (status !in 200..299) throw PlaylistLoadException.HttpStatus(status)
+        val length = connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
+        if (length != null && length > MAX_BYTES) throw PlaylistLoadException.TooLarge
+        val gzip = HttpUrlConnectionHubTransport.isGzipEncoded(connection.getHeaderField("Content-Encoding"))
+        return BoundedInputStream(connection.inputStream, MAX_BYTES).use { wire ->
+            if (gzip) {
+                BoundedInputStream(GZIPInputStream(wire), MAX_BYTES).use { it.readBytes() }
+            } else {
+                wire.readBytes()
+            }
+        }.toString(Charsets.UTF_8)
+    }
+
+    private class BoundedInputStream(input: InputStream, private var remaining: Int) : FilterInputStream(input) {
+        override fun available(): Int = minOf(super.available(), remaining)
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0 && --remaining < 0) throw PlaylistLoadException.TooLarge
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val count = super.read(buffer, offset, minOf(length, remaining + 1))
+            if (count > remaining) throw PlaylistLoadException.TooLarge
+            if (count > 0) remaining -= count
+            return count
         }
     }
 

@@ -79,6 +79,7 @@ class StallDetectorTest {
         detector.event(1, DiagnosticEntryKind.FOREGROUND, 80_000)
         detector.event(1, DiagnosticEntryKind.USER_PAUSE, 85_000)
         detector.event(1, DiagnosticEntryKind.USER_RESUME, 115_000)
+        assertNull(detector.sample(sample(1, 115_000)))
 
         assertNull(detector.sample(sample(1, 144_999)))
         assertEquals(DiagnosticReportReason.NO_FIRST_FRAME_30S, detector.sample(sample(1, 145_000)))
@@ -188,6 +189,18 @@ class StallDetectorTest {
             detector.sample(geckoSample(105_000, 83)))
         assertFalse(madeProgress(geckoSample(0, 1).values,
             geckoSample(1, 10, status = "INSUFFICIENT_STALE_SAMPLE").values))
+    }
+
+    @Test fun menuEventsCannotResumeSuppressedSamples() {
+        val detector = StallDetector()
+        detector.start(1, 0)
+        detector.sample(geckoSample(0, 1))
+        assertNull(detector.sample(geckoSample(1_000, 1, status = "INSUFFICIENT_STALE_SAMPLE")))
+        detector.event(1, DiagnosticEntryKind.MENU_OPEN, 2_000)
+        detector.event(1, DiagnosticEntryKind.MENU_CLOSE, 3_000)
+        assertNull(detector.sample(geckoSample(30_000, 1)))
+        assertNull(detector.sample(geckoSample(44_999, 1)))
+        assertEquals(DiagnosticReportReason.PLAYBACK_STALLED_15S, detector.sample(geckoSample(45_000, 1)))
     }
 
     @Test fun unavailableInitialProbeStillReportsUnobservedFirstFrameAtThirtySeconds() {

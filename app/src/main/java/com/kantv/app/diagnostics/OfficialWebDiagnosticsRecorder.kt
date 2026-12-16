@@ -293,7 +293,7 @@ class OfficialWebDiagnosticsRecorder(
             .put("deviceInstallId", device.installId)
             // Never upload the editable local label; retain the legacy field with a stable opaque value.
             .put("deviceLabel", "install-${device.installId.take(8)}")
-            .put("deviceCpuAbi", device.cpuAbi)
+            .put("deviceCpuAbi", device.reportCpuAbi)
             .put("deviceTotalRamMb", device.totalRamMb)
             .put("displayWidth", device.displayWidth)
             .put("displayHeight", device.displayHeight)
@@ -350,7 +350,7 @@ class OfficialWebDiagnosticsRecorder(
             .put("libraries", JSONObject()
                 .put("media3", BuildConfig.MEDIA3_VERSION)
                 .put("ffmpegExtension", BuildConfig.FFMPEG_EXTENSION_VERSION)
-                .put("webView", device.webViewVersion))
+                .put("webView", device.reportWebViewVersion))
             .put("decoderCapabilities", JSONArray().also { array ->
                 device.decoderCapabilities.forEach { decoder -> array.put(JSONObject()
                     .put("name", decoder.name).put("types", JSONArray(decoder.types))

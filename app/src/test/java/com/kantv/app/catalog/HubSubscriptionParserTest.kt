@@ -40,12 +40,29 @@ class HubSubscriptionParserTest {
         }
     }
 
+    @Test fun standardBase64OctetsDecodeWithOrWithoutPadding() {
+        for (pad in listOf("", "==")) {
+            val jwk = """{"keys":[{"kty":"oct","k":"/+7dzLuqmYh3ZlVEMyIRAA$pad","kid":"ABEiM0RVZneImaq7zN3u/w$pad"}]}"""
+            assertEquals(HubClearKey("ffeeddccbbaa99887766554433221100", "00112233445566778899aabbccddeeff"), clearKey(jwk))
+        }
+    }
+
+    @Test fun eachOctetFieldChoosesItsOwnBase64Alphabet() {
+        val jwk = """{"keys":[{"kty":"oct","k":"/+7dzLuqmYh3ZlVEMyIRAA==","kid":"ABEiM0RVZneImaq7zN3u_w"}]}"""
+        assertEquals(HubClearKey("ffeeddccbbaa99887766554433221100", "00112233445566778899aabbccddeeff"), clearKey(jwk))
+    }
+
     @Test fun malformedJwkOrIncompleteFlatKeyIsNeverPlayable() {
-        val valid = """{"keys":[{"kty":"oct","k":"_w","kid":"AA"}]}"""
-        assertEquals(HubClearKey("ff", "00"), clearKey(valid))
-        for (invalid in listOf("", "=", "A", "AA+", "AA/", "A!", "AA===", "A A")) {
-            assertNull(clearKey(valid.replace("_w", invalid)))
-            assertNull(clearKey(valid.replace("AA", invalid)))
+        val key = "_-7dzLuqmYh3ZlVEMyIRAA"
+        val kid = "ABEiM0RVZneImaq7zN3u_w"
+        val valid = """{"keys":[{"kty":"oct","k":"$key","kid":"$kid"}]}"""
+        assertNull(clearKey("""{"keys":[{"kty":"oct","k":"_w","kid":"AA"}]}"""))
+        for (invalid in listOf(
+            "", "=", "A", "AA+", "AA/", "A!", "AA===", "A A", "_w", "AA", "A".repeat(20), "A".repeat(23),
+            key.replace('-', '+'), key.replace('_', '/'), "$key=", "$key===", key.replace('7', '!'),
+        )) {
+            assertNull(clearKey(valid.replace(key, invalid)))
+            assertNull(clearKey(valid.replace(kid, invalid)))
         }
         assertNull(clearKey(valid.replace("oct", "RSA")))
         assertNull(clearKey("""{"keys":[]}"""))

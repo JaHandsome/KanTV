@@ -28,21 +28,33 @@ import java.util.concurrent.atomic.AtomicLong
 internal class PlaylistAttempt(val startedAtMs: Long = System.currentTimeMillis()) {
     private val token = sequence.incrementAndGet()
     private var previous: PlaylistSubscriptionEntity? = null
+    private var previousToken: Long? = null
 
-    fun claim(id: String): Boolean {
+    fun claim(id: String): Boolean = synchronized(latest) {
         if ((latest[id] ?: 0L) > token) return false
         latest[id] = token
-        return true
+        true
     }
 
-    fun begin(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? {
-        if (!claim(row.id)) return null
+    fun begin(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? = synchronized(latest) {
+        val owner = latest[row.id]
+        if (owner != null && owner >= token) return null
+        previousToken = owner
         previous = row
-        return row.copy(lastAttemptAtMs = startedAtMs, status = UPDATING)
+        latest[row.id] = token
+        row.copy(lastAttemptAtMs = startedAtMs, status = UPDATING)
     }
 
-    fun rollback(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? =
-        previous?.takeIf { it.id == row.id && latest[row.id] == token && row.status == UPDATING }
+    fun rollback(row: PlaylistSubscriptionEntity): PlaylistSubscriptionEntity? = synchronized(latest) {
+        val original = previous ?: return null
+        if (original.id != row.id || latest[row.id] != token) return null
+        // Cancellation can roll back the Room write itself, leaving only the in-memory claim.
+        val updating = row.status == UPDATING && row.lastAttemptAtMs == startedAtMs
+        if (!updating && row != original) return null
+        val owner = previousToken
+        if (owner == null) latest.remove(row.id) else latest[row.id] = owner
+        original.takeIf { updating }
+    }
 
     private companion object {
         const val UPDATING = "UPDATING"

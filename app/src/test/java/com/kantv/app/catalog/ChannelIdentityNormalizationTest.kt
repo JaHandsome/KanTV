@@ -146,6 +146,7 @@ class ChannelIdentityNormalizationTest {
     @Test fun `traditional to simplified covers channel vocabulary without touching unknown characters`() {
         assertEquals("无线新闻台", TraditionalToSimplified.convert("無線新聞台"))
         assertEquals("财经资讯台", TraditionalToSimplified.convert("財經資訊臺"))
+        assertEquals("重庆竞赛与体育休闲", TraditionalToSimplified.convert("重慶競賽與體育休閒"))
         assertEquals("翡翠台", TraditionalToSimplified.convert("翡翠台"))
         assertTrue(TraditionalToSimplified.mappingSize() > 100)
         // 未收录字符原样保留（不做完整 t2s）

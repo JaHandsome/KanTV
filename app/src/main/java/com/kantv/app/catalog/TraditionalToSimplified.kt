@@ -9,8 +9,7 @@ package com.kantv.app.catalog
  * - 映射刻意只覆盖频道名会用到的字（媒体/栏目/省份/城市词汇），**不做**完整的繁简转换，
  *   以免与对端静默产生不一致。未收录的字原样保留，因此该步骤是「尽力而为」的兜底。
  * - 采用纯 Kotlin 实现（不使用 Android ICU），保证真机与 JVM 单测行为一致、可复现。
- * - 若联调中发现对端 t2s 覆盖更广而出现归因差异，应把「两端共享 t2s 表」登记为契约变更，
- *   不要单方面扩大本映射（见 docs/HUB_CLIENT.md 的 P1 待办）。
+ * - 与 server/config/channels.json 的 t2s_map 同步维护，由 tools/test_t2s_parity.py 逐项核对。
  */
 object TraditionalToSimplified {
     /**
@@ -23,6 +22,7 @@ object TraditionalToSimplified {
         "幣币 億亿 萬万 點点 號号 碼码 區区 縣县 鎮镇 鄉乡 滬沪 粵粤 瓊琼 閩闽 贛赣 蘇苏 魯鲁 晉晋 陝陕 寧宁 遼辽 貴贵 節节 氣气 證证 險险 遊游 購购 寵宠 歡欢 語语 醫医",
         "養养 親亲 競竞 會会 與与 發发 進进 設设 續续 轉转 運运 輸输 營营 銷销 務务 員员 齊齐 儉俭 償偿 樓楼 專专 題题 評评 論论 訪访 談谈 實实 屬属 預预 環环 費费 關关",
         "賞赏 鑑鉴 鍵键 鏡镜 覺觉 藥药 課课 講讲 議议 認认 識识 訓训 譯译 詞词",
+        "內内 肅肃 慶庆 團团 賽赛 緯纬 來来 頭头 閒闲 閑闲 愛爱 總总 聯联 園园 選选 麗丽 欄栏 陽阳 週周 館馆 廳厅 紅红 綠绿 藍蓝 黃黄 壇坛",
     ).flatMap { it.split(' ') }
 
     private val mapping: Map<Char, Char> by lazy {

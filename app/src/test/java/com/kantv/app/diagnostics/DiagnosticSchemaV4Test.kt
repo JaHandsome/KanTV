@@ -7,6 +7,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticSchemaV4Test {
+    @Test fun reportAbiAndWebViewRemoveWhitespaceAndRejectSensitiveValues() {
+        val device = DeviceDiagnosticIdentity(
+            installId = "", label = "", appName = "", firstInstallTimeMs = -1, lastUpdateTimeMs = -1,
+            manufacturer = "", model = "", product = "", board = "", hardware = "", socManufacturer = "",
+            socModel = "", androidRelease = "", securityPatch = "", cpuAbi = " arm64 -v8a ",
+            cpuAbis = emptyList(), cpuCoreCount = 1, totalRamMb = -1, availableRamMb = -1,
+            lowRamDevice = null, lowMemory = null, displayWidth = -1, displayHeight = -1,
+            displayRefreshRate = -1f, displayModeId = -1, displayModes = emptyList(), hdrTypes = emptyList(),
+            networkTransports = emptyList(), networkMetered = null, thermalStatus = -1,
+            decoderCapabilities = emptyList(), webViewVersion = " 130.0\t(beta build) ",
+        )
+        assertEquals("arm64-v8a", device.reportCpuAbi)
+        assertEquals("130.0betabuild", device.reportWebViewVersion)
+        assertEquals("unknown", device.copy(cpuAbi = "  ").reportCpuAbi)
+        assertEquals("unknown", device.copy(webViewVersion = "version?x=1").reportWebViewVersion)
+    }
+
+    @Test fun queryTicksRequireAStartedTraceEvenWhenTheObserverHasData() {
+        for (state in listOf("NOT_APPLICABLE", "NOT_STARTED", "PENDING")) {
+            val started = state == "PENDING"
+            val trace = if (started) GeckoTraceDiagnosticEvidence(
+                geckoAudioQueryState = state,
+                geckoAudioQuerySeq = 1,
+                geckoAudioQueryEpoch = 1,
+                geckoAudioQueryNode = 1,
+                geckoAudioQueryStartMs = 100,
+                geckoAudioInFlight = true,
+            ) else GeckoTraceDiagnosticEvidence(geckoAudioQueryState = state)
+            for (count in listOf(0L, 2L)) {
+                val gap = if (count > 0) 10L else -1L
+                val observer = GeckoObserverDiagnosticEvidence(
+                    geckoAudioQueryJsTickCount = count,
+                    geckoAudioQueryMaxJsTickGapMs = gap,
+                    geckoAudioRecoveryCount = 1,
+                )
+                val values = DiagnosticPlaybackValues(geckoTrace = trace, geckoObserver = observer)
+                val json = DiagnosticLogEntry(DiagnosticEntryKind.SAMPLE, 1, values).toJson()
+                assertEquals(state, json.getString("geckoAudioQueryState"))
+                assertEquals(if (started) count else -1L, json.getLong("geckoAudioQueryJsTickCount"))
+                assertEquals(if (started) gap else -1L, json.getLong("geckoAudioQueryMaxJsTickGapMs"))
+                assertEquals(1L, json.getLong("geckoAudioRecoveryCount"))
+            }
+        }
+    }
+
     @Test
     fun readableDeviceBuildValuesBecomeOpaqueDigests() {
         val raw = "TCL Smart TV Pro"

@@ -3,6 +3,7 @@ package com.kantv.app.diagnostics
 import android.content.Context
 import androidx.work.*
 import com.kantv.app.BuildConfig
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.concurrent.TimeUnit
@@ -10,6 +11,8 @@ import java.util.concurrent.TimeUnit
 object DiagnosticUploadConfig {
     private const val PREFS = "diagnostic_upload"
     private const val BUNDLED_DEFAULTS_APPLIED = "bundled_defaults_applied"
+    private const val BUNDLED_VERSION_CODE = "bundled_version_code"
+
     fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun validToken(value: String): Boolean = value.matches(Regex("[A-Za-z0-9_-]{32,128}"))
@@ -24,14 +27,18 @@ object DiagnosticUploadConfig {
                 enabled = prefs.getBoolean("enabled", false),
                 currentEndpoint = prefs.getString("endpoint", "").orEmpty(),
                 currentToken = prefs.getString("token", "").orEmpty(),
-            )) return
-        // v21 had no bundled upload pair. The first paired ordinary-package upgrade must replace
-        // that unconfigured state so retained reports are delivered without ADB or a file picker.
+                appliedVersionCode = prefs.getInt(BUNDLED_VERSION_CODE, 0),
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                defaultEndpoint = BuildConfig.DIAGNOSTIC_DEFAULT_ENDPOINT,
+                defaultToken = BuildConfig.DIAGNOSTIC_DEFAULT_TOKEN,
+            )
+        ) return
         prefs.edit()
             .putString("endpoint", BuildConfig.DIAGNOSTIC_DEFAULT_ENDPOINT)
             .putString("token", BuildConfig.DIAGNOSTIC_DEFAULT_TOKEN)
             .putBoolean("enabled", true)
             .putBoolean(BUNDLED_DEFAULTS_APPLIED, true)
+            .putInt(BUNDLED_VERSION_CODE, BuildConfig.VERSION_CODE)
             .putString("status", "已配对 Home NAS，等待故障报告")
             .apply()
     }
@@ -41,7 +48,13 @@ object DiagnosticUploadConfig {
         enabled: Boolean,
         currentEndpoint: String,
         currentToken: String,
-    ): Boolean = !defaultsApplied || !enabled || !validEndpoint(currentEndpoint) || !validToken(currentToken)
+        appliedVersionCode: Int,
+        currentVersionCode: Int,
+        defaultEndpoint: String,
+        defaultToken: String,
+    ): Boolean = validEndpoint(defaultEndpoint) && validToken(defaultToken) &&
+        (!defaultsApplied || !enabled || appliedVersionCode != currentVersionCode ||
+            currentEndpoint != defaultEndpoint || currentToken != defaultToken)
 
     /** Only a literal LAN address. No redirects, DNS aliases, credentials, or query strings. */
     fun validEndpoint(value: String): Boolean {
@@ -101,6 +114,26 @@ internal fun periodicUploadEnqueuePolicy(): ExistingPeriodicWorkPolicy =
  */
 internal fun uploadAttemptDisposition(): ListenableWorker.Result = ListenableWorker.Result.success()
 
+/** Keep rejected reports under local retention. Only per-report errors can be skipped safely. */
+internal inline fun uploadPendingReports(
+    reports: List<File>,
+    canUpload: () -> Boolean,
+    onOversized: () -> Unit,
+    upload: (File) -> Int,
+) {
+    for (report in reports) {
+        if (!canUpload()) return
+        if (report.length() > DiagnosticJournalPolicy.MAX_REPORT_BYTES) {
+            onOversized()
+            continue
+        }
+        when (upload(report)) {
+            in 200..299, 400, 413, 422 -> continue
+            else -> return
+        }
+    }
+}
+
 class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     @Volatile private var activeConnection: HttpURLConnection? = null
 
@@ -137,15 +170,16 @@ class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worke
                 OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
             return uploadAttemptDisposition()
         }
-        for (report in OfficialWebDiagnosticsRecorder.pendingReports(applicationContext)) {
-            if (isStopped || !prefs.getBoolean("enabled", false)) return Result.success()
-            if (report.length() > 512 * 1024) {
+        uploadPendingReports(
+            reports = OfficialWebDiagnosticsRecorder.pendingReports(applicationContext),
+            canUpload = { !isStopped && prefs.getBoolean("enabled", false) },
+            onOversized = {
                 prefs.edit().putString("status", "报告超出上传大小限制，已保留本机记录").apply()
                 DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_REPORT_TOO_LARGE")
                 DiagnosticLedgerHealth.recordUpload(applicationContext, "HTTP_REJECTED",
                     OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
-                return uploadAttemptDisposition()
-            }
+            },
+        ) { report ->
             var connection: HttpURLConnection? = null
             try {
                 // 连接配置共享于 PostJsonBearer；本侧历史不发 Accept、不设 useCaches，
@@ -188,8 +222,8 @@ class DiagnosticUploadWorker(context: Context, params: WorkerParameters) : Worke
                     DiagnosticLedgerHealth.recordError(applicationContext, "UPLOAD_HTTP_$code")
                     DiagnosticLedgerHealth.recordUpload(applicationContext, "HTTP_REJECTED",
                         OfficialWebDiagnosticsRecorder.pendingReports(applicationContext).size)
-                    return uploadAttemptDisposition()
                 }
+                code
             } catch (_: java.io.IOException) {
                 if (isStopped || !prefs.getBoolean("enabled", false)) return Result.success()
                 prefs.edit().putString("status", "暂时连不上 NAS，联网后重试").apply()

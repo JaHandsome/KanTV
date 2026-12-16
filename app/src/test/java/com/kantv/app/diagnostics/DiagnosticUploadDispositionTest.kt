@@ -4,7 +4,9 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * 回归：上传通道必须"永远能被催"，不得被旧排期或系统退避长期锁死。
@@ -18,6 +20,46 @@ import org.junit.Test
  * 因此这里同时锁定两件事：失败处置恒为 success；进入应用时一律重置排期。
  */
 class DiagnosticUploadDispositionTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun oversizedAndPermanentlyRejectedReportsDoNotBlockNewerReports() {
+        val oversized = temporary.newFile().apply { writeBytes(ByteArray(512 * 1024 + 1)) }
+        val reports = listOf(oversized) + List(4) { temporary.newFile() }
+        reports.last().writeBytes(ByteArray(512 * 1024))
+        val responses = listOf(400, 413, 422, 201).iterator()
+        val posted = mutableListOf<String>()
+        var skipped = 0
+        uploadPendingReports(reports, canUpload = { true }, onOversized = { skipped++ }) {
+            posted.add(it.name)
+            responses.next()
+        }
+        assertEquals(1, skipped)
+        assertEquals(reports.drop(1).map { it.name }, posted)
+        assertEquals(512 * 1024 + 1L, oversized.length())
+    }
+
+    @Test fun authenticationOrTransientFailureStopsTheBatch() {
+        val reports = List(3) { temporary.newFile() }
+        for (code in listOf(401, 403, 408, 429, 500, 507)) {
+            var sent = 0
+            uploadPendingReports(reports, canUpload = { true }, onOversized = { error("unexpected size") }) {
+                sent++
+                if (sent == 1) 200 else code
+            }
+            assertEquals(2, sent)
+        }
+    }
+
+    @Test fun disabledUploadStopsEvenAfterASkippableRejection() {
+        val reports = List(2) { temporary.newFile() }
+        var sent = 0
+        uploadPendingReports(reports, canUpload = { sent == 0 }, onOversized = { error("unexpected size") }) {
+            sent++
+            422
+        }
+        assertEquals(1, sent)
+    }
+
     @Test
     fun failedAttemptKeepsPeriodicCadenceInsteadOfSystemBackoff() {
         assertEquals(

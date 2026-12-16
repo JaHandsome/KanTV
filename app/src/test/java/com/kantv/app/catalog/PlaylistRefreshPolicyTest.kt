@@ -16,6 +16,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class PlaylistRefreshPolicyTest {
     private val nowMs = 2 * PlaylistRefreshPolicy.REFRESH_INTERVAL_MS
@@ -35,8 +38,63 @@ class PlaylistRefreshPolicyTest {
         assertFalse(PlaylistRefreshPolicy.shouldRefresh(original.copy(lastAttemptAtMs = 100, lastSuccessAtMs = nowMs), 101))
     }
 
+    @Test fun cancellationRestoresOnlyThePreviousOwner() {
+        val row = subscription(100, 50, "previous-owner")
+        val stale = PlaylistAttempt()
+        val previous = PlaylistAttempt()
+        val worker = PlaylistAttempt()
+        assertTrue(previous.claim(row.id))
+        val updating = requireNotNull(worker.begin(row))
+        assertFalse(previous.claim(row.id))
+        assertEquals(row, worker.rollback(updating))
+        assertFalse(stale.claim(row.id))
+        assertTrue(previous.claim(row.id))
+        assertEquals(null, worker.rollback(updating))
+    }
+
+    @Test fun cancellationBeforeTheAttemptWriteCommitsReleasesItsToken() {
+        val original = subscription(100, 50, "uncommitted")
+        val manual = PlaylistAttempt()
+        val worker = PlaylistAttempt()
+        requireNotNull(worker.begin(original))
+        assertEquals(null, worker.rollback(original))
+        assertTrue(manual.claim(original.id))
+    }
+
+    @Test fun cancellationAfterCompletionCannotReopenAnOlderImport() {
+        val original = subscription(100, 50, "completed")
+        val manual = PlaylistAttempt()
+        val worker = PlaylistAttempt()
+        val updating = requireNotNull(worker.begin(original))
+        val completed = updating.copy(status = "OK", lastSuccessAtMs = nowMs)
+        assertEquals(null, worker.rollback(completed))
+        assertFalse(manual.claim(original.id))
+    }
+
+    @Test fun concurrentClaimsCannotDisplaceTheNewestAttempt() {
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val barrier = CyclicBarrier(4)
+            val attempts = List(4) { PlaylistAttempt() }
+            val claims = attempts.map { attempt ->
+                pool.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    repeat(128) { attempt.claim("shared-$it") }
+                }
+            }
+            claims.forEach { it.get(10, TimeUnit.SECONDS) }
+            repeat(128) { index ->
+                assertFalse(attempts.dropLast(1).any { it.claim("shared-$index") })
+                assertTrue(attempts.last().claim("shared-$index"))
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun stoppedWorkerRestoresTheAttemptUnderANonCancelledContext() = runTest {
         val original = subscription(100, 50, "cancel")
+        val manual = PlaylistAttempt()
         var row = original
         val loading = CompletableDeferred<Unit>()
         val target = object : PlaylistRefreshTarget {
@@ -67,6 +125,7 @@ class PlaylistRefreshPolicyTest {
         job.cancelAndJoin()
         assertTrue(job.isCancelled)
         assertEquals(original, row)
+        assertTrue(manual.claim(row.id))
         assertTrue(PlaylistRefreshPolicy.shouldRefresh(row, nowMs))
     }
 

@@ -67,6 +67,9 @@ data class DeviceDiagnosticIdentity(
     val decoderCapabilities: List<DeviceDecoderCapability>,
     val webViewVersion: String,
 ) {
+    internal val reportCpuAbi: String get() = technical(cpuAbi)
+    internal val reportWebViewVersion: String get() = technical(webViewVersion)
+
     companion object {
         private const val INSTALL_ID = "device_install_id"
         private const val DEVICE_LABEL = "device_label"

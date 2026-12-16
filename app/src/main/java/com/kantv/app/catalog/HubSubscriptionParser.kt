@@ -176,7 +176,7 @@ object HubSubscriptionParser {
             .map { it.value }
     }
 
-    // 播放层接收单组十六进制 k/kid。服务端 EME JWK Set 的两个值均为 base64url。
+    // 播放层接收单组十六进制 k/kid。JWK 的两个值分别允许标准 Base64 或 Base64url。
     private fun parseClearKey(value: JSONObject): HubClearKey? {
         if (value.has("keys")) {
             val jwk = value.optJSONArray("keys")?.optJSONObject(0) ?: return null
@@ -195,10 +195,14 @@ object HubSubscriptionParser {
     private fun isHex(value: String): Boolean = value.isNotEmpty() && value.length % 2 == 0 &&
         value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
-    private fun decodeOctets(value: String): String? = try {
-        Base64.getUrlDecoder().decode(value).takeIf { it.isNotEmpty() }?.let(Hashing::hex)
-    } catch (_: IllegalArgumentException) {
-        null
+    private fun decodeOctets(value: String): String? {
+        if (value.length != 22 && value.length != 24) return null
+        val decoder = if ('+' in value || '/' in value) Base64.getDecoder() else Base64.getUrlDecoder()
+        return try {
+            decoder.decode(value).takeIf { it.size == 16 }?.let(Hashing::hex)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     private fun JSONObject.optPositiveInt(key: String): Int? {

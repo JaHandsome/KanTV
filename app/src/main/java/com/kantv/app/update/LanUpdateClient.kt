@@ -525,20 +525,12 @@ object LanUpdateManager {
                     },
                 ) ?: return
                 when (result) {
-                    is InstallSubmission.NeedsUnknownSourcesPermission -> {
-                        if (returningFromPermission) {
-                            setPermissionPending(app, false)
-                            "未获得安装应用权限；将在下次回到前台时自动重试"
-                        } else {
-                            setPermissionPending(app, true)
-                            if (runCatching { activity.startActivity(result.intent) }.isSuccess) {
-                                "请允许“看电视”安装应用；返回后将自动继续"
-                            } else {
-                                setPermissionPending(app, false)
-                                "无法打开系统安装授权页；将在下次回到前台时自动重试"
-                            }
-                        }
-                    }
+                    is InstallSubmission.NeedsUnknownSourcesPermission -> automaticPermissionStatus(
+                        automaticAttempt,
+                        returningFromPermission,
+                        setPending = { setPermissionPending(app, it) },
+                        launch = { activity.startActivity(result.intent) },
+                    )
                     InstallSubmission.Submitted -> {
                         setPermissionPending(app, false)
                         return
@@ -551,6 +543,22 @@ object LanUpdateManager {
             }
         }
         LanUpdateStatusStore.record(app, status, System.currentTimeMillis())
+    }
+
+    internal fun automaticPermissionStatus(
+        automaticAttempt: AutomaticUpdateAttempt,
+        returningFromPermission: Boolean,
+        setPending: (Boolean) -> Unit,
+        launch: () -> Unit,
+    ): String {
+        if (!returningFromPermission) {
+            setPending(true)
+            if (runCatching(launch).isSuccess) return "请允许“看电视”安装应用；返回后将自动继续"
+        }
+        setPending(false)
+        automaticAttempt.retryWhenForeground()
+        return if (returningFromPermission) "未获得安装应用权限；将在下次回到前台时自动重试"
+        else "无法打开系统安装授权页；将在下次回到前台时自动重试"
     }
 
     internal fun automaticInstallDeferral(
@@ -682,22 +690,44 @@ object LanUpdateManager {
             val client = LanUpdateClient(configuration)
             val targetAbi = updateAbi(context)
             val file = client.download(context, manifest, onProgress, targetAbi)
-            val archive = InstalledPackageInspector.archiveIdentity(context, file)
-                ?: return PreparedArtifact.Failure("更新包校验失败，已取消安装")
-            val verified = LanUpdateArtifactPolicy.verifyDownloaded(
-                manifest, file.length(), LanUpdateArtifactPolicy.sha256(file), archive,
-                targetAbi, ApkAbiInspector.containedAbis(file),
-            )
-            if (verified == ArtifactRejection.NONE) PreparedArtifact.Ready(manifest, file)
-            else PreparedArtifact.Failure(
-                if (verified == ArtifactRejection.ABI_MISMATCH) "更新包与当前设备不兼容，已取消安装"
-                else "更新包校验失败，已取消安装"
-            )
+            verifyCachedArtifact(manifest, file, targetAbi) { InstalledPackageInspector.archiveIdentity(context, file) }
         } catch (_: IOException) {
             PreparedArtifact.Failure("更新下载失败，请稍后重试")
         } catch (_: Exception) {
             PreparedArtifact.Failure("更新包无效，已取消安装")
         }
+    }
+
+    internal fun verifyCachedArtifact(
+        manifest: LanReleaseManifest,
+        file: File,
+        targetAbi: String?,
+        archiveIdentity: () -> ApkIdentity?,
+    ): PreparedArtifact {
+        var verified = false
+        try {
+            val archive = archiveIdentity() ?: return PreparedArtifact.Failure("更新包校验失败，已取消安装")
+            val rejection = LanUpdateArtifactPolicy.verifyDownloaded(
+                manifest, file.length(), LanUpdateArtifactPolicy.sha256(file), archive,
+                targetAbi, ApkAbiInspector.containedAbis(file),
+            )
+            if (rejection != ArtifactRejection.NONE) {
+                return PreparedArtifact.Failure(
+                    if (rejection == ArtifactRejection.ABI_MISMATCH) "更新包与当前设备不兼容，已取消安装"
+                    else "更新包校验失败，已取消安装",
+                )
+            }
+            verified = true
+        } finally {
+            if (!verified) file.delete()
+        }
+        file.parentFile?.listFiles()?.forEach { cached ->
+            if (cached != file && cached.isFile && cached.name.startsWith("update-") && cached.name.endsWith(".apk")) {
+                val version = cached.nameWithoutExtension.removePrefix("update-").substringBefore('-').toLongOrNull()
+                if (version != null && version <= manifest.versionCode) cached.delete()
+            }
+        }
+        return PreparedArtifact.Ready(manifest, file)
     }
 
     internal sealed interface PreparedArtifact {

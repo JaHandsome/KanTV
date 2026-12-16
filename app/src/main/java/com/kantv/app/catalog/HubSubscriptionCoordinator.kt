@@ -282,10 +282,18 @@ class HubSubscriptionCoordinator(
             // Room 事务回滚时，已写入的正文和别名也要恢复。写正文失败时别名尚未发布。
             try {
                 if (publishing) store.restorePublication(previous)
-                if (replacingAliases && previousAliases != null) aliasCache?.replace(previousAliases)
             } catch (rollback: Exception) {
                 failure.addSuppressed(rollback)
                 throw failure
+            } finally {
+                if (replacingAliases && previousAliases != null) {
+                    try {
+                        aliasCache?.replace(previousAliases)
+                    } catch (rollback: Exception) {
+                        failure.addSuppressed(rollback)
+                        throw failure
+                    }
+                }
             }
             if (failure is CancellationException) throw failure
             store.recordFailure(HubSubscriptionStatus.STORAGE_IO, nowMs)

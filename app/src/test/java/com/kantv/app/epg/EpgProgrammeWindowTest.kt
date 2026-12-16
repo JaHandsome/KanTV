@@ -19,10 +19,12 @@ class EpgProgrammeWindowTest {
 
         val atInsertEnd = schedule.window(5_000)
         assertEquals("长节目", atInsertEnd.current?.title)
+        assertEquals("下一档", atInsertEnd.next?.title)
 
         val afterInsert = schedule.window(6_000)
         assertEquals("长节目", afterInsert.current?.title)
         assertNull(afterInsert.previous)
+        assertEquals("下一档", afterInsert.next?.title)
     }
 
     @Test fun sameStartOverlapUsesTheLaterEntryStillOnAir() {
@@ -35,6 +37,7 @@ class EpgProgrammeWindowTest {
         assertEquals("后插", schedule.window(4_500).current?.title)
         assertEquals("先插", schedule.window(7_000).current?.title)
         assertEquals("长节目", schedule.window(9_000).current?.title)
+        assertNull(schedule.window(9_000).next)
     }
 
     @Test fun gapBeforeTheNextProgrammeStaysUpcoming() {
