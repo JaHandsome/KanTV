@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -175,6 +176,40 @@ class VerifyInstanceTests(unittest.TestCase):
             with mock.patch.object(vi.subprocess, "run", return_value=bad_proc):
                 rc = vi.main(["--compose-dir", str(compose_dir)])
                 self.assertEqual(1, rc)
+
+    def test_relative_compose_dir_resolves_without_double_path(self):
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        os.chdir(ROOT)
+
+        expected_dir = (ROOT / "server").resolve()
+        expected_file = expected_dir / "docker-compose.yml"
+        self.assertTrue(expected_file.is_file())
+
+        ok_proc = subprocess.CompletedProcess(["docker"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(vi.subprocess, "run", return_value=ok_proc) as mocked_run:
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc = vi.main(["--compose-dir", "server", "--json"])
+            self.assertEqual(0, rc)
+            report = json.loads(buf.getvalue())
+            self.assertEqual("PASS", report["status"])
+
+            cmd = mocked_run.call_args.args[0]
+            cwd = Path(mocked_run.call_args.kwargs["cwd"])
+            compose_arg = cmd[cmd.index("-f") + 1]
+            self.assertEqual(expected_dir, cwd)
+            self.assertEqual(expected_file, (cwd / compose_arg).resolve())
+            self.assertTrue((cwd / compose_arg).is_file())
+
+        with mock.patch.object(vi.subprocess, "run", return_value=ok_proc) as mocked_run:
+            result = vi.check_compose_config(Path("server"))
+            self.assertEqual("PASS", result.status)
+            cmd = mocked_run.call_args.args[0]
+            cwd = Path(mocked_run.call_args.kwargs["cwd"])
+            compose_arg = cmd[cmd.index("-f") + 1]
+            self.assertEqual(expected_dir, cwd)
+            self.assertEqual(expected_file, (cwd / compose_arg).resolve())
 
 
 if __name__ == "__main__":

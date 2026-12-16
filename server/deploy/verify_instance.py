@@ -59,13 +59,14 @@ def _http_get(
 
 
 def check_compose_config(compose_dir: Path, *, timeout: float = 15.0) -> CheckResult:
-    compose_file = compose_dir / "docker-compose.yml"
+    resolved_dir = Path(compose_dir).resolve()
+    compose_file = resolved_dir / "docker-compose.yml"
     if not compose_file.is_file():
         return CheckResult("compose-config", "FAIL", f"missing compose file: {compose_file}")
     try:
         completed = subprocess.run(
             ["docker", "compose", "-f", str(compose_file), "config", "--quiet"],
-            cwd=compose_dir,
+            cwd=resolved_dir,
             capture_output=True,
             text=True,
             timeout=timeout,

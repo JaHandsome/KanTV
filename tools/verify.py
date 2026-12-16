@@ -43,6 +43,9 @@ def build_steps(
     python_executable: str | None = None,
     inventory_path: Path | None = None,
 ) -> list[CheckStep]:
+    if args.docker and args.skip_docker:
+        raise ValueError("Conflicting flags: --docker cannot be combined with --skip-docker.")
+
     py = python_executable or sys.executable
     run_fast = args.fast or args.all
     run_android = args.android or args.all
@@ -146,6 +149,9 @@ def build_steps(
             cmd.extend(["--base-image", args.docker_base_image])
         steps.append(CheckStep("server-docker", tuple(cmd)))
 
+    if not steps:
+        raise ValueError("No verification steps selected.")
+
     return steps
 
 
@@ -176,6 +182,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run_steps(steps: list[CheckStep], *, keep_going: bool = False) -> int:
+    if not steps:
+        print("Verification FAILED: no verification steps selected.", file=sys.stderr)
+        return 2
     total_started = time.monotonic()
     failures: list[tuple[str, int]] = []
     for index, step in enumerate(steps, 1):
@@ -203,16 +212,20 @@ def run_steps(steps: list[CheckStep], *, keep_going: bool = False) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     needs_release = args.release_check or args.all
-    if needs_release and args.inventory_output is None:
-        with tempfile.TemporaryDirectory(prefix="kantv-verify-") as tmpdir:
-            steps = build_steps(args, inventory_path=Path(tmpdir) / "kantv-release-runtime.json")
-            if args.list:
-                for step in steps:
-                    print(f"{step.name}: {' '.join(step.command)}")
-                return 0
-            return run_steps(steps, keep_going=args.keep_going)
+    try:
+        if needs_release and args.inventory_output is None:
+            with tempfile.TemporaryDirectory(prefix="kantv-verify-") as tmpdir:
+                steps = build_steps(args, inventory_path=Path(tmpdir) / "kantv-release-runtime.json")
+                if args.list:
+                    for step in steps:
+                        print(f"{step.name}: {' '.join(step.command)}")
+                    return 0
+                return run_steps(steps, keep_going=args.keep_going)
 
-    steps = build_steps(args, inventory_path=args.inventory_output)
+        steps = build_steps(args, inventory_path=args.inventory_output)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if args.list:
         for step in steps:
             print(f"{step.name}: {' '.join(step.command)}")

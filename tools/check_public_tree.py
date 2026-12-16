@@ -41,6 +41,92 @@ def public_paths(root: Path, *, export_candidate: bool = False) -> list[str]:
     return [name for name in names if name not in excluded and (root/name).is_file()]
 
 
+def staged_entries(root: Path, *, export_candidate: bool = False) -> list[tuple[str, str]]:
+    """Return sorted (path, blob_oid) pairs from the Git index (excluding gitlinks)."""
+    result = subprocess.run(
+        ['git', 'ls-files', '-z', '--stage'],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError('public check requires a Git checkout')
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for record in result.stdout.decode('utf-8').split('\0'):
+        if not record:
+            continue
+        meta, name = record.split('\t', 1)
+        mode, oid, _stage = meta.split(' ', 2)
+        if mode == '160000':
+            continue
+        key = (name, oid)
+        if key not in seen:
+            seen.add(key)
+            entries.append(key)
+    entries.sort()
+    if not export_candidate or not entries:
+        return entries
+    names = sorted({name for name, _ in entries})
+    ignored = subprocess.run(
+        ['git', 'check-ignore', '--no-index', '-z', '--stdin'],
+        cwd=root,
+        input=('\0'.join(names) + '\0').encode('utf-8'),
+        capture_output=True,
+        check=False,
+    )
+    if ignored.returncode not in (0, 1):
+        raise RuntimeError('cannot determine ignored private files')
+    excluded = set(ignored.stdout.decode('utf-8').split('\0'))
+    return [(name, oid) for name, oid in entries if name not in excluded]
+
+
+def read_git_blobs(root: Path, oids: list[str]) -> dict[str, bytes]:
+    """Read staged blob objects from Git without touching working-tree files."""
+    blobs: dict[str, bytes] = {}
+    unique_oids = sorted(set(oids))
+    chunk_size = 128
+    for start in range(0, len(unique_oids), chunk_size):
+        chunk = unique_oids[start : start + chunk_size]
+        result = subprocess.run(
+            ['git', 'cat-file', '--batch'],
+            cwd=root,
+            input=('\n'.join(chunk) + '\n').encode('ascii'),
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError('failed to read staged Git blobs')
+        out = result.stdout
+        offset = 0
+        for expected_oid in chunk:
+            nl = out.find(b'\n', offset)
+            if nl == -1:
+                raise RuntimeError(f'truncated git cat-file output for {expected_oid}')
+            header = out[offset:nl].decode('ascii', errors='replace')
+            parts = header.split(' ')
+            if len(parts) != 3 or parts[1] != 'blob':
+                raise RuntimeError(f'unexpected git object header for {expected_oid}: {header}')
+            oid, _obj_type, size_str = parts
+            size = int(size_str)
+            data_start = nl + 1
+            data_end = data_start + size
+            if data_end + 1 > len(out) or out[data_end : data_end + 1] != b'\n':
+                raise RuntimeError(f'malformed git cat-file payload for {oid}')
+            blobs[oid] = out[data_start:data_end]
+            offset = data_end + 1
+        if offset != len(out):
+            raise RuntimeError('unexpected trailing bytes in git cat-file output')
+    return blobs
+
+
+def staged_files(root: Path, *, export_candidate: bool = False) -> list[tuple[str, bytes]]:
+    """Return sorted (path, staged_blob_bytes) pairs from the Git index."""
+    entries = staged_entries(root, export_candidate=export_candidate)
+    blobs = read_git_blobs(root, [oid for _, oid in entries])
+    return [(name, blobs[oid]) for name, oid in entries]
+
+
 def violations(name: str, data: bytes) -> list[tuple[int, str]]:
     hits = []
     if name in LEGACY_FFMPEG_AAR_PATHS or hashlib.sha256(data).hexdigest() == LEGACY_FFMPEG_AAR_SHA256:
@@ -69,18 +155,41 @@ def violations(name: str, data: bytes) -> list[tuple[int, str]]:
     return hits
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument('--export-candidate', action='store_true', help='Filter private tracked legacy files only while preparing an export; never use in CI')
-    args = parser.parse_args()
+    parser.add_argument('--staged', action='store_true',
+                        help='Inspect staged Git index entries and blob contents instead of working-tree files')
+    parser.add_argument('--export-candidate', action='store_true',
+                        help='Filter private tracked legacy files only while preparing an export; never use in CI')
+    args = parser.parse_args(argv)
     root = args.root.resolve()
-    names = public_paths(root, export_candidate=args.export_candidate)
-    failures = [(name, line, reason) for name in names for line, reason in violations(name, (root/name).read_bytes())]
+    try:
+        if args.staged:
+            entries = staged_entries(root, export_candidate=args.export_candidate)
+            blobs = read_git_blobs(root, [oid for _, oid in entries])
+            file_count = len(entries)
+            failures = [
+                (name, line, reason)
+                for name, oid in entries
+                for line, reason in violations(name, blobs[oid])
+            ]
+        else:
+            names = public_paths(root, export_candidate=args.export_candidate)
+            file_count = len(names)
+            failures = [
+                (name, line, reason)
+                for name in names
+                for line, reason in violations(name, (root / name).read_bytes())
+            ]
+    except (OSError, RuntimeError) as error:
+        print(f'Public-tree check failed closed: {error}', file=sys.stderr)
+        return 2
     for name, line, reason in failures:
         print(f'{name}:{line}: {reason}')
-    print(f'Public-tree check: {len(names)} files, {len(failures)} violations (values suppressed)')
-    return bool(failures)
+    mode = ' (staged)' if args.staged else ''
+    print(f'Public-tree check{mode}: {file_count} files, {len(failures)} violations (values suppressed)')
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':

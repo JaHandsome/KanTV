@@ -1,6 +1,7 @@
 """Offline unit tests for tools/verify.py, Python 3.12 fast-fail guards, and .githooks."""
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import shutil
@@ -85,6 +86,47 @@ class VerifyEntrypointTests(unittest.TestCase):
         with mock.patch.object(verify.subprocess, "run", side_effect=[failed, passed]) as mocked:
             self.assertEqual(1, verify.run_steps(steps, keep_going=True))
             self.assertEqual(2, mocked.call_count)
+
+    def test_conflicting_docker_and_skip_docker_flags_are_rejected(self):
+        for argv in (
+            ["--docker", "--skip-docker"],
+            ["--docker", "--skip-docker", "--list"],
+            ["--fast", "--docker", "--skip-docker"],
+            ["--all", "--docker", "--skip-docker"],
+        ):
+            with self.subTest(argv=argv):
+                args = verify.parse_args(argv)
+                with self.assertRaisesRegex(ValueError, "--docker.*--skip-docker"):
+                    verify.build_steps(args, python_executable="/usr/bin/python3.12", inventory_path=Path("/tmp/inv.json"))
+
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout_buf), mock.patch.object(sys, "stderr", stderr_buf):
+                    rc = verify.main(argv)
+                self.assertNotEqual(0, rc)
+                self.assertIn("--docker", stderr_buf.getvalue())
+                self.assertIn("--skip-docker", stderr_buf.getvalue())
+                self.assertNotIn("PASSED", stdout_buf.getvalue())
+
+        cli = subprocess.run(
+            [sys.executable, str(ROOT / "tools/verify.py"), "--docker", "--skip-docker"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, cli.returncode)
+        self.assertNotIn("PASSED", cli.stdout)
+        self.assertIn("--skip-docker", cli.stderr)
+
+    def test_run_steps_refuses_empty_step_list(self):
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout_buf), mock.patch.object(sys, "stderr", stderr_buf):
+            rc = verify.run_steps([])
+        self.assertNotEqual(0, rc)
+        self.assertNotIn("PASSED", stdout_buf.getvalue())
+        self.assertIn("no verification steps", stderr_buf.getvalue().lower())
 
     def test_python312_fast_fail_guard_present_in_all_entrypoints(self):
         targets = (

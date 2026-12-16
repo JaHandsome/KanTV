@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opt-in pre-push guard (enable via: git config core.hooksPath .githooks)
-# Runs tools/check_public_history.py against full commit ancestry before pushing.
+# Runs tools/check_public_history.py against full commit ancestry of every pushed commit.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -10,4 +10,37 @@ if command -v python3.12 >/dev/null 2>&1; then
   PYTHON_BIN="python3.12"
 fi
 
-"$PYTHON_BIN" "$ROOT/tools/check_public_history.py" --root "$ROOT"
+rev_args=()
+saw_ref_line=0
+
+if [ ! -t 0 ]; then
+  while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+    if [ -z "${local_ref:-}" ]; then
+      continue
+    fi
+    saw_ref_line=1
+    if [ -z "${local_sha:-}" ]; then
+      echo "pre-push blocked: malformed ref update line on stdin." >&2
+      exit 1
+    fi
+    case "$local_sha" in
+      *[!0]*)
+        rev_args+=("--rev" "$local_sha")
+        ;;
+      *)
+        # Delete push (all-zero local object name): nothing is being published.
+        continue
+        ;;
+    esac
+  done
+fi
+
+if [ "$saw_ref_line" -eq 1 ] && [ "${#rev_args[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "${#rev_args[@]}" -gt 0 ]; then
+  "$PYTHON_BIN" "$ROOT/tools/check_public_history.py" --root "$ROOT" "${rev_args[@]}"
+else
+  "$PYTHON_BIN" "$ROOT/tools/check_public_history.py" --root "$ROOT"
+fi
