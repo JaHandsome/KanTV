@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.widget.Button
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import androidx.room.Room
@@ -121,27 +123,38 @@ class ReviewInstrumentation : Instrumentation() {
             check(runBlocking { repository.subscriptions().isEmpty() }) { "Unexpected default network subscription" }
             check(!defaults.contains("default_m3u_applied")) { "Unconfigured default subscription was marked applied" }
             val screen = MainActivity::class.java.getDeclaredField("screen").apply { isAccessible = true }
-            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MENU)
-            waitForIdleSync()
-            runOnMainSync {
-                check(screen.get(activity).toString() == "MENU") { "Menu key did not open the menu" }
-                fun findGuide(view: android.view.View): android.view.View? {
-                    if (view is android.widget.Button && view.text.toString() == "频道与节目表") return view
-                    if (view is android.view.ViewGroup) {
-                        for (index in 0 until view.childCount) findGuide(view.getChildAt(index))?.let { return it }
-                    }
-                    return null
-                }
-                val guide = checkNotNull(findGuide(activity.findViewById(android.R.id.content)))
-                check(guide.requestFocus()) { "Guide menu action could not take focus" }
+            fun press(key: Int) {
+                sendKeyDownUpSync(key)
+                waitForIdleSync()
             }
-            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER)
-            waitForIdleSync()
-            runOnMainSync {
-                check(screen.get(activity).toString() in setOf("GROUPS", "CHANNELS")) {
-                    "The first menu confirmation was swallowed before opening the catalogue"
+            fun expectScreen(name: String, focus: String? = null) = runOnMainSync {
+                check(screen.get(activity)?.toString() == name) { "Expected $name" }
+                if (focus != null) check((activity.currentFocus as? Button)?.text?.toString() == focus) {
+                    "Expected focus on $focus"
                 }
             }
+            press(KeyEvent.KEYCODE_MENU)
+            expectScreen("MENU", "管理")
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            expectScreen("SETTINGS")
+            press(KeyEvent.KEYCODE_BACK)
+            expectScreen("CHANNELS")
+            val before = mainThreadChannelRow(activity)
+            press(KeyEvent.KEYCODE_DPAD_RIGHT)
+            expectScreen("CHANNELS")
+            mainThreadChannelRow(activity)
+            press(KeyEvent.KEYCODE_DPAD_LEFT)
+            check(mainThreadChannelRow(activity) == before) { "Group cycle lost the focused channel" }
+            press(KeyEvent.KEYCODE_BACK)
+            expectScreen("FULLSCREEN")
+            press(KeyEvent.KEYCODE_BACK)
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            expectScreen("MENU", "退出看电视")
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            expectScreen("MENU", "取消")
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            expectScreen("FULLSCREEN")
+            check(!activity.isFinishing) { "Cancel must not finish playback" }
             runBlocking {
                 repository.import(
                     "#EXTM3U\n#EXTINF:-1,Manual review\nhttps://example.invalid/manual.m3u8\n",
@@ -152,6 +165,16 @@ class ReviewInstrumentation : Instrumentation() {
         } finally {
             runOnMainSync { activity.finish() }
         }
+    }
+
+    private fun mainThreadChannelRow(activity: Activity): String {
+        var id: String? = null
+        runOnMainSync {
+            val row = checkNotNull(activity.currentFocus as? Button)
+            check(row.maxLines == 1 && '\n' !in row.text) { "Expected single-line channel label" }
+            id = (row.tag as ChannelEntity).id
+        }
+        return checkNotNull(id)
     }
 
     private fun fixture(path: String): String {

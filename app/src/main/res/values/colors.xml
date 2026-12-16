@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="tv_black">#101216</color>
-    <color name="tv_surface">#1A1E25</color>
-    <color name="tv_blue">#54B7F8</color>
+    <color name="tv_black">#141312</color>
+    <color name="tv_surface">#E8141312</color>
+    <color name="tv_capsule">#E6141312</color>
+    <color name="tv_border">#2E2B27</color>
+    <color name="tv_text">#F3EDE0</color>
+    <color name="tv_muted">#A69C8D</color>
+    <color name="tv_item">#CC211F1D</color>
+    <color name="tv_live">#DA3A2A</color>
+    <color name="tv_accent">#C9A25B</color>
+    <color name="tv_focus_live">#B8291C</color>
+    <color name="tv_focus_star">#7A581B</color>
+    <color name="tv_exit_accent">#E05A4B</color>
+    <color name="tv_tab_active">#2B2825</color>
+    <color name="tv_tab_idle">#1B1917</color>
 </resources>

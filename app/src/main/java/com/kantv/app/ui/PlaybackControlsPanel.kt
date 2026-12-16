@@ -1,385 +1,333 @@
 package com.kantv.app.ui
 
 import android.app.Activity
+import android.graphics.Typeface
 import android.view.Gravity
-import android.view.ViewGroup
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.kantv.app.BuildConfig
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.playback.ContainerInfoSource
-import com.kantv.app.playback.KernelSelectionReason
 import com.kantv.app.playback.PlaybackDiagnosticSnapshot
-import com.kantv.app.playback.PlaybackKernel
-import com.kantv.app.playback.PlaybackTrackInfo
+import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackTrackKind
-import com.kantv.app.playback.StreamDeliveryReason
-import com.kantv.app.playback.StreamDeliveryStrategy
 import com.kantv.app.playback.trackChoiceLabel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-class PlaybackControlsPanel(
+internal enum class SwitchTab(val title: String) { ROUTES("线路"), AUDIO("音轨"), SUBTITLES("字幕") }
+
+internal sealed interface SwitchChoice {
+    val label: String
+
+    data class Route(override val label: String, val target: ManualSourceSelection) : SwitchChoice
+    data class Track(
+        override val label: String,
+        val sessionId: Long,
+        val kind: PlaybackTrackKind,
+        val id: String?,
+    ) : SwitchChoice
+}
+
+internal fun switchChoices(
+    requests: List<PlaybackRequest>,
+    activeUri: String?,
+    snapshot: PlaybackDiagnosticSnapshot?,
+): Map<SwitchTab, List<SwitchChoice>> = buildMap {
+    if (requests.size >= 2) {
+        val labels = ChannelSourceLabels.labelsForRequests(requests, activeUri)
+        put(SwitchTab.ROUTES, requests.mapIndexed { index, request ->
+            SwitchChoice.Route(labels[index], ManualSourceSelection.from(request))
+        })
+    }
+    if (snapshot == null) return@buildMap
+    val selectable = snapshot.tracks.filter { it.supported && it.selectionId != null }
+    fun addTracks(tab: SwitchTab, kind: PlaybackTrackKind, minimum: Int) {
+        val tracks = selectable.filter { it.kind == kind }.distinctBy { it.selectionId }
+        if (tracks.size < minimum) return
+        put(tab, buildList {
+            fun addTrack(label: String, id: String?, selected: Boolean) {
+                add(SwitchChoice.Track(if (selected) "✓ $label" else label, snapshot.sessionId, kind, id))
+            }
+            if (kind == PlaybackTrackKind.SUBTITLE) {
+                addTrack("关闭字幕", null, tracks.none { it.selected })
+            }
+            tracks.forEachIndexed { index, track ->
+                addTrack(trackChoiceLabel(track, index + 1), track.selectionId, track.selected)
+            }
+        })
+    }
+    addTracks(SwitchTab.AUDIO, PlaybackTrackKind.AUDIO, 2)
+    addTracks(SwitchTab.SUBTITLES, PlaybackTrackKind.SUBTITLE, 1)
+}
+
+internal fun favoriteToggleLabel(favorite: Boolean) = if (favorite) "★ 已收藏" else "☆ 收藏"
+
+/** 右下角快捷切换。只有原生宿主提供轨道快照和选择回调。 */
+internal class PlaybackControlsPanel(
     private val activity: Activity,
     private val root: FrameLayout,
     private val ui: ScreenUi,
+    private val scope: CoroutineScope,
     private val host: Host,
 ) {
-    enum class Page { CONTROLS, TRACKS, STREAM_INFO }
-
     interface Host {
-        fun open(page: Page)
-        fun snapshot(): PlaybackDiagnosticSnapshot?
-        fun activeChannelName(): String?
-        fun currentChannel(): ChannelEntity?
-        fun showChannelSources(channel: ChannelEntity)
-        fun isFavorite(channelId: String): Boolean = false
-        fun toggleFavorite(channel: ChannelEntity): Boolean = false
-        fun activeSourceLabel(): String? = null
-        fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean
-        fun onAudioTrackSelected(sessionId: Long)
+        suspend fun playbackRequests(channelId: String): List<PlaybackRequest>
+        fun activeUri(): String?
+        fun canApply(): Boolean
+        fun selectSource(channel: ChannelEntity, target: ManualSourceSelection)
+        fun isFavorite(channelId: String): Boolean
+        fun toggleFavorite(channel: ChannelEntity): Boolean
         fun reportBadSource()
-        fun showFullscreen()
     }
 
-    private var controlsSummary: TextView? = null
-    private var trackChoiceButtons = listOf<Pair<Button, String?>>()
-    private var trackChoiceKind = PlaybackTrackKind.AUDIO
-    private var trackChoiceSession = 0L
-    private var trackMessage: TextView? = null
-
-    fun onHidden() {
-        controlsSummary = null
-        trackMessage = null
-        trackChoiceButtons = emptyList()
+    interface NativeTracks {
+        fun snapshot(): PlaybackDiagnosticSnapshot?
+        fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean
     }
 
-    fun showControls() {
-        host.open(Page.CONTROLS)
-        val snapshot = host.snapshot()
-        val channelName = host.activeChannelName() ?: "当前频道"
-        val tracks = snapshot?.tracks.orEmpty()
-        val audioTracks = tracks.filter { it.kind == PlaybackTrackKind.AUDIO }
-        val audio = audioTracks.firstOrNull { it.selected }
-        val audioLabel = audio?.let { trackChoiceLabel(it, audioTracks.indexOf(it) + 1) }
-        val panel = bottomPlaybackControlsPanel(channelName)
-        controlsSummary = ui.body(controlsSummaryText(channelName, audioLabel))
-        panel.addView(controlsSummary)
-        val actions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val entries = mutableListOf<Button>()
-        host.currentChannel()?.let { channel ->
-            lateinit var favoriteButton: Button
-            favoriteButton = ui.tvButton(favoriteToggleLabel(host.isFavorite(channel.id))) {
-                val nowFavorite = host.toggleFavorite(channel)
-                favoriteButton.text = favoriteToggleLabel(nowFavorite)
+    private var channel: ChannelEntity? = null
+    private var generation = 0L
+    private var loadJob: Job? = null
+    private var requests = emptyList<PlaybackRequest>()
+    private var sections = emptyMap<SwitchTab, List<SwitchChoice>>()
+    private var tab: SwitchTab? = null
+    private var favorite: Button? = null
+    private var tabs: LinearLayout? = null
+    private var options: LinearLayout? = null
+    private var report: Button? = null
+    private var buttons = emptyList<Button>()
+    private var favoriteState = false
+    private var userMoved = false
+    private var landed = false
+
+    fun showControls(current: ChannelEntity) {
+        channel = current
+        favoriteState = host.isFavorite(current.id)
+        userMoved = false
+        landed = false
+        val card = ui.cardPanel(paddingHDp = 18, paddingVDp = 18, radiusDp = 20)
+        val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(TextView(activity).apply {
+            text = current.name
+            setTextColor(ui.muted)
+            textSize = 14f
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(8) })
+        val toggle = ui.pillRow(
+            label = favoriteToggleLabel(favoriteState),
+            heightDp = 36,
+            radiusDp = 9,
+            paddingHDp = 12,
+            marginVDp = 0,
+            textSp = 14f,
+            onFocusChanged = { button, focused -> styleFavorite(button, focused) },
+        ) {
+            favoriteState = host.toggleFavorite(current)
+            favorite?.let { button ->
+                button.text = favoriteToggleLabel(favoriteState)
+                styleFavorite(button, button.hasFocus())
             }
-            entries += favoriteButton
-            entries += ui.tvButton("切换线路") { host.showChannelSources(channel) }
-        }
-        entries += ui.tvButton("音轨") { showTrackChoices(PlaybackTrackKind.AUDIO) }
-        entries += ui.tvButton("字幕") { showTrackChoices(PlaybackTrackKind.SUBTITLE) }
-        entries += ui.tvButton("播放信息") { showStreamInfo() }
-        // 质量判断交回给用户：一次点击把这一刻钉住，不需要描述、不需要知道自己在哪条线路上。
+            userMoved = true
+        }.apply { gravity = Gravity.CENTER }
+        favorite = toggle
+        styleFavorite(toggle, focused = false)
+        header.addView(toggle, LinearLayout.LayoutParams(WRAP_CONTENT, ui.dp(36)))
+        card.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = ui.dp(12) })
+        tabs = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(tabs, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = ui.dp(10) })
+        val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        options = rows
+        card.addView(ScrollView(activity).apply {
+            isFocusable = false
+            addView(rows)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
         if (BuildConfig.KANTV_DIAGNOSTICS) {
-            entries += ui.tvButton("报错") { host.reportBadSource() }
+            report = ui.pillRow(
+                label = "报错",
+                heightDp = 44,
+                radiusDp = 10,
+                paddingHDp = 14,
+                textSp = 16f,
+                idleColor = ui.item,
+            ) { host.reportBadSource() }.also { card.addView(it) }
         }
-        entries.forEach { button ->
-            button.layoutParams = LinearLayout.LayoutParams(0, ui.dp(72), 1f).apply {
-                setMargins(ui.dp(5), ui.dp(5), ui.dp(5), ui.dp(5))
+        val bounded = object : FrameLayout(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val limit = (resources.displayMetrics.heightPixels * 0.62f).toInt()
+                val height = minOf(limit, MeasureSpec.getSize(heightMeasureSpec))
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST))
             }
-            actions.addView(button)
         }
-        panel.addView(actions)
-        val first = entries.firstOrNull()
-        panel.post { first?.requestFocus() }
-    }
-
-    private fun bottomPlaybackControlsPanel(heading: String): LinearLayout {
-        val panel = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(ui.dp(24), ui.dp(16), ui.dp(24), ui.dp(20))
-            background = ui.rounded(0xE61A1E25.toInt(), 18)
-            addView(ui.title(heading))
-        }
-        root.addView(panel, FrameLayout.LayoutParams(
-            activity.resources.displayMetrics.widthPixels - ui.dp(32),
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply { bottomMargin = ui.dp(16) })
-        return panel
-    }
-
-    private fun showTrackChoices(kind: PlaybackTrackKind) {
-        host.open(Page.TRACKS)
-        trackChoiceKind = kind
-        val snapshot = host.snapshot()
-        trackChoiceSession = snapshot?.sessionId ?: 0L
-        val panel = ui.playbackPanel(if (kind == PlaybackTrackKind.AUDIO) "音轨" else "字幕", root)
-        trackMessage = ui.body(if (kind == PlaybackTrackKind.AUDIO) "选择音轨即可试听，打勾的是正在播放的音轨。" else "只能关闭独立字幕轨道；画面内嵌的字幕无法关闭。")
-        panel.addView(trackMessage)
-        val tracks = snapshot?.tracks.orEmpty().filter { it.kind == kind }
-        val choices = mutableListOf<Pair<Button, String?>>()
-        fun addChoice(id: String?, text: String) {
-            val button = ui.tvButton(text) {
-                if (!host.selectTrack(trackChoiceSession, kind, id)) {
-                    trackMessage?.text = "切换未成功，轨道可能已变化。请返回后重新打开。"
-                } else if (kind == PlaybackTrackKind.AUDIO) {
-                    if (BuildConfig.KANTV_DIAGNOSTICS) host.onAudioTrackSelected(trackChoiceSession)
-                }
-                refreshTrackChoices()
-            }
-            panel.addView(button)
-            choices += button to id
-        }
-        if (kind == PlaybackTrackKind.SUBTITLE) addChoice(null, "关闭字幕")
-        tracks.forEachIndexed { index, track ->
-            if (track.selectionId != null) addChoice(track.selectionId, trackChoiceLabel(track, index + 1))
-        }
-        if (tracks.isEmpty()) {
-            panel.addView(ui.body(if (kind == PlaybackTrackKind.AUDIO) "当前未检测到可选音轨。" else "当前未检测到可选字幕轨道。"))
-        }
-        // 音轨/字幕菜单只承担本类轨道的选择；声音同步与播放信息留在浮窗（showControls），
-        // 避免两个界面按钮互相复制导致菜单越叠越乱（2026-09-12 用户反馈）。
-        val back = ui.tvButton("继续看电视") { host.showFullscreen() }
-        panel.addView(back)
-        trackChoiceButtons = choices
+        bounded.addView(card, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(bounded, ui.floatingLayout(340, Gravity.BOTTOM or Gravity.END))
+        buttons = listOfNotNull(toggle, report)
+        toggle.requestFocus()
         refreshTrackChoices()
-        panel.post {
-            (choices.firstOrNull { it.first.isSelected && it.first.isEnabled }?.first
-                ?: (0 until panel.childCount).map { panel.getChildAt(it) }.firstOrNull { it is Button && it.isEnabled }
-                ?: back).requestFocus()
+        loadRoutes()
+    }
+
+    /** 打开和点选均读当前候选。关闭、重开、后台或连续点选都会作废上次请求。 */
+    fun loadRoutes(target: ManualSourceSelection? = null) {
+        val current = channel ?: return
+        val ticket = ++generation
+        loadJob?.cancel()
+        loadJob = scope.launch {
+            val latest = withContext(Dispatchers.IO) { host.playbackRequests(current.id) }
+            if (ticket != generation || !host.canApply()) return@launch
+            if (target != null) {
+                if (target.resolveIn(latest) != null) {
+                    host.selectSource(current, target)
+                    return@launch
+                }
+                Toast.makeText(activity, "线路已更新", Toast.LENGTH_SHORT).show()
+            }
+            requests = latest
+            refreshTrackChoices()
         }
     }
 
     fun refreshTrackChoices() {
-        if (controlsSummary != null) {
-            val snapshot = host.snapshot()
-            val tracks = snapshot?.tracks.orEmpty().filter { it.kind == PlaybackTrackKind.AUDIO }
-            val audio = tracks.firstOrNull { it.selected }
-            val name = host.activeChannelName() ?: "当前频道"
-            val audioLabel = audio?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) }
-            controlsSummary?.text = controlsSummaryText(name, audioLabel)
-        }
-        if (trackMessage == null) return
-        val snapshot = host.snapshot() ?: return
-        if (snapshot.sessionId != trackChoiceSession) return
-        val tracks = snapshot.tracks.filter { it.kind == trackChoiceKind }
-        val expectedIds = (if (trackChoiceKind == PlaybackTrackKind.SUBTITLE) listOf<String?>(null) else emptyList()) + tracks.mapNotNull { it.selectionId }
-        if (trackChoiceButtons.map { it.second } != expectedIds) {
-            showTrackChoices(trackChoiceKind)
-            return
-        }
-        trackChoiceButtons.forEach { (button, id) ->
-            val track = tracks.firstOrNull { it.selectionId == id }
-            val selected = if (id == null) tracks.none { it.selected } else track?.selected == true
-            button.isSelected = selected
-            val label = if (id == null) "关闭字幕" else track?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) } ?: "轨道已变化，请重新打开"
-            button.text = (if (selected) "✓  " else "    ") + label
-            button.isEnabled = id == null || (track != null && track.supported)
-        }
+        val current = channel ?: return
+        val snapshot = (host as? NativeTracks)?.snapshot()?.takeIf { it.channelId == current.id }
+        val updated = switchChoices(requests, host.activeUri(), snapshot)
+        if (updated == sections) return
+        sections = updated
+        val keepTab = tab?.takeIf { it in sections && favorite?.hasFocus() != true }
+        render(keepTab ?: sections.keys.firstOrNull())
     }
 
-    private fun showStreamInfo() {
-        host.open(Page.STREAM_INFO)
-        val panel = ui.playbackPanel("播放信息", root)
-        val snapshot = host.snapshot()
-        val channelName = host.activeChannelName() ?: "当前频道"
-        val showDiagnosticDetail = BuildConfig.DEBUG || BuildConfig.KANTV_DIAGNOSTICS
-        if (showDiagnosticDetail) {
-            @Suppress("DEPRECATION")
-            val displayMode = activity.windowManager.defaultDisplay.mode
-            panel.addView(ui.body("屏幕输出：${displayMode.physicalWidth}×${displayMode.physicalHeight} · ${"%.1f".format(displayMode.refreshRate)} Hz\n画面：铺满屏幕\n屏幕输出与频道分辨率可能不同。"))
-        }
-        panel.addView(
-            ui.body(
-                formatPlaybackInfoText(
-                    channelName = channelName,
-                    snapshot = snapshot,
-                    diagnosticDetail = showDiagnosticDetail,
-                    activeSourceLabel = host.activeSourceLabel(),
-                ),
-            ),
+    /** 收藏按钮：未聚焦时已收藏走漆金，未收藏走暖象牙；聚焦一律墨色压象牙底。 */
+    private fun styleFavorite(button: Button, focused: Boolean) {
+        button.setTextColor(
+            when {
+                focused -> ui.ink
+                favoriteState -> ui.accent
+                else -> ui.textColor
+            },
         )
-        val refresh = ui.tvButton("刷新信息") { showStreamInfo() }
-        panel.addView(refresh)
-        panel.addView(ui.tvButton("继续看电视") { host.showFullscreen() })
-        panel.post {
-            refresh.requestFocus()
-            (panel.parent as? ScrollView)?.scrollTo(0, 0)
-        }
     }
-}
 
-internal fun favoriteToggleLabel(favorite: Boolean): String = if (favorite) "已收藏" else "收藏"
-
-internal fun controlsSummaryText(channelName: String, audioLabel: String?): String =
-    "$channelName · ${audioLabel ?: "正在识别音轨"}"
-
-internal fun formatPlaybackInfoText(
-    channelName: String,
-    snapshot: PlaybackDiagnosticSnapshot?,
-    diagnosticDetail: Boolean,
-    activeSourceLabel: String? = null,
-): String = if (diagnosticDetail) {
-    snapshot?.let { formatDiagnosticSnapshot(channelName, it) } ?: "尚未读取到播放信息"
-} else {
-    formatViewerPlaybackInfo(snapshot, activeSourceLabel)
-}
-
-/**
- * 正式版面向家庭观众的 3 行简明播放信息（画质 / 声音 / 线路），
- * 不输出 Media3 / AudioSink / TS 等开发诊断术语。
- */
-internal fun formatViewerPlaybackInfo(
-    snapshot: PlaybackDiagnosticSnapshot?,
-    activeSourceLabel: String? = null,
-): String {
-    val tracks = snapshot?.tracks.orEmpty()
-    val video = tracks.firstOrNull { it.kind == PlaybackTrackKind.VIDEO && it.selected }
-        ?: tracks.firstOrNull { it.kind == PlaybackTrackKind.VIDEO }
-    val audioTracks = tracks.filter { it.kind == PlaybackTrackKind.AUDIO }
-    val audio = audioTracks.firstOrNull { it.selected } ?: audioTracks.firstOrNull()
-
-    val quality = when {
-        video?.height != null && video.height > 0 -> {
-            val res = when {
-                video.height >= 2160 -> "4K"
-                else -> "${video.height}p"
+    private fun render(selected: SwitchTab?, focusOptions: Boolean = false) {
+        val toggle = favorite ?: return
+        val strip = tabs ?: return
+        val rows = options ?: return
+        val focus = activity.currentFocus
+        val oldIndex = buttons.indexOf(focus)
+        tab = selected
+        strip.removeAllViews()
+        strip.visibility = if (sections.size > 1) View.VISIBLE else View.GONE
+        if (sections.size > 1) {
+            sections.keys.forEach { key ->
+                val active = key == selected
+                strip.addView(TextView(activity).apply {
+                    text = key.title
+                    gravity = Gravity.CENTER
+                    textSize = 14f
+                    isSingleLine = true
+                    setTextColor(if (active) ui.textColor else ui.muted)
+                    setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+                    background = ui.rounded(if (active) ui.tabActive else ui.tabIdle, 9)
+                    isFocusable = false
+                    setOnClickListener { render(key, focusOptions = true) }
+                }, LinearLayout.LayoutParams(0, ui.dp(38), 1f).apply {
+                    setMargins(ui.dp(3), 0, ui.dp(3), 0)
+                })
             }
-            val fps = video.frameRate?.takeIf { it >= 20f }?.let { " · ${it.toInt()}fps" }.orEmpty()
-            res + fps
         }
-        else -> "正在识别"
-    }
-    val sound = audio?.let { trackChoiceLabel(it, audioTracks.indexOf(it) + 1) } ?: "正在识别"
-    val cleanRoute = activeSourceLabel?.removePrefix("✓ ")?.takeIf { it.isNotBlank() }
-        ?: snapshot?.takeIf { it.sourceCount > 0 }?.let { "线路 ${it.sourceIndex} / ${it.sourceCount}" }
-        ?: "默认线路"
-
-    return listOf(
-        "画质：$quality",
-        "声音：$sound",
-        "线路：$cleanRoute",
-    ).joinToString("\n")
-}
-
-internal fun formatDiagnosticSnapshot(
-    channelName: String,
-    snapshot: PlaybackDiagnosticSnapshot,
-): String {
-    val trackLines = if (snapshot.tracks.isEmpty()) {
-        "  尚未读取到轨道"
-    } else {
-        snapshot.tracks.joinToString("\n") { "  ${formatTrack(it)}" }
-    }
-    val decoder = snapshot.videoDecoderName ?: when (snapshot.kernel) {
-        PlaybackKernel.MEDIA3 -> "等待 Media3 解码器初始化"
-        null -> "尚未选择"
-    }
-    return buildString {
-        appendLine("频道：$channelName")
-        appendLine("播放源：${snapshot.sourceIndex}/${snapshot.sourceCount}")
-        appendLine("当前内核：${snapshot.kernel?.displayName() ?: "尚未选择"}")
-        appendLine("选择原因：${snapshot.kernelReason?.displayName() ?: "等待识别"}")
-        appendLine("取流策略：${snapshot.streamDeliveryStrategy?.displayName() ?: "等待识别"}")
-        appendLine("取流说明：${snapshot.streamDeliveryReason?.displayName() ?: "等待识别"}")
-        appendLine(
-            when (snapshot.containerInfoSource) {
-                ContainerInfoSource.PLAYER_DETECTED -> "容器（播放器识别）：${snapshot.containerMimeType}"
-                ContainerInfoSource.REQUEST_HINT -> "容器提示（按地址推断）：${snapshot.containerMimeType}"
-                null -> "容器：尚未识别"
-            },
-        )
-        appendLine("视频解码路径：$decoder")
-        appendLine("首次出画：${snapshot.firstFrameMs?.let { "${it} 毫秒" } ?: "尚未出画"}")
-        appendLine("累计掉帧：${snapshot.droppedVideoFrames}")
-        val output = snapshot.audioOutputConfiguration
-        appendLine(
-            if (output == null) {
-                "音频输出：未知"
-            } else {
-                "音频输出（AudioSink配置）：${output.outputMode.name}，编码 ${output.encoding}，" +
-                    "${output.sampleRate}Hz，channelConfig ${output.channelConfig}，" +
-                    "tunneling=${output.tunneling}，offload=${output.offload}"
-            },
-        )
-        appendLine("实际音频路由：${output?.actualRoute ?: "未知"}")
-        appendLine(
-            "AudioSink位置：${if (snapshot.audioSinkPositionAvailability == com.kantv.app.playback.ObservationAvailability.AVAILABLE) "${snapshot.audioSinkPositionUs} 微秒" else "未知"}",
-        )
-        appendLine("AudioTrack timestamp / playback head：未知（Media3 AudioSink未公开）")
-        snapshot.audioTiming?.let { timing ->
-            appendLine("播放时钟：${timing.clockMs} 毫秒")
-            appendLine("音频校准：${timing.configuredDelayUs / 1000} 毫秒（负数为提前声音）")
-            appendLine("音频缓冲：已播放 ${timing.playedBuffers} / 丢失 ${timing.lostBuffers}")
+        rows.removeAllViews()
+        val choices = sections[selected].orEmpty()
+        val entries = choices.map { choice ->
+            ui.pillRow(
+                label = ui.choiceLabel(choice.label, focused = false),
+                heightDp = 44,
+                radiusDp = 10,
+                paddingHDp = 14,
+                marginVDp = 3,
+                textSp = 16f,
+                idleColor = ui.item,
+                onFocusChanged = { button, focused -> button.text = ui.choiceLabel(choice.label, focused) },
+            ) {
+                when (choice) {
+                    is SwitchChoice.Route -> loadRoutes(choice.target)
+                    is SwitchChoice.Track -> {
+                        val native = host as NativeTracks
+                        if (!native.selectTrack(choice.sessionId, choice.kind, choice.id)) {
+                            Toast.makeText(activity, "轨道已更新", Toast.LENGTH_SHORT).show()
+                        }
+                        refreshTrackChoices()
+                    }
+                }
+            }.also { rows.addView(it) }
         }
-        snapshot.transportStreamObservation?.let { ts ->
-            appendLine("TS输入：${ts.inputSource.name}；PCR=${if (ts.pcrAvailable) "可用" else "未知"}")
-            appendLine("TS分析建议修复：${ts.wouldRepair}（仅分析，播放字节未修改）")
+        buttons = listOf(toggle) + entries + listOfNotNull(report)
+        // 首次打开且用户还没动过焦点：直接落到当前选中项，按右键再确认即可换线路。
+        val landing = !userMoved && !landed && entries.isNotEmpty()
+        if (landing) landed = true
+        when {
+            focusOptions -> entries.firstOrNull()?.requestFocus()
+            landing -> (entries.firstOrNull { it.text.toString().startsWith("✓") } ?: entries.first()).requestFocus()
+            focus === toggle || focus === report -> Unit
+            else -> (entries.getOrNull(oldIndex - 1) ?: toggle).requestFocus()
         }
-        appendLine("最近错误码：${snapshot.lastErrorCode ?: "无"}")
-        appendLine("轨道：")
-        append(trackLines)
     }
-}
 
-internal fun formatTrack(track: PlaybackTrackInfo): String {
-    val type = when (track.kind) {
-        PlaybackTrackKind.VIDEO -> "视频"
-        PlaybackTrackKind.AUDIO -> "音频"
-        PlaybackTrackKind.SUBTITLE -> "字幕"
-        PlaybackTrackKind.OTHER -> "其他"
+    fun handleKey(keyCode: Int): Boolean {
+        val toggle = favorite ?: return false
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                userMoved = true
+                val offset = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                val index = buttons.indexOf(activity.currentFocus)
+                buttons[(index + offset).coerceIn(buttons.indices)].requestFocus()
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                userMoved = true
+                if (sections.size > 1) {
+                    val keys = sections.keys.toList()
+                    val offset = if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
+                    render(keys[(keys.indexOf(tab) + offset).mod(keys.size)], focusOptions = true)
+                } else if (toggle.hasFocus()) {
+                    toggle.performClick()
+                } else {
+                    toggle.requestFocus()
+                }
+            }
+            else -> return false
+        }
+        return true
     }
-    val details = mutableListOf<String>()
-    track.mimeType?.let(details::add)
-    track.codec?.let { details += "编码 $it" }
-    if (track.width != null && track.height != null) details += "${track.width}×${track.height}"
-    track.frameRate?.let { details += "${"%.2f".format(it)}fps" }
-    track.channelCount?.let { details += "${it}声道" }
-    track.sampleRate?.let { details += "${it}Hz" }
-    track.language?.takeIf { it.isNotBlank() }?.let { details += it }
-    if (track.selected) details += "当前使用"
-    if (!track.supported) details += "设备声明不支持"
-    return "$type：${details.joinToString(" · ").ifBlank { "已识别" }}"
-}
 
-private fun PlaybackKernel.displayName(): String = when (this) {
-    PlaybackKernel.MEDIA3 -> "Media3"
-}
+    fun cancelPending() {
+        generation++
+        loadJob?.cancel()
+        loadJob = null
+    }
 
-private fun KernelSelectionReason.displayName(): String = when (this) {
-    KernelSelectionReason.DEFAULT -> "新源默认尝试"
-    KernelSelectionReason.SOURCE_COMPATIBILITY -> "直播网站兼容模式"
-    KernelSelectionReason.LEARNED_PREFERENCE -> "本机上次稳定播放"
-    KernelSelectionReason.MANUAL_REOPEN -> "重新打开当前源"
-    KernelSelectionReason.FIRST_FRAME_TIMEOUT -> "等待首帧超时"
-    KernelSelectionReason.FRAME_STALLED -> "画面停止推进"
-    KernelSelectionReason.BUFFERING_TIMEOUT -> "缓冲持续过久"
-    KernelSelectionReason.FORMAT_UNSUPPORTED -> "格式不兼容"
-    KernelSelectionReason.DECODER_ERROR -> "解码失败"
-    KernelSelectionReason.STREAM_ENDED -> "直播流意外结束"
-    KernelSelectionReason.OTHER_ERROR -> "当前内核播放失败"
-}
-
-private fun StreamDeliveryStrategy.displayName(): String = when (this) {
-    StreamDeliveryStrategy.DIRECT -> "直接读取"
-    StreamDeliveryStrategy.HLS_PARALLEL_PREFETCH -> "HLS 并行预取"
-    StreamDeliveryStrategy.HLS_CACHED_PLAYLIST -> "缓存 HLS 播放列表"
-}
-
-private fun StreamDeliveryReason.displayName(): String = when (this) {
-    StreamDeliveryReason.DEFAULT -> "当前格式使用普通读取"
-    StreamDeliveryReason.PREFETCH_ENABLED -> "并行准备直播分片，降低单连接过慢造成的停顿"
-    StreamDeliveryReason.MASTER_PLAYLIST -> "多码率主节目单暂不经过本地预取"
-    StreamDeliveryReason.ENCRYPTED_PLAYLIST -> "加密节目单保持原播放器处理"
-    StreamDeliveryReason.INITIALIZATION_SEGMENT -> "分段 MP4 保持原播放器处理"
-    StreamDeliveryReason.INVALID_MEDIA_PLAYLIST -> "节目单结构不适合本地预取"
-    StreamDeliveryReason.PREFETCH_NETWORK_FAILURE -> "预取初始化失败，已回到直接读取"
-    StreamDeliveryReason.UNSUPPORTED_CODEC -> "无法确认安全起播位置，已回到直接读取"
-    StreamDeliveryReason.UNVERIFIED_BOOTSTRAP -> "未找到完整关键帧起点，已回到直接读取"
-    StreamDeliveryReason.BYTE_RANGE_PLAYLIST -> "字节范围节目单暂不经过本地预取"
-    StreamDeliveryReason.GAP_PLAYLIST -> "含缺口的节目单暂不经过本地预取"
-    StreamDeliveryReason.LOW_LATENCY_PLAYLIST -> "低延迟节目单暂不经过本地预取"
-    StreamDeliveryReason.PREFETCH_PENDING -> "已直接起播，本地预取正在后台验证"
+    fun onHidden() {
+        cancelPending()
+        channel = null
+        requests = emptyList()
+        sections = emptyMap()
+        tab = null
+        favorite = null
+        tabs = null
+        options = null
+        report = null
+        buttons = emptyList()
+        favoriteState = false
+        userMoved = false
+        landed = false
+    }
 }

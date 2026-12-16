@@ -135,7 +135,7 @@ class SettingsOverlayPanelTest {
             defaultPlaylistMode = "BUNDLED",
         )
         assertTrue(nonHub.contains("内置频道列表"))
-        assertTrue(nonHub.contains("高级管理"))
+        assertEquals("当前共 80 台 · 使用内置频道列表", nonHub)
 
         listOf(synced, nonHub).forEach { text ->
             forbiddenPrimaryJargon.forEach { jargon ->

@@ -3,7 +3,6 @@ package com.kantv.app.ui
 import com.kantv.app.catalog.AppPreferences
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelIdentity
-import com.kantv.app.epg.EpgChannelSchedule
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackRouteClassifier
@@ -22,12 +21,12 @@ import com.kantv.app.util.Hashing
 internal object PlaybackUxPolicy {
     const val ZAP_DEBOUNCE_MS = 250L
     const val CHANNEL_OSD_DURATION_MS = 2_500L
-    const val EPG_PREWARM_DELAY_MS = 2_000L
+    const val UPDATE_CHECK_DELAY_MS = 2_000L
     const val TERMINAL_FALLBACK_DELAY_MS = 1_200L
 
     /**
      * Startup list render freeze only needs to swallow a navigation key when the user is on a
-     * browse list (`GROUPS`/`CHANNELS`) AND a background catalog update arrived while frozen.
+     * browse list (`CHANNELS`) AND a background catalog update arrived while frozen.
      * Never consume the first key in `FULLSCREEN` or when no pending catalog update exists.
      */
     fun shouldConsumeStartupThawKey(
@@ -261,15 +260,14 @@ internal object PlaybackUxPolicy {
     enum class CatalogUpdateAction {
         INITIAL_RESTORE,
         IMPORT_DEV_PLAYLIST,
-        SHOW_EMPTY_SETTINGS,
-        UPDATE_GROUPS,
+        SHOW_EMPTY_BROWSE,
         UPDATE_CHANNELS,
         NONE,
     }
 
     /**
      * Separates one-time initial startup restore from subsequent background catalog updates so
-     * Search, Settings, and Browse focus are never hijacked when `activeChannelId == null`.
+     * Settings and Browse focus are never hijacked when `activeChannelId == null`.
      */
     fun decideCatalogUpdateAction(
         bootstrapped: Boolean,
@@ -279,23 +277,20 @@ internal object PlaybackUxPolicy {
         catalogPrepared: Boolean,
         hasDevPlaylistUrl: Boolean,
         screenIsFullscreen: Boolean,
-        screenIsGroups: Boolean,
         screenIsChannels: Boolean,
     ): CatalogUpdateAction = when {
+        screenIsChannels -> CatalogUpdateAction.UPDATE_CHANNELS
+        !screenIsFullscreen -> CatalogUpdateAction.NONE
         !bootstrapped -> when {
             hasChannels -> CatalogUpdateAction.INITIAL_RESTORE
             hasDevPlaylistUrl -> CatalogUpdateAction.IMPORT_DEV_PLAYLIST
-            catalogPrepared -> CatalogUpdateAction.SHOW_EMPTY_SETTINGS
+            catalogPrepared -> CatalogUpdateAction.SHOW_EMPTY_BROWSE
             else -> CatalogUpdateAction.NONE
         }
-        !initialRestoreCompleted && hasChannels && !importing && screenIsFullscreen ->
+        !initialRestoreCompleted && hasChannels && !importing ->
             CatalogUpdateAction.INITIAL_RESTORE
-        screenIsGroups -> CatalogUpdateAction.UPDATE_GROUPS
-        screenIsChannels -> CatalogUpdateAction.UPDATE_CHANNELS
         else -> CatalogUpdateAction.NONE
     }
-
-    fun favoriteActionLabel(isFavorite: Boolean): String = if (isFavorite) "取消收藏" else "加入收藏"
 
     /** Persists both full channel identity (for last-channel restore) and recents LRU on confirmed playback. */
     suspend fun persistSuccessfulChannelPlayback(
@@ -410,26 +405,9 @@ internal object PlaybackUxPolicy {
             rawMessage
         }
 
-    data class ChannelOsdContent(
-        val title: String,
-        val subtitle: String?,
-    )
-
-    fun channelOsdContent(
-        channelName: String,
-        isFavorite: Boolean,
-        schedule: EpgChannelSchedule?,
-        nowMs: Long,
-    ): ChannelOsdContent {
-        val cleanName = channelName.ifBlank { "当前频道" }
-        val title = if (isFavorite) "★ $cleanName" else cleanName
-        val window = schedule?.window(nowMs)
-        val subtitle = when {
-            window?.current != null -> "正在播：${window.current.title}"
-            window?.next != null -> "接下来：${window.next.title}"
-            else -> null
-        }
-        return ChannelOsdContent(title = title, subtitle = subtitle)
+    fun channelOsdContent(channelName: String, isFavorite: Boolean): String {
+        val name = channelName.replace('\r', ' ').replace('\n', ' ').trim().ifBlank { "当前频道" }
+        return if (isFavorite) "★ $name" else name
     }
 }
 

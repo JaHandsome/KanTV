@@ -13,7 +13,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.setPadding
 import com.kantv.app.BuildConfig
-import com.kantv.app.R
 import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubEndpointPolicy
 import com.kantv.app.catalog.HubRefreshOutcome
@@ -31,10 +30,9 @@ class SettingsOverlayPanel(
     private val ui: ScreenUi,
     private val host: Host,
 ) {
-    enum class Page { MENU, SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED, OFFICIAL_SITES, OFFICIAL_CHANNELS }
+    enum class Page { SETTINGS, SUBSCRIPTIONS, UPDATE, ADVANCED, OFFICIAL_SITES, OFFICIAL_CHANNELS }
 
     interface Host {
-        val hasActiveChannel: Boolean
         val importing: Boolean
         val defaultPlaylistMode: String?
         val channelCount: Int
@@ -42,9 +40,6 @@ class SettingsOverlayPanel(
         val hubLastSuccessAtMs: Long
         val hubStatus: String
         fun open(page: Page)
-        fun resumeTelevision()
-        fun showCurrentChannelList()
-        fun showSearch()
         fun showStatus(text: String)
         fun importFromUrl(url: String)
         fun chooseFile()
@@ -83,25 +78,11 @@ class SettingsOverlayPanel(
         updateActionButton = null
     }
 
-    fun showMenu() {
-        host.open(Page.MENU)
-        val panel = ui.pagePanel(Gravity.CENTER_HORIZONTAL)
-        panel.addView(ui.title(activity.getString(R.string.app_name)))
-        panel.addView(ui.tvButton("继续看电视") { host.resumeTelevision() })
-        panel.addView(ui.tvButton("频道与节目表") { host.showCurrentChannelList() })
-        panel.addView(ui.tvButton("搜索频道") { host.showSearch() })
-        panel.addView(ui.tvButton("设置") { showSettings() })
-        panel.addView(ui.tvButton("退出看电视") { activity.finish() })
-        root.addView(panel, match())
-        panel.post { panel.getChildAt(if (!host.hasActiveChannel) 2 else 1)?.requestFocus() }
-    }
-
-    /** 面向家庭观众的极简设置首页：仅保留 3 个核心入口（频道列表 / 软件更新 / 高级管理）。 */
     fun showSettings(message: String? = null) {
         host.open(Page.SETTINGS)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("设置"))
-        panel.addView(ui.body(message ?: "频道与软件更新会自动保持最新，日常观看无需手动设置。"))
+        panel.addView(ui.pageTitle("管理"))
+        message?.let { panel.addView(ui.body(it)) }
         val channelListButton = ui.tvButton(channelListButtonLabel(host.channelCount)) { showChannelList() }
         val updateButton = ui.tvButton(softwareUpdateButtonLabel(LanUpdateStatusStore.availableVersionName(activity))) {
             showUpdate()
@@ -111,8 +92,7 @@ class SettingsOverlayPanel(
         panel.addView(channelListButton)
         panel.addView(updateButton)
         panel.addView(advancedButton)
-        panel.addView(ui.body("当前版本：${BuildConfig.VERSION_NAME}"))
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { channelListButton.requestFocus() }
         host.checkForUpdate {
             if (settingsUpdateButton === updateButton && updateButton.isAttachedToWindow) {
@@ -124,8 +104,7 @@ class SettingsOverlayPanel(
     fun showChannelList() {
         host.open(Page.SUBSCRIPTIONS)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("频道列表"))
-        panel.addView(ui.body("频道会自动保持最新，更新过程不会打断正在观看的节目。"))
+        panel.addView(ui.pageTitle("频道列表"))
         val refreshFeedback = ui.body("")
         refreshFeedback.visibility = View.GONE
         val update = ui.tvButton("立即刷新频道列表") {
@@ -152,15 +131,15 @@ class SettingsOverlayPanel(
             ),
         )
         panel.addView(subscriptionSummary)
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { update.requestFocus() }
     }
 
     fun showUpdate(message: String? = null) {
         host.open(Page.UPDATE)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("软件更新"))
+        panel.addView(ui.pageTitle("软件更新"))
         panel.addView(ui.body("当前版本：${BuildConfig.VERSION_NAME}"))
         val statusText = ui.body(message ?: LanUpdateStatusStore.text(activity))
         updateStatusView = statusText
@@ -175,8 +154,8 @@ class SettingsOverlayPanel(
         }
         updateActionButton = actionButton
         panel.addView(actionButton)
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { actionButton.requestFocus() }
         if (message == null) {
             host.checkForUpdate {
@@ -193,21 +172,22 @@ class SettingsOverlayPanel(
     fun showAdvanced(message: String? = null) {
         host.open(Page.ADVANCED)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("高级管理"))
-        panel.addView(ui.body(message ?: "可在此添加自定义频道地址、导入本地列表或管理官网频道，日常观看无需修改。"))
-        val official = ui.tvButton("选择官网频道（央视频 / 广东荔枝网 / 第一财经）") { showOfficialSites() }
+        panel.addView(ui.pageTitle("高级管理"))
+        message?.let { panel.addView(ui.body(it)) }
+        val official = ui.tvButton("选择官网频道") { showOfficialSites() }
         official.id = View.generateViewId()
         panel.addView(official)
         val input = EditText(activity).apply {
             id = View.generateViewId()
             hint = "输入频道列表或已支持的直播网页地址"
-            setTextColor(WHITE)
-            setHintTextColor(0xFF9EA6B2.toInt())
+            setTextColor(ui.textColor)
+            setHintTextColor(ui.muted)
             textSize = 20f
             isSingleLine = true
             setText(BuildConfig.DEV_PLAYLIST_URL)
-            background = ui.rounded(0x99252B34.toInt(), 12)
+            background = ui.fieldBackground(focused = false)
             setPadding(ui.dp(20))
+            setOnFocusChangeListener { view, focused -> view.background = ui.fieldBackground(focused) }
         }
         panel.addView(input, LinearLayout.LayoutParams(matchSize, ui.dp(72)).apply { setMargins(0, ui.dp(12), 0, ui.dp(16)) })
         val addAddress = ui.tvButton("添加网络地址") {
@@ -225,7 +205,7 @@ class SettingsOverlayPanel(
         if (HubEndpointPolicy.validEndpoint(hubBase)) {
             panel.addView(
                 ui.body(
-                    "局域网列表地址：$hubBase/live.m3u\n如需在其他播放器中使用，可填写此地址。",
+                    "局域网列表地址：$hubBase/live.m3u",
                 ),
             )
         }
@@ -233,10 +213,9 @@ class SettingsOverlayPanel(
             panel.addView(ui.tvButton("诊断状态") {
                 activity.startActivity(Intent(activity, DiagnosticSettingsActivity::class.java))
             })
-            panel.addView(ui.body("播放诊断只显示格式和运行状态，不显示播放地址、请求头或凭据。"))
         }
-        panel.addView(ui.tvButton("返回设置") { showSettings() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        panel.addView(ui.tvButton("返回管理") { showSettings() })
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { official.requestFocus() }
     }
 
@@ -244,14 +223,13 @@ class SettingsOverlayPanel(
         if (host.importing) return
         host.open(Page.OFFICIAL_SITES)
         val panel = ui.pagePanel()
-        panel.addView(ui.title("选择官网来源"))
-        panel.addView(ui.body("以下是应用已适配的频道目录，并非官网全站实时扫描。\n可多选或全选添加；实际播放取决于官网服务、网络与设备条件。"))
+        panel.addView(ui.pageTitle("选择官网来源"))
         OfficialWebsiteCatalog.sites.forEach { site ->
             panel.addView(ui.tvButton("${site.name} · ${site.pages.size} 个已适配频道") { showOfficialChannels(site) })
         }
         panel.addView(ui.tvButton("返回高级管理") { showAdvanced() })
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
-        panel.post { panel.getChildAt(2)?.requestFocus() }
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
+        panel.post { panel.getChildAt(1)?.requestFocus() }
     }
 
     fun showOfficialChannels(site: OfficialWebsiteCatalog.Site) {
@@ -260,8 +238,7 @@ class SettingsOverlayPanel(
         val pages = site.pages
         val selected = linkedSetOf<String>()
         val panel = ui.pagePanel()
-        panel.addView(ui.title("${site.name} · 已适配频道"))
-        panel.addView(ui.body("应用已适配目录；添加不换台，返回即取消。"))
+        panel.addView(ui.pageTitle("${site.name} · 已适配频道"))
         val summary = ui.body("已选 0 / ${pages.size}")
         panel.addView(summary)
         val rows = mutableListOf<Pair<SupportedWebLivePage, Button>>()
@@ -298,15 +275,12 @@ class SettingsOverlayPanel(
             rows += page to row
             panel.addView(row)
         }
-        root.addView(ScrollView(activity).apply { addView(panel) }, match())
+        root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))
         panel.post { selectAll.requestFocus() }
     }
 
-    private fun match() = FrameLayout.LayoutParams(matchSize, matchSize)
-
     private companion object {
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT
-        const val WHITE = 0xFFF5F7FA.toInt()
     }
 }
 
@@ -388,7 +362,7 @@ internal fun channelListStatusText(
         } else {
             "当前共 $channelCount 台"
         }
-        sections += "$base\n如需添加其他来源，可在「高级管理」中添加。"
+        sections += base
     }
     if (subscriptions.isNotEmpty()) {
         sections += subscriptionStatusText(subscriptions, defaultPlaylistMode)
@@ -406,7 +380,7 @@ internal fun subscriptionStatusText(
         } else {
             "当前没有自定义在线列表。"
         }
-        return "$base\n如需添加自定义网络地址或本地文件，可前往「高级管理」。"
+        return base
     }
     val format = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
     return subscriptions.mapIndexed { index, sub ->

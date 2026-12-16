@@ -1,9 +1,6 @@
 package com.kantv.app.ui
 
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.epg.EpgChannelRef
-import com.kantv.app.epg.EpgChannelSchedule
-import com.kantv.app.epg.EpgProgramme
 import com.kantv.app.playback.DrmRequest
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackRequest
@@ -325,7 +322,7 @@ class PlaybackUxPolicyTest {
         )
     }
 
-    // ---- Rapid-zap debouncer + 2.5s fullscreen channel/EPG OSD ----
+    // ---- Rapid-zap debouncer + 2.5s fullscreen channel OSD ----
 
     @Test fun zapDebouncerAccumulatesRapidPressesAndWrapsCleanly() {
         assertEquals(250L, PlaybackUxPolicy.ZAP_DEBOUNCE_MS)
@@ -341,26 +338,10 @@ class PlaybackUxPolicyTest {
         assertNull(debouncer.consumePending(ids) { it })
     }
 
-    @Test fun channelOsdShowsFavoriteAndLiveOrUpcomingProgrammeAndHidesMissingEpg() {
-        val schedule = EpgChannelSchedule(
-            EpgChannelRef("c1", null, "CCTV-1"),
-            "c1",
-            listOf(
-                EpgProgramme("1", 100L, 200L, "新闻联播"),
-                EpgProgramme("2", 300L, 400L, "焦点访谈"),
-            ),
-        )
-        val live = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = true, schedule = schedule, nowMs = 150L)
-        assertEquals("★ CCTV-1", live.title)
-        assertEquals("正在播：新闻联播", live.subtitle)
-
-        val upcoming = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = false, schedule = schedule, nowMs = 250L)
-        assertEquals("CCTV-1", upcoming.title)
-        assertEquals("接下来：焦点访谈", upcoming.subtitle)
-
-        val noEpg = PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = false, schedule = null, nowMs = 150L)
-        assertEquals("CCTV-1", noEpg.title)
-        assertNull(noEpg.subtitle)
+    @Test fun channelOsdOnlyShowsASingleLineWithOptionalStar() {
+        assertEquals("★ CCTV-1", PlaybackUxPolicy.channelOsdContent("CCTV-1", isFavorite = true))
+        assertEquals("CCTV-1 综合", PlaybackUxPolicy.channelOsdContent("CCTV-1\n综合", isFavorite = false))
+        assertEquals("当前频道", PlaybackUxPolicy.channelOsdContent(" ", isFavorite = false))
     }
 
     // ---- Finding 1: Preserve pending terminal fallback across temporary overlays ----
@@ -573,9 +554,24 @@ class PlaybackUxPolicyTest {
         assertNull(pickedB.resolveIn(listOf(hubA, custom)))
     }
 
-    // ---- Finding 5: Background catalog updates must not hijack Search/Settings when activeChannelId == null ----
+    @Test fun firstCatalogEmissionLeavesManagementAloneAndRefreshesAnAlreadyOpenStrip() {
+        fun firstEmission(inStrip: Boolean) = PlaybackUxPolicy.decideCatalogUpdateAction(
+            bootstrapped = false,
+            initialRestoreCompleted = false,
+            hasChannels = true,
+            importing = false,
+            catalogPrepared = true,
+            hasDevPlaylistUrl = false,
+            screenIsFullscreen = false,
+            screenIsChannels = inStrip,
+        )
+        assertEquals(PlaybackUxPolicy.CatalogUpdateAction.NONE, firstEmission(false))
+        assertEquals(PlaybackUxPolicy.CatalogUpdateAction.UPDATE_CHANNELS, firstEmission(true))
+    }
 
-    @Test fun backgroundCatalogUpdatesNeverKickUserOutOfSearchOrSettingsAfterInitialRestore() {
+    // ---- Finding 5: Background catalog updates must not hijack Settings when activeChannelId == null ----
+
+    @Test fun backgroundCatalogUpdatesNeverKickUserOutOfSettingsAfterInitialRestore() {
         // First emission with channels -> initial restore runs once
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.INITIAL_RESTORE,
@@ -587,11 +583,10 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // First install: user has activeChannelId == null and opened Search -> Hub sync emits channels -> NONE!
+        // First install: user has activeChannelId == null and opened Settings -> Hub sync emits channels -> NONE!
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.NONE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
@@ -602,7 +597,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
@@ -617,7 +611,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = false,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
@@ -631,11 +624,10 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = true,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // If user already opened Search/Settings before delayed startup finished -> do NOT hijack!
+        // If user already opened Settings before delayed startup finished -> do NOT hijack!
         assertEquals(
             PlaybackUxPolicy.CatalogUpdateAction.NONE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
@@ -646,22 +638,19 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = false,
             ),
         )
-        // Groups and Channels screens update in place after initial restore
         assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.UPDATE_GROUPS,
+            PlaybackUxPolicy.CatalogUpdateAction.SHOW_EMPTY_BROWSE,
             PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = true,
-                hasChannels = true,
+                bootstrapped = false,
+                initialRestoreCompleted = false,
+                hasChannels = false,
                 importing = false,
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
-                screenIsFullscreen = false,
-                screenIsGroups = true,
+                screenIsFullscreen = true,
                 screenIsChannels = false,
             ),
         )
@@ -675,7 +664,6 @@ class PlaybackUxPolicyTest {
                 catalogPrepared = true,
                 hasDevPlaylistUrl = false,
                 screenIsFullscreen = false,
-                screenIsGroups = false,
                 screenIsChannels = true,
             ),
         )

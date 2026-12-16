@@ -1,14 +1,42 @@
 package com.kantv.app.ui
 
+import com.kantv.app.catalog.HubChannelIdentity
+import com.kantv.app.catalog.HubRouteRegistry
+import com.kantv.app.catalog.HubSubscriptionStore
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.SupportedWebLivePage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChannelSourceLabelsTest {
+    @Test
+    fun hubBadgeUsesOnlyTheFirstPlayableRoute() {
+        val store = HubSubscriptionStore()
+        val registry = HubRouteRegistry(store, localOfficialPages = emptyList())
+        val payload = """
+            {"hub_schema":2,"seq":1,"channels":[
+              {"channel_id":"news","routes":[
+                {"route":"unknown","url":"a","score":99,"media":{"label":"4K"}},
+                {"route":"dash-clearkey","url":"b","score":98,"media":{"label":"4K"}},
+                {"route":"hls-ts","url":"c","score":70,"media":{"label":"720p"}},
+                {"route":"hls-ts","url":"d","score":80,"media":{"label":"1080p","fps":50}}]},
+              {"channel_id":"blocked","routes":[
+                {"route":"dash-clearkey","url":"b","score":98,"media":{"label":"4K"}}]},
+              {"channel_id":"unlabelled","routes":[
+                {"route":"hls-ts","url":"e","score":90},
+                {"route":"hls-ts","url":"f","score":80,"media":{"label":"1080p"}}]}
+            ]}
+        """.trimIndent()
+        store.recordSuccess(payload, "v1", 1L, 100L, applied = true)
+        fun badge(id: String) = registry.plansForInternal(HubChannelIdentity.internalId(id)).firstOrNull()?.media?.badgeLabel()
+        assertEquals("1080p · 50fps", badge("news"))
+        assertNull(badge("blocked"))
+        assertNull(badge("unlabelled"))
+    }
 
     @Test fun retainedHubPageGetsTheActiveMarkForItsCanonicalGeckoUrl() {
         val page = PlaybackRequest("c", "https://www.yangshipin.cn/tv/home#kantv-cctv1", hubRoute = "web-embed")

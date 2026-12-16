@@ -9,7 +9,9 @@ import com.kantv.app.playback.SupportedWebLivePage
 import com.kantv.app.ui.ChannelBrowsePanel
 import com.kantv.app.ui.PlaybackUxPolicy
 import com.kantv.app.ui.buildBrowseGroupEntries
-import com.kantv.app.ui.resolveBrowseGroupChannels
+import com.kantv.app.ui.SwitchTab
+import com.kantv.app.ui.switchChoices
+import com.kantv.app.playback.PlaybackRequest
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,13 +51,15 @@ class GeckoMirrorLiveActivityTest {
         assertTrue(canFallbackToPreviousChannel("hub:cctv2", "hub:cctv1", cctv1Page.tvgId, cctv1Page))
     }
 
-    @Test fun geckoActionsAndControlsExposeSharedFavoriteToggleAndBrowsePreferences() = runTest {
-        assertEquals(listOf("看这个频道", "加入收藏", "查看节目单", "切换线路"), geckoChannelActionLabels(isFavorite = false))
-        assertEquals(listOf("看这个频道", "取消收藏", "查看节目单", "切换线路"), geckoChannelActionLabels(isFavorite = true))
-        assertEquals(listOf("加入收藏", "重新连接", "频道与节目表", "设置", "继续看电视"), geckoControlsActionLabels(hasChannelId = true, isFavorite = false))
-        assertEquals(listOf("取消收藏", "重新连接", "频道与节目表", "设置", "继续看电视"), geckoControlsActionLabels(hasChannelId = true, isFavorite = true))
-        assertEquals(listOf("重新连接", "频道与节目表", "设置", "继续看电视"), geckoControlsActionLabels(hasChannelId = false, isFavorite = false))
+    @Test fun webUsesTheSameRoutesAndHasNoNativeTrackSections() {
+        val routes = listOf(PlaybackRequest("a", "one"), PlaybackRequest("a", "two"))
+        val controls = switchChoices(routes, "two", snapshot = null)
+        assertEquals(listOf(SwitchTab.ROUTES), controls.keys.toList())
+        assertEquals(listOf("自定义线路 1", "✓ 自定义线路 2"), controls.getValue(SwitchTab.ROUTES).map { it.label })
+        assertTrue(switchChoices(routes.take(1), "one", snapshot = null).isEmpty())
+    }
 
+    @Test fun geckoSharesFavoritesAndBrowsePreferencesWithNative() = runTest {
         val fakePrefs = FakeSharedPreferences()
         val prefs = AppPreferences(
             preferences = { fakePrefs },
@@ -77,7 +81,7 @@ class GeckoMirrorLiveActivityTest {
         assertEquals(ChannelBrowsePanel.GROUP_FAVORITES, groups[1].title)
         assertEquals(
             listOf(cctv2.id),
-            resolveBrowseGroupChannels(listOf(cctv1, cctv2), ChannelBrowsePanel.GROUP_FAVORITES, prefs.recentChannelIds(), favorites).map { it.id },
+            groups[1].channels.map { it.id },
         )
     }
 }
