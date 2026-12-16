@@ -39,6 +39,7 @@ internal class CatalogSnapshot(
         current: Collection<ChannelVariantInput>,
         aliases: ChannelAliasTable?,
         dedupe: Boolean = true,
+        hubOrder: Collection<String> = emptyList(),
     ): CatalogChanges {
         // Plan before indexing by primary key. A local known key and the incoming Hub
         // channel_id may hash to the same id while still occupying different cursor buckets.
@@ -48,6 +49,18 @@ internal class CatalogSnapshot(
         for ((keep, removeIds) in plans) {
             removeIds.forEach(final::remove)
             final[keep.id] = keep
+        }
+        // Reuse only this subscription's slots after alias merges. Empty rows release
+        // their slots to live channels, so repeated outages don't grow the positions.
+        if (hubOrder.isNotEmpty()) {
+            val channels = hubOrder.mapNotNull(final::get)
+            val slots = channels.map { it.position }.sorted()
+            var next = 0
+            for (channel in channels) {
+                if (channel.sources.isEmpty()) continue
+                val position = slots[next++]
+                if (channel.position != position) final[channel.id] = channel.copy(position = position)
+            }
         }
         // Filter after identity resolution so a local source can keep its Hub channel.
         final.values.removeAll { it.sources.isEmpty() }

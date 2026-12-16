@@ -95,11 +95,7 @@ class CatalogRepository(
     suspend fun scrubRetiredOfficialWebSources(
         beforeDelete: (Set<String>) -> Unit = {},
     ): ScrubResult = updateCatalog {
-        val changes = RetiredOfficialWebCleanup.changes(snapshot())
-        val removed = changes.removedIds.toSet()
-        if (removed.isNotEmpty()) beforeDelete(removed)
-        save(changes)
-        ScrubResult(removed)
+        RetiredOfficialWebCleanup.scrub(snapshot(), beforeDelete, ::save)
     }
 
     /** Subscription metadata never exposes its address; only this repository decrypts it for refresh. */
@@ -488,6 +484,7 @@ internal fun CatalogSnapshot.applyHubSubscription(
         row.sources.isNotEmpty() || HubChannelIdentity.serverChannelId(row.identityKey) in subscriptionIds
     }
     val cursor = MergeCursor(existing)
+    val hubOrder = linkedSetOf<String>()
     var sourceCount = 0
     importable.forEach { hubChannel ->
         val incoming = HubRouteSelector.plans(hubChannel)
@@ -499,7 +496,7 @@ internal fun CatalogSnapshot.applyHubSubscription(
                     owners = setOf(HUB_SUBSCRIPTION_OWNER),
                 )
             }
-        cursor.merge(
+        hubOrder += cursor.merge(
             ChannelVariantInput(
                 id = HubChannelIdentity.internalId(hubChannel.channelId),
                 position = cursor.nextPosition,
@@ -515,12 +512,13 @@ internal fun CatalogSnapshot.applyHubSubscription(
         sourceCount += incoming.size
     }
     // 无 Hub 线路的频道仍能为本地 M3U 提供身份，合并别名后再剔除无源频道。
-    val changes = changes(cursor.rows(), subscription.aliasTable())
+    val changes = changes(cursor.rows(), subscription.aliasTable(), hubOrder = hubOrder)
     return changes to CatalogImportResult.Imported(
         summary = ImportSummary(importable.size, 0, emptySet()),
         channelCount = changes.saved.size,
         sourceCount = sourceCount,
-        removedIds = changes.removedIds.toSet(),
+        // Losing the last route hides the Room row without withdrawing the subscription.
+        removedIds = changes.removedIds.filterNotTo(mutableSetOf(), hubOrder::contains),
     )
 }
 

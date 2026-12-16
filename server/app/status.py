@@ -348,6 +348,12 @@ class StatusProvider(object):
         if self.scheduler is not None:
             for item in getattr(self.scheduler, 'history', ()):
                 t = item.get('task')
+                if t == 'verify' and item.get('ok'):
+                    stats = item.get('stats') or {}
+                    if stats.get('circuit_open') is False and not stats.get('timeout'):
+                        # A completed full round supersedes earlier subset alarms, never probe.
+                        latest_by_task.pop('recovery', None)
+                        latest_by_task.pop('reverify', None)
                 if t in ('probe', 'verify', 'reverify', 'recovery'):
                     latest_by_task[t] = item
         circuit_open = sorted(

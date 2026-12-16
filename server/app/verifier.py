@@ -1764,7 +1764,8 @@ class Verifier(object):
                 LEFT JOIN meta rv_after
                   ON rv_after.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id
                 WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
-                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ? OR s.startup_ms IS NULL)
+                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?
+                       OR (s.startup_ms IS NULL AND s.container IN ('hls', 'dash', 'ts', 'm3u8')))
                   AND (rv_after.value IS NULL OR rv_after.value <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
@@ -1783,7 +1784,8 @@ class Verifier(object):
         """选取本轮待验证候选。
 
         过滤：仅目标频道中缓存与退避都已到期的 candidate。普通缓存 24h，
-        曾合格且无拒收原因，或分辨率和音轨达标、仅慢速或样本不足的候选可反复复验。
+        曾合格且无拒收原因或仅初始化片、密钥获取失败，以及分辨率和音轨达标、
+        仅慢速或样本不足的候选可反复复验。
         无有效线路的频道冷却 15 分钟，其余默认 1h。独立复活轮只选这两类到期源。
         排序（P1-F 弱频道优先，2026-09-25 扩展为三层）：
           tier0 数量弱：有效线路（active+video 且 profile ∈ DELIVERABLE_PROFILES）
@@ -1814,7 +1816,8 @@ class Verifier(object):
         sql = f"""
             SELECT id, channel_key, score, last_verified, fast_retry FROM (
                 SELECT id, channel_key, score, last_verified,
-                       CASE WHEN (quality_tier='qualified' AND verdict_reason IS NULL)
+                       CASE WHEN (quality_tier='qualified' AND (verdict_reason IS NULL
+                                  OR verdict_reason IN ('init_undetermined', 'key_unreachable')))
                               OR (verdict_reason IN (?, ?)
                                   AND (height >= ? OR quality_label IN ({label_marks}))
                                   AND (? = 0 OR has_audio = 1))

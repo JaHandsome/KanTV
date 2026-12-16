@@ -86,6 +86,41 @@ class CatalogBootstrapperTest {
         assertEquals("rev-2", store.dedupedRevision)
     }
 
+    @Test fun revisionTwoHidesEmptyHubRowWithoutPruningItsViewingState() = runTest {
+        val store = Store().apply { retiredOfficialScrubRevision = "1" }
+        val prefs = FakeSharedPreferences().apply { edit().putBoolean("datastore_migrated", true).apply() }
+        val viewing = AppPreferences({ prefs }, { error("already migrated") })
+        val jade = ChannelEntity(
+            HubChannelIdentity.internalId("jade"), 1, "jade", "翡翠台", null, null, "[]", "hub:jade",
+        )
+        val retired = jade.copy(id = "retired", identityKey = null)
+        var rows = listOf(jade, retired)
+        for (row in rows) {
+            viewing.setFavoriteChannel(row.id, true)
+            viewing.recordRecentChannel(row.id)
+        }
+        viewing.saveLastChannel(jade)
+        CatalogBootstrapper(store).prepare(
+            revision = "identity-policy-3",
+            hasChannels = { rows.isNotEmpty() },
+            scrub = { beforeDelete ->
+                RetiredOfficialWebCleanup.scrub(CatalogSnapshot(rows, { it }, { it }), beforeDelete) { changes ->
+                    assertEquals(setOf(jade.id, retired.id), changes.removedIds.toSet())
+                    assertEquals(setOf(retired.id), store.pendingRemovedChannelIds)
+                    rows = changes.saved.values.toList()
+                }
+            },
+            removeViewingState = viewing::removeChannels,
+            ensureBundled = {},
+        )
+        assertEquals("2", store.retiredOfficialScrubRevision)
+        assertTrue(rows.isEmpty())
+        assertTrue(store.pendingRemovedChannelIds.isEmpty())
+        assertEquals(listOf(jade.id), viewing.favoriteChannelIds())
+        assertEquals(listOf(jade.id), viewing.recentChannelIds())
+        assertEquals(jade.id, viewing.lastChannelId())
+    }
+
     @Test fun upgradeCleansMixedAndEmptyRowsAndOnlyTheirDeletedViewingState() = runTest {
         val bootstrap = FakeSharedPreferences().apply {
             edit().putString("official_revision", "previous-page-hash")
@@ -118,13 +153,11 @@ class CatalogBootstrapperTest {
             hasChannels = { rows.isNotEmpty() },
             scrub = { beforeDelete ->
                 val snapshot = CatalogSnapshot(rows, { reads++; it }, { it })
-                val changes = RetiredOfficialWebCleanup.changes(snapshot)
-                val ids = changes.removedIds.toSet()
-                assertEquals(setOf("unmarked", "empty", "deleted"), ids)
-                assertEquals(listOf("mixed"), changes.changed.map { it.id })
-                beforeDelete(ids)
-                rows = changes.saved.values.toList()
-                ScrubResult(ids)
+                RetiredOfficialWebCleanup.scrub(snapshot, beforeDelete) { changes ->
+                    assertEquals(setOf("unmarked", "empty", "deleted"), changes.removedIds.toSet())
+                    assertEquals(listOf("mixed"), changes.changed.map { it.id })
+                    rows = changes.saved.values.toList()
+                }
             },
             removeViewingState = viewing::removeChannels,
             ensureBundled = { error("already checked") },

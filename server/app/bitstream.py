@@ -350,6 +350,7 @@ def inspect_ts(data):
     video_pid = audio_pid = None
     headers = {}
     audio_prefix = None
+    audio_prefix_from_tail = False
     first_video = first_audio = first_valid_audio = last_audio = None
     video_pts = jumps = idr_ms = None
     key_pattern = None
@@ -409,8 +410,11 @@ def inspect_ts(data):
                 if audio_pid is None:
                     audio_pid = pid
                     first_audio = pts
-                elif pid == audio_pid:
-                    audio_prefix = None
+                elif pid == audio_pid and audio_prefix is not None:
+                    # A late PMT may expose only a PES tail. Try one complete PES
+                    # from scratch, never stitching frame bytes across the boundary.
+                    audio_prefix = b'' if audio_prefix_from_tail else None
+                    audio_prefix_from_tail = False
                 if pid == audio_pid and pts is not None:
                     if last_audio is not None:
                         jumps = (jumps or 0) + audio_pts_jump(pts, last_audio)
@@ -427,6 +431,7 @@ def inspect_ts(data):
             audio = ac
             if ac == 'MP2':
                 audio_prefix = b''
+                audio_prefix_from_tail = not pusi
         if pid == audio_pid and audio_prefix is not None:
             audio_prefix += payload[:512 - len(audio_prefix)]
             layer = _mpeg_audio_layer(audio_prefix)

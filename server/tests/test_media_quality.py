@@ -174,6 +174,17 @@ class TestBitstream(unittest.TestCase):
         info = bitstream.inspect_ts(early + tables + late)
         self.assertEqual((info['first_idr_ms'], info['audio_codec']), (0, 'MP3'))
 
+    def test_late_mpeg_continuation_gets_one_complete_pes_for_layer_detection(self):
+        tables = timed_ts([], audio_type=3)[:376]
+        early = timed_pes(257, 0, b'') + tables
+        tail = b'\x47\x01\x01\x30' + bytes([181]) + bytes(181) + b'\xff\xfb'
+        mp3 = timed_pes(257, 9000, b'\xff\xfb\x90\0')
+        info = bitstream.inspect_ts(early + tail + mp3)
+        self.assertEqual((info['audio_codec'], info['types'][-1]), ('MP3', 'MP3'))
+        # Never join unrelated PES bytes or keep scanning subsequent PES starts.
+        first = timed_pes(257, 4500, b'\x90\0')
+        self.assertEqual(bitstream.inspect_ts(early + tail + first + mp3)['audio_codec'], 'MP2')
+
     def test_bounded_scan_cannot_infer_missing_key_or_audio_end_from_prefix(self):
         head = timed_ts([0], key_ms=None)
         body = head + timed_pes(256, 9000, b'\0\0\1\x65\x88') + timed_pes(257, 9000, b'')
@@ -813,6 +824,28 @@ class TestQuality(unittest.TestCase):
             for error in (TimeoutError(), HTTPError(ROOT, 503, 'busy', {}, None)):
                 with self.subTest(route=route, error=error):
                     self.check_dependency_failure(route, error, retry=True)
+
+    def test_dependency_timeouts_on_qualified_sources_follow_recovery_cooldown(self):
+        for route in ('fmp4', 'aes'):
+            self.check_dependency_failure(route, TimeoutError(), retry=True)
+        failed = self.db.query('SELECT id, quality_tier, verdict_reason FROM sources')
+        self.assertEqual({r['verdict_reason'] for r in failed}, {'init_undetermined', 'key_unreachable'})
+        self.assertTrue(all(r['quality_tier'] == 'qualified' for r in failed))
+        ids = {r['id'] for r in failed}
+
+        def check(minutes, expected):
+            self.db.execute('UPDATE sources SET last_verified=?', (iso_plus_seconds(-60 * minutes),))
+            for quick in (False, True):
+                batch = self.verifier._select_batch(20, recovery_only=quick)
+                self.assertEqual({r['id'] for r in batch}, expected)
+
+        check(14, set())
+        check(15, ids)
+        self.activate(ROOT+'backup', startup_ms=100)
+        check(59, set())
+        check(60, ids)
+        self.db.execute("UPDATE sources SET quality_tier='unverified' WHERE status='candidate'")
+        check(60, set())
 
     def test_active_permanent_init_and_key_failures_demote_immediately(self):
         for route in ('fmp4', 'fmp4_audio', 'dash', 'aes'):
@@ -1844,6 +1877,21 @@ class TestQuality(unittest.TestCase):
         for i, k in enumerate(('sa', 'sb', 'sc')):
             net.data[k] = tag + footer + aac + bytes([i])
         self.assertEqual(classify_verdict(probe_m3u8(net, ROOT+'master', None), {})[0], 'ok')
+
+    def test_v13_startup_backfill_only_selects_supported_containers(self):
+        eligible = set()
+        for container in ('hls', 'dash', 'ts', 'm3u8', 'flv', ''):
+            row = self.activate(ROOT+'source-'+container, startup_ms=None)
+            self.db.execute('UPDATE sources SET container=? WHERE id=?', (container, row['id']))
+            if container in ('hls', 'dash', 'ts', 'm3u8'):
+                eligible.add(row['id'])
+            elif container == 'flv':
+                flv = row['id']
+        for _ in range(2):
+            self.assertEqual({r['id'] for r in self.verifier._active_reverify()}, eligible)
+        for stamp in (None, iso_plus_hours(-13)):
+            self.db.execute('UPDATE sources SET media_verified_at=? WHERE id=?', (stamp, flv))
+            self.assertEqual({r['id'] for r in self.verifier._active_reverify()}, eligible | {flv})
 
     def test_v13_backfill_uses_normal_quota_and_never_blocks_subscription(self):
         primary = self.activate(ROOT+'primary', startup_ms=300)

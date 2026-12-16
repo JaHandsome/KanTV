@@ -140,13 +140,43 @@ class CatalogSnapshotTest {
         assertEquals(canonical, initial.changed.single().id)
         val (hidden, lost) = box.snapshot(initial.changed).applyHubSubscription(missing)
         assertTrue(hidden.saved.isEmpty())
-        assertEquals(setOf(canonical), lost.removedIds)
+        assertEquals(listOf(canonical), hidden.removedIds)
+        assertTrue(lost.removedIds.isEmpty())
+        val (_, withdrawn) = box.snapshot(initial.changed).applyHubSubscription(live.copy(channels = emptyList()))
+        assertEquals(setOf(canonical), withdrawn.removedIds)
         assertEquals(0, lost.channelCount)
         val (restored, result) = box.snapshot(hidden.saved.values.toList()).applyHubSubscription(live)
         assertEquals(canonical, restored.changed.single().id)
         assertEquals(1, result.channelCount)
         assertEquals(1, result.sourceCount)
         assertEquals(0, box.emptyEncryptions)
+    }
+
+    @Test fun returningHubStationReclaimsServerOrderWithoutMovingLocalChannels() {
+        val payload = """
+            {"hub_schema":2,"channels":[
+              {"channel_id":"a","routes":[{"route":"hls-ts","url":"https://fixture.invalid/a"}]},
+              {"channel_id":"b","routes":[{"route":"hls-ts","url":"https://fixture.invalid/b"}]},
+              {"channel_id":"c","routes":[{"route":"hls-ts","url":"https://fixture.invalid/c"}]}
+            ]}
+        """.trimIndent()
+        val live = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        val missing = live.copy(channels = live.channels.map {
+            if (it.channelId == "b") it.copy(coverage = HubCoverage.MISSING, routes = emptyList()) else it
+        })
+        val local = seed(row("local", 4, source("mine", "local-import"))).single()
+        fun sync(rows: List<ChannelEntity>, sub: HubSubscription) =
+            box.snapshot(rows).applyHubSubscription(sub).first.saved.values.sortedBy { it.position }
+        val initial = sync(listOf(local), live)
+        val hidden = sync(initial, missing)
+        assertEquals(listOf("local", "a", "c"), hidden.map { it.tvgId })
+        val restored = sync(hidden, live)
+        assertEquals(listOf("local", "a", "b", "c"), restored.map { it.tvgId })
+        assertSame(local, restored.first())
+        assertEquals(restored.size, restored.map { it.position }.distinct().size)
+        assertTrue(box.snapshot(restored).applyHubSubscription(live).first.changed.isEmpty())
+        val reordered = sync(restored, live.copy(channels = live.channels.reversed()))
+        assertEquals(listOf("local", "c", "b", "a"), reordered.map { it.tvgId })
     }
 
     @Test fun disconnectDiscardsEmptyHubRowsUnlessAnIndependentSourceSurvives() {

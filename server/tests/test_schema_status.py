@@ -456,6 +456,26 @@ class TestStatusView(unittest.TestCase):
         self.assertEqual(snap['pending_reverify_count'], 1)
         self.assertEqual(snap['slow_routes_count'], 1)
 
+    def test_successful_full_verify_clears_only_older_subset_circuits(self):
+        class FakeSched:
+            history = []
+
+        provider = StatusProvider(self.cfg, self.db, FakeSched())
+
+        def task(name, circuit, ok=True, timeout=False):
+            stats = dict(circuit_open=circuit, timeout=timeout)
+            provider.scheduler.history.append(dict(task=name, ok=ok, stats=stats))
+            return provider._operator_faults({})['circuit_open']
+
+        task('probe', True)
+        task('reverify', True)
+        task('recovery', True)
+        self.assertEqual(task('verify', False, ok=False), ['probe', 'recovery', 'reverify'])
+        self.assertEqual(task('verify', False, timeout=True), ['probe', 'recovery', 'reverify'])
+        self.assertEqual(task('verify', True), ['probe', 'recovery', 'reverify', 'verify'])
+        self.assertEqual(task('verify', False), ['probe'])
+        self.assertEqual(task('recovery', True), ['probe', 'recovery'])
+
     def test_html_fault_banners_only_when_faults_exist_and_no_js(self):
         """P1：无故障时不显示告警横幅；有故障时输出纯 HTML 横幅（零 JS、无冻结图）。"""
         import json

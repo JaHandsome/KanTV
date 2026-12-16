@@ -46,6 +46,22 @@ internal object RetiredOfficialWebCleanup {
 
     fun retired(source: CatalogSource): Boolean = source.official || matches(source.url)
 
+    suspend fun scrub(
+        snapshot: CatalogSnapshot,
+        beforeDelete: (Set<String>) -> Unit,
+        save: suspend (CatalogChanges) -> Unit,
+    ): ScrubResult {
+        val changes = changes(snapshot)
+        // Only journal preference deletions. An empty Hub row may return on the next sync.
+        val removed = changes.removedIds.toMutableSet()
+        for (row in snapshot.rows) {
+            if (HubChannelIdentity.isAuthoritative(row.identityKey)) removed.remove(row.id)
+        }
+        if (removed.isNotEmpty()) beforeDelete(removed)
+        save(changes)
+        return ScrubResult(removed)
+    }
+
     fun changes(snapshot: CatalogSnapshot): CatalogChanges {
         val retained = snapshot.rows.map { row -> row.copy(sources = row.sources.filterNot(::retired)) }
         // A migration must not merge identities, renumber positions or resolve aliases.
