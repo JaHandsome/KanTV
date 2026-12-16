@@ -53,18 +53,10 @@ enum class ContainerInfoSource { PLAYER_DETECTED, REQUEST_HINT }
 
 enum class StreamDeliveryStrategy {
     DIRECT,
-    /** Compatibility path used by the continuous local transport stream channel. */
+    // Historical diagnostic codes. Their persisted ordinals must stay fixed.
     HLS_PARALLEL_PREFETCH,
-    /** Media3 consumes the proxy's local HLS playlist and cached segment endpoints. */
     HLS_CACHED_PLAYLIST,
 }
-
-internal fun cachedHlsPlaybackRequest(request: PlaybackRequest, localPlaylistUri: String): PlaybackRequest =
-    request.copy(
-        uri = localPlaylistUri,
-        mimeType = "application/x-mpegURL",
-        requestHeaders = emptyMap(),
-    )
 
 enum class StreamDeliveryReason {
     DEFAULT,
@@ -79,7 +71,6 @@ enum class StreamDeliveryReason {
     BYTE_RANGE_PLAYLIST,
     GAP_PLAYLIST,
     LOW_LATENCY_PLAYLIST,
-    /** 起播与预检并行:画面已直连起播,本地预取仍在后台验证。只能追加在末尾(ordinal 已持久化)。 */
     PREFETCH_PENDING,
 }
 
@@ -254,22 +245,6 @@ sealed interface PlaybackTechnicalUpdate {
         val strategy: StreamDeliveryStrategy,
         val reason: StreamDeliveryReason,
     ) : PlaybackTechnicalUpdate
-
-    /**
-     * HLS prefetch startup evidence: counters, an enumerated outcome, and durations only. Carries no
-     * URI, header, segment body, or playlist identity.
-     */
-    data class PrefetchStartup(
-        val queued: Int,
-        val ready: Int,
-        val failed: Int,
-        val cancelled: Int,
-        val waitMs: Long,
-        val capMs: Long,
-        val segmentCount: Int,
-        val targetDurationMs: Long,
-        val outcome: PrefetchStartupPolicy.StartupOutcome,
-    ) : PlaybackTechnicalUpdate
 }
 
 enum class PlaybackErrorKind {
@@ -317,7 +292,5 @@ enum class BufferProfile(
     val playbackBufferMs: Int,
     val rebufferMs: Int,
 ) {
-    UPSTREAM_BASELINE(50_000, 50_000, 1_000, 2_000),
-    FASTER_START_TRIAL(50_000, 50_000, 500, 2_000),
-    SAFER_RESUME_TRIAL(50_000, 50_000, 1_000, 4_000),
+    UPSTREAM_BASELINE(25_000, 45_000, 1_000, 3_000),
 }

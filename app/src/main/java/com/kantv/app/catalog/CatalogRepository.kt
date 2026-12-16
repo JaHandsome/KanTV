@@ -580,14 +580,14 @@ internal fun buildCatalogPlaybackRequests(
     return combinePlaybackRequests(hubRequests, storedRequests)
 }
 
-/** Hub plans arrive in score order. Stable quality sorting preserves that order for ties. */
+/** Hub plans already follow server score order. Quality only describes a route. */
 internal fun combinePlaybackRequests(
     hubRequests: List<PlaybackRequest>,
     storedRequests: List<PlaybackRequest>,
 ): List<PlaybackRequest> {
     val hubUris = hubRequests.mapTo(hashSetOf()) { it.uri }
     val remaining = storedRequests.filterNot { it.uri in hubUris }
-    return hubRequests.sortedByDescending { it.quality } + remaining
+    return hubRequests + remaining
 }
 
 private fun inferMimeType(url: String): String? {

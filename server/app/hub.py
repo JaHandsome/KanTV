@@ -419,14 +419,18 @@ class Hub(object):
         channels = []
         for key in self.channel_ids():
             rows = lines_by_key.get(key) or []
-            entries = []
+            routes = []
             for row in rows:
                 e = self._route_entry(row)
-                if e is not None:
-                    entries.append(e)
-            # 契约 §3：routes 按 score 降序（score 相同则保持 lineups 的 rank 次序）
-            entries.sort(key=lambda e: -(e['score'] if e['score'] is not None else 0))
-            routes = [e for e in entries if e['route'] in caps_set]
+                if e is not None and e['route'] in caps_set:
+                    routes.append(e)
+            # rank 已体现跨主机次序。仅投影分数，给后续每条线路预留一个正整数。
+            # 契约 §3 的分值上限为 1000，严格递减时最多能表示 1000 条。
+            routes = routes[:1000]
+            previous = 1001
+            for i, route in enumerate(routes):
+                previous = max(len(routes) - i, min(route['score'], previous - 1))
+                route['score'] = previous
             if not rows:
                 coverage = 'missing'
             elif routes:

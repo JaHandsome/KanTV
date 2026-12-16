@@ -40,11 +40,14 @@ def is_transport_reason(reason):
 
 
 THROUGHPUT_REALTIME_RATIO = 0.95
+THROUGHPUT_CLEAN_RATIO = 0.35  # 复验预算按原门槛区分质量弱频道，独立于最快评分档。
 THROUGHPUT_FACTORS = (
-    (0.35, 1.0),
-    (0.55, 0.9),
-    (0.75, 0.75),
-    (THROUGHPUT_REALTIME_RATIO, 0.55),
+    (0.15, 1.0),
+    (THROUGHPUT_CLEAN_RATIO, 0.94),
+    (0.55, 0.84),
+    (0.75, 0.68),
+    (0.85, 0.50),
+    (THROUGHPUT_REALTIME_RATIO, 0.32),
     (float('inf'), 0.05),
 )
 THROUGHPUT_FAIL_RATIO = 2.0
@@ -52,6 +55,8 @@ THROUGHPUT_FAIL_RATIO = 2.0
 
 def throughput_factor(ratio):
     """ratio -> score 折算因子（THROUGHPUT_FACTORS 分段映射，唯一叶子）。"""
+    if ratio is None:
+        return 1.0
     for ceiling, factor in THROUGHPUT_FACTORS:
         if ratio < ceiling:
             return factor

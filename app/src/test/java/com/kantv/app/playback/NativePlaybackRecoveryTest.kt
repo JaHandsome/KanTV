@@ -2,37 +2,11 @@ package com.kantv.app.playback
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URI
 
 class NativePlaybackRecoveryTest {
-    private class DeliverySelected(val strategy: StreamDeliveryStrategy) : RuntimeException()
-
-    @Test
-    fun reopenKeepsTheSelectedCachedPlaylistAlive() {
-        HlsPrefetchProxy().use { proxy ->
-            // Stop at delivery selection, before Android's player or a socket is needed.
-            val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
-            val request = PlaybackRequest("one", "https://example.invalid/live", "application/x-mpegURL")
-            engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
-            engine.field("activeRequest").set(engine, request)
-            engine.field("activeSessionId").setLong(engine, 42L)
-            engine.field("hlsPrefetchProxy").set(engine, proxy)
-            engine.field("activePrefetchOriginalUri").set(engine, request.uri)
-            engine.field("activePrefetchLocalPlaylistUri").set(engine, "http://127.0.0.1:1234/test/playlist.m3u8")
-            proxy.field("running").setBoolean(proxy, true)
-            engine.setEventListener { event ->
-                val update = (event as? PlaybackEvent.Technical)?.update
-                if (update is PlaybackTechnicalUpdate.StreamDeliverySelected) throw DeliverySelected(update.strategy)
-            }
-            val selected = assertThrows(DeliverySelected::class.java) { engine.reopen(42) }
-            assertEquals(StreamDeliveryStrategy.HLS_CACHED_PLAYLIST, selected.strategy)
-            assertTrue("cached playlist selected after proxy abort", proxy.field("running").getBoolean(proxy))
-        }
-    }
-
     private val engine = FakeEngine()
     private val scheduler = FakeScheduler()
     private val states = mutableListOf<PlaybackUiState>()

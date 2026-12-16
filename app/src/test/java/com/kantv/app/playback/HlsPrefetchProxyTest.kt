@@ -635,24 +635,13 @@ class HlsPrefetchProxyTest {
                         proxy.start("${upstream.url}/live.m3u8", emptyMap()),
                     )
                     assertEquals(
-                        PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_PLAYLIST,
+                        PrefetchOutcome.UNSUPPORTED_PLAYLIST,
                         proxy.status().startupOutcome,
                     )
                     assertEquals(reason, proxy.status().startupReason)
                 }
             }
         }
-    }
-
-    @Test
-    fun media3CachedSelectionUsesPlaylistMimeAndNeverContinuousStreamUri() {
-        val original = PlaybackRequest("station", "https://media.example.invalid/live.m3u8")
-        val selected = cachedHlsPlaybackRequest(original, "http://127.0.0.1:1234/playlist.m3u8")
-
-        assertEquals("http://127.0.0.1:1234/playlist.m3u8", selected.uri)
-        assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8, selected.mimeType)
-        assertTrue(selected.requestHeaders.isEmpty())
-        assertFalse(selected.uri.endsWith("stream.ts"))
     }
 
     @Test
@@ -893,7 +882,7 @@ class HlsPrefetchProxyTest {
                 assertTrue("slow but valid must start", started is HlsPrefetchProxy.StartResult.Started)
                 val status = proxy.status()
                 assertEquals(
-                    PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP,
+                    PrefetchOutcome.VERIFIED_BOOTSTRAP,
                     status.startupOutcome,
                 )
                 assertTrue("must have waited past the old fixed probe", status.startupWaitMs > 1_500L)
@@ -926,11 +915,11 @@ class HlsPrefetchProxyTest {
                 )
                 val status = proxy.status()
                 assertEquals(
-                    PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP,
+                    PrefetchOutcome.UNVERIFIED_BOOTSTRAP,
                     status.startupOutcome,
                 )
                 assertTrue("segments did download", status.ready >= 1)
-                assertTrue("nothing was ever verified", status.startupOutcome != PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP)
+                assertTrue("nothing was ever verified", status.startupOutcome != PrefetchOutcome.VERIFIED_BOOTSTRAP)
             }
         }
     }
@@ -1007,7 +996,7 @@ class HlsPrefetchProxyTest {
 
                 assertTrue("obsolete open must end promptly", finished.await(2, TimeUnit.SECONDS))
                 assertTrue(result.get() is HlsPrefetchProxy.StartResult.Fallback)
-                assertEquals(PrefetchStartupPolicy.StartupOutcome.CANCELLED, proxy.status().startupOutcome)
+                assertEquals(PrefetchOutcome.CANCELLED, proxy.status().startupOutcome)
                 assertEquals(0, proxy.status().failed)
             }
         }
@@ -1028,7 +1017,7 @@ class HlsPrefetchProxyTest {
             HlsPrefetchProxy(segmentWaitMs = 1_500, pollFloorMs = 200).use { proxy ->
                 assertTrue(proxy.start("${upstream.url}/live.m3u8", emptyMap()) is HlsPrefetchProxy.StartResult.Started)
                 assertEquals(
-                    PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP,
+                    PrefetchOutcome.VERIFIED_BOOTSTRAP,
                     proxy.status().startupOutcome,
                 )
             }

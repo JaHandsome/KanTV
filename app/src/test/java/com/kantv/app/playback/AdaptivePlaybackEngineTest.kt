@@ -70,16 +70,26 @@ class AdaptivePlaybackEngineTest {
     }
 
     @Test
-    fun explicitKernelAndRecoveryKeepTheirTechnicalReasons() {
+    fun liveRecoverySeeksTheCurrentPrivateSessionWithoutRestartingIt() {
         val events = mutableListOf<PlaybackEvent>()
-        val engine = AdaptivePlaybackEngine({ RecordingEngine() })
+        val media3 = RecordingEngine()
+        val engine = AdaptivePlaybackEngine({ media3 })
         engine.setEventListener(events::add)
+        engine.setHasBackupSource(true)
         engine.play(42L, request().copy(preferredKernel = PlaybackKernel.MEDIA3))
+        assertTrue(media3.backupAvailable)
         engine.recoverToLive(41L)
         engine.recoverToLive(42L)
         val reasons = events.filterIsInstance<PlaybackEvent.Technical>()
             .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.KernelSelected>().map { it.reason }
-        assertEquals(listOf(KernelSelectionReason.SOURCE_COMPATIBILITY, KernelSelectionReason.MANUAL_REOPEN), reasons)
+        assertEquals(listOf(KernelSelectionReason.SOURCE_COMPATIBILITY), reasons)
+        val internalSession = media3.played.single().first
+        assertEquals(listOf(internalSession), media3.recoveries)
+        media3.emit(PlaybackEvent.FirstFrame(internalSession))
+        assertEquals(PlaybackEvent.FirstFrame(42L), events.last())
+        engine.stopForSelectionChange()
+        engine.recoverToLive(42L)
+        assertEquals(listOf(internalSession), media3.recoveries)
     }
 
     @Test
@@ -216,7 +226,10 @@ private class RecordingEngine : PlaybackEngine {
         played += sessionId to request
     }
     override fun reopen(sessionId: Long) = Unit
-    override fun recoverToLive(sessionId: Long) = Unit
+    val recoveries = mutableListOf<Long>()
+    var backupAvailable = false
+    override fun setHasBackupSource(available: Boolean) { backupAvailable = available }
+    override fun recoverToLive(sessionId: Long) { recoveries += sessionId }
     override fun pause() = Unit
     override fun resume() = Unit
     override fun stop() { stopCount++ }

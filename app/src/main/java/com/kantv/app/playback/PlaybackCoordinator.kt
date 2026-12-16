@@ -30,6 +30,8 @@ class PlaybackCoordinator(
     /** 仅在失败后即将离开当前原生线路时结算，手动切线和原地重试不触发。 */
     private val onNativeSourceFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
     private val onPlaybackStable: (PlaybackRequest) -> Unit = {},
+    /** Checked only at a failure boundary, including timeouts without a player error. */
+    private val isNetworkAvailable: () -> Boolean = { true },
     /** 自动切走、终端失败或进入冷却时记录，原地重开和手动切线不计。 */
     private val onSourceAttemptFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
 ) {
@@ -79,9 +81,14 @@ class PlaybackCoordinator(
             requests.forEach { candidate -> if (candidate != playing) add(candidate) }
         }
         if (merged == activeRequests) return false
+        val previouslyHadBackup = hasBackupSource
         activeRouteSession = session.copy(route = session.route.copy(requests = merged))
         activeRequests = merged
         activeSourceIndex = 0
+        if (previouslyHadBackup != hasBackupSource) {
+            engine?.setHasBackupSource(hasBackupSource)
+            scheduleFirstFrameFallback()
+        }
         return true
     }
 
@@ -107,6 +114,8 @@ class PlaybackCoordinator(
     private var activeChannelId: String? = null
     private var activeRequests: List<PlaybackRequest> = emptyList()
     private var activeSourceIndex = 0
+    private val hasBackupSource get() = activeSourceIndex < activeRequests.lastIndex
+    private var awaitingLiveRecoveryFrame = false
     private var recoveryStartedAtMs: Long? = null
     private var automaticReopens = 0
     private var renderedFirstFrame = false
@@ -119,6 +128,7 @@ class PlaybackCoordinator(
     private var frameProgressGeneration = 0L
     private var stablePlaybackGeneration = 0L
     private var paused = false
+    private var pausedAtMs = 0L
     private var pendingRecoveryOnResume = false
     private var cooldownDueMs: Long? = null
     private var cooldownAttempt = 0
@@ -204,12 +214,7 @@ class PlaybackCoordinator(
         cooldownAttempt = 0
         terminalFailure = false
         recoveryGeneration++
-        // The list is played exactly as the catalogue ordered it — which is also exactly the order the
-        // source picker shows. Playback history used to reorder candidates here, and it earned its
-        // removal: it scored a source that only ever showed a frozen test card as the best candidate
-        // and put it first, so the user met a dead source on every open. Quality judgement belongs to
-        // the user and to whoever publishes the list, not to a score this app guesses from its own
-        // imperfect observations.
+        // The repository orders automatic candidates. A manual pick contains just that line.
         activeRequests = route.requests.toList()
         activeSourceIndex = 0
         paused = false
@@ -249,14 +254,15 @@ class PlaybackCoordinator(
     }
 
     fun pause() {
-        if (activeRouteSession == null) return
+        if (activeRouteSession == null || paused) return
         paused = true
+        pausedAtMs = elapsedRealtimeMs()
         recoveryGeneration++
         bufferingGeneration++
         frameProgressGeneration++
         stablePlaybackGeneration++
         sourceGeneration++
-        healthPolicy.pause(elapsedRealtimeMs())
+        healthPolicy.pause(pausedAtMs)
         greyScreen.reset()
         scheduler.cancelAll()
         engine?.pause()
@@ -264,11 +270,12 @@ class PlaybackCoordinator(
     }
 
     fun resume() {
-        if (activeRouteSession == null) return
+        if (activeRouteSession == null || !paused) return
         paused = false
         // A resume starts a new source epoch: intervals opened before it can never be extended.
         sourceGeneration++
         lastPictureProgressAtMs = elapsedRealtimeMs()
+        if (!renderedFirstFrame) sourceStartedAtMs += lastPictureProgressAtMs - pausedAtMs
         healthPolicy.resume(lastPictureProgressAtMs, sourceGeneration)
         greyScreen.reset()
         if (terminalFailure) return
@@ -392,8 +399,6 @@ class PlaybackCoordinator(
                 if (renderedFirstFrame) {
                     stablePlaybackGeneration++
                     scheduleStallFallbackIfNeeded()
-                } else {
-                    scheduleFirstFrameFallback()
                 }
             }
             is PlaybackEvent.Ready -> {
@@ -409,6 +414,7 @@ class PlaybackCoordinator(
             is PlaybackEvent.FirstFrame -> {
                 val channelId = activeChannelId ?: return
                 renderedFirstFrame = true
+                awaitingLiveRecoveryFrame = false
                 lastPictureProgressAtMs = elapsedRealtimeMs()
                 pendingRecoveryOnResume = false
                 bufferingGeneration++
@@ -448,7 +454,6 @@ class PlaybackCoordinator(
                         is PlaybackTechnicalUpdate.VideoDecoderSelected -> OpeningStage.PREPARING
                         is PlaybackTechnicalUpdate.TracksDetected -> if (update.tracks.isNotEmpty()) OpeningStage.PREPARING else openingStage
                         is PlaybackTechnicalUpdate.KernelSelected -> if (update.reason in setOf(KernelSelectionReason.DEFAULT, KernelSelectionReason.LEARNED_PREFERENCE)) openingStage else OpeningStage.TRYING_ALTERNATIVE
-                        is PlaybackTechnicalUpdate.StreamDeliverySelected -> if (update.strategy != StreamDeliveryStrategy.DIRECT) OpeningStage.PREPARING else openingStage
                         else -> openingStage
                     }
                     if (next != openingStage) {
@@ -473,21 +478,30 @@ class PlaybackCoordinator(
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
         emitFact(diagnosticReasonForError(errorCode, kind), errorCode = errorCode, errorKind = kind)
+        if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW &&
+            (!awaitingLiveRecoveryFrame || !hasBackupSource) && reserveRecoveryAttempt()
+        ) {
+            // A second window miss before a recovered picture is evidence to try the backup.
+            sourceGeneration++
+            beginSourceHealth()
+            awaitingLiveRecoveryFrame = true
+            onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
+            scheduleFirstFrameFallback()
+            engine?.recoverToLive(activeSessionId)
+            return
+        }
+        if (errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE && switchAfterFailure(kind)) return
         if (engine?.tryAlternative(activeSessionId, kind, errorCode) == true) {
             pendingRecoveryOnResume = false
+            sourceGeneration++
+            beginSourceHealth()
             onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
             scheduleFirstFrameFallback()
             return
         }
         if (switchAfterFailure(kind)) return
-        if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW && reserveRecoveryAttempt()) {
-            onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
-            engine?.recoverToLive(activeSessionId)
-            scheduleFirstFrameFallback()
-            return
-        }
         if (kind == PlaybackErrorKind.AUTHORIZATION || kind == PlaybackErrorKind.UNSUPPORTED_FORMAT) {
-            activeRequest()?.let { onSourceAttemptFailed(it, kind) }
+            recordAttemptFailure(kind)
             terminalFailure = true
             pendingRecoveryOnResume = false
             engine?.stop()
@@ -497,17 +511,21 @@ class PlaybackCoordinator(
         scheduleReopenOrFail(kind)
     }
 
+    private fun recordAttemptFailure(kind: PlaybackErrorKind) {
+        if (kind == PlaybackErrorKind.OFFLINE || !isNetworkAvailable()) return
+        activeRequest()?.let { onSourceAttemptFailed(it, kind) }
+    }
+
     private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
-        if (activeSourceIndex >= activeRequests.lastIndex) return false
-        activeRequest()?.let {
-            onNativeSourceFailed(it, failureKind)
-            onSourceAttemptFailed(it, failureKind)
-        }
+        if (!hasBackupSource) return false
+        activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
+        recordAttemptFailure(failureKind)
         switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
         return true
     }
 
     private fun beginSourceHealth() {
+        awaitingLiveRecoveryFrame = false
         sourceStartedAtMs = elapsedRealtimeMs()
         healthPolicy.beginSource(activeSessionId, sourceGeneration, sourceStartedAtMs)
         greyScreen.reset()
@@ -533,7 +551,10 @@ class PlaybackCoordinator(
         onStateChanged(PlaybackUiState.Loading(request.channelId, openingStage))
         if (reason != PlaybackDiagnosticReason.SOURCE_START) onActiveSourceChanged(request)
         emitFact(reason)
-        ensureEngine().play(activeSessionId, request)
+        val player = ensureEngine()
+        player.setHasBackupSource(hasBackupSource)
+        scheduleFirstFrameFallback()
+        player.play(activeSessionId, request)
     }
 
     /**
@@ -679,7 +700,7 @@ class PlaybackCoordinator(
         // Invalidate the event which closed the previous buffering interval, including on cooldown.
         val generation = ++sourceGeneration
         if (!reserveRecoveryAttempt()) {
-            activeRequest()?.let { onSourceAttemptFailed(it, kind) }
+            recordAttemptFailure(kind)
             pendingRecoveryOnResume = false
             val delay = (30_000L * (1L shl cooldownAttempt.coerceAtMost(4))).coerceAtMost(300_000L)
             cooldownAttempt++
@@ -707,8 +728,8 @@ class PlaybackCoordinator(
         beginSourceHealth()
         openingStage = OpeningStage.CONNECTING
         onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
-        engine?.reopen(activeSessionId)
         scheduleFirstFrameFallback()
+        engine?.reopen(activeSessionId)
     }
 
     private fun scheduleCooldown() {
@@ -724,7 +745,6 @@ class PlaybackCoordinator(
                 sourceGeneration++
                 clearRecoveryBudget()
                 startActiveSource(PlaybackDiagnosticReason.COOLDOWN_RETRY)
-                scheduleFirstFrameFallback()
             }
         }
     }
@@ -741,18 +761,19 @@ class PlaybackCoordinator(
         }
     }
 
+    // Arm on candidate start, not on Loading. A lineup change may change the limit, never the start.
     private fun scheduleFirstFrameFallback() {
-        if (renderedFirstFrame || paused) return
+        if (renderedFirstFrame || paused || terminalFailure || pendingRecoveryOnResume || cooldownDueMs != null) return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
-        scheduler.schedule(FIRST_FRAME_BEFORE_SOURCE_SWITCH_MS) {
-            if (
-                !paused &&
-                !renderedFirstFrame &&
-                activeSessionId == observedSession &&
+        val timeoutMs = if (hasBackupSource) FIRST_FRAME_WITH_BACKUP_MS else LAST_SOURCE_FIRST_FRAME_MS
+        val deadlineMs = sourceStartedAtMs + timeoutMs
+        // While awaiting the first frame this is the only active watchdog.
+        scheduler.cancelAll()
+        scheduler.schedule((deadlineMs - elapsedRealtimeMs()).coerceAtLeast(0L)) {
+            if (!paused && !renderedFirstFrame && activeSessionId == observedSession &&
                 bufferingGeneration == observedGeneration
             ) {
-                emitFact(PlaybackDiagnosticReason.FIRST_FRAME_TIMEOUT)
                 handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, FIRST_FRAME_TIMEOUT_ERROR_CODE)
             }
         }
@@ -839,8 +860,8 @@ class PlaybackCoordinator(
         // （直播在同一 live edge 续上），超过这个耐心上限才换候选源。旧值 5s 会让普通网络
         // 抖动把用户甩到另一条线的时间点上。
         const val STALL_BEFORE_SOURCE_SWITCH_MS = 25_000L
-        // 坏源(握手成功但不吐数据)必须快速下台；15s 足够覆盖预检回退+直连起播。
-        const val FIRST_FRAME_BEFORE_SOURCE_SWITCH_MS = 15_000L
+        const val FIRST_FRAME_WITH_BACKUP_MS = 5_500L
+        const val LAST_SOURCE_FIRST_FRAME_MS = 15_000L
         const val FRAME_PROGRESS_TIMEOUT_MS = 6_000L
         /** 画面持续不推进到这个时长才动手自愈；更短的静止可能只是字幕版/静止图。 */
         const val PICTURE_FREEZE_ACTION_MS = 15_000L

@@ -63,8 +63,8 @@ class ReviewInstrumentation : Instrumentation() {
                 return
             }
             if (pauseOnly) {
-                delayedPreflightPreservesPause()
-                result.putString("stream", "PASS delayed preflight preserves pause and explicit resume\n")
+                directHlsPreservesPause()
+                result.putString("stream", "PASS direct HLS preserves pause and explicit resume\n")
                 finish(Activity.RESULT_OK, result)
                 return
             }
@@ -189,38 +189,42 @@ class ReviewInstrumentation : Instrumentation() {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun delayedPreflightPreservesPause() {
+    private fun directHlsPreservesPause() {
         fixture("/control/reset")
         val prepared = CountDownLatch(1)
+        val deliveries = mutableListOf<StreamDeliveryStrategy>()
+        var opens = 0
         lateinit var engine: Media3PlaybackEngine
         runOnMainSync {
             engine = Media3PlaybackEngine(targetContext, PlayerView(targetContext))
             engine.setEventListener { event ->
                 val update = (event as? PlaybackEvent.Technical)?.update
-                if (update is PlaybackTechnicalUpdate.StreamDeliverySelected &&
-                    update.strategy == StreamDeliveryStrategy.HLS_CACHED_PLAYLIST
-                ) prepared.countDown()
+                if (update is PlaybackTechnicalUpdate.StreamDeliverySelected) deliveries += update.strategy
+                if (update is PlaybackTechnicalUpdate.RuntimeGeneration) opens++
+                if (event is PlaybackEvent.Ready) prepared.countDown()
             }
             engine.play(123L, PlaybackRequest("synthetic-pause", "http://10.0.2.2:18420/slow/live.m3u8"))
             engine.pause()
         }
         try {
             fixture("/control/release")
-            check(prepared.await(30, TimeUnit.SECONDS)) { "Preflight did not complete" }
-            // Delivery event precedes prepare in the same main-loop callback; this read runs after it.
+            check(prepared.await(30, TimeUnit.SECONDS)) { "Direct HLS did not become ready" }
             var paused = false
             var pausedAfterReopen = false
             var resumed = false
             runOnMainSync {
                 val field = Media3PlaybackEngine::class.java.getDeclaredField("player").apply { isAccessible = true }
                 val player = field.get(engine) as Player
+                check(deliveries == listOf(StreamDeliveryStrategy.DIRECT) && opens == 1)
                 paused = !player.playWhenReady
                 engine.reopen(123L)
                 pausedAfterReopen = !player.playWhenReady
                 engine.resume()
                 resumed = player.playWhenReady
+                engine.stopForSelectionChange()
+                check(!player.playWhenReady && player.mediaItemCount == 1)
             }
-            check(paused) { "Delayed preflight resumed a paused player" }
+            check(paused) { "Direct HLS resumed a paused player" }
             check(pausedAfterReopen) { "Reopen lost the paused intention" }
             check(resumed) { "Explicit resume did not restore play intent" }
         } finally {

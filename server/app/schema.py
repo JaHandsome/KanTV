@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 迁移 DDL 与迁移钩子（schema v1..v12 的唯一事实来源）。
+"""sqlite 迁移 DDL 与迁移钩子（schema v1..v13 的唯一事实来源）。
 
 url_key 计算统一调用 app.urlkey。
 """
@@ -10,7 +10,7 @@ from app.logutil import get_logger
 
 log = get_logger('schema')
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # v2（P1）：失败候选退避截止时间 + status/channel_key 复合索引（探活查询走索引）
 DDL_V2 = [
@@ -279,6 +279,13 @@ DDL_V12 = [
     'CREATE INDEX IF NOT EXISTS idx_events_ts ON health_events(ts)',
     'DROP INDEX IF EXISTS idx_sources_url_key',
 ]
+
+
+def _apply_ddl_v13(conn):
+    # 仅补充采样证据。旧行 NULL 表示未知，沿用已有验证状态和在役线路。
+    for name in ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
+        if not _column_exists(conn, 'sources', name):
+            conn.execute(f'ALTER TABLE sources ADD COLUMN {name} INTEGER')
 
 
 # v9（枢纽：回流「画面冻结」字段组，HUB_CONTRACT_CHANGELOG 2026-09-18「两端冻结」）：

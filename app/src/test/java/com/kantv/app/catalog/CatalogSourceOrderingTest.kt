@@ -17,14 +17,14 @@ class CatalogSourceOrderingTest {
     )
 
     @Test
-    fun hubQualityThenScorePrecedeCustomSources() {
+    fun serverScoreOrderPrecedesQualityAndDuplicateStoredUrisAreExcluded() {
         val highScore = request("http://a/one", SourceQuality.parse("1080p"))
         val lowScore = request("http://a/two", SourceQuality.parse("1080p"))
         val uhd = request("http://a/three", SourceQuality.parse("4k"))
         val custom = listOf(request("http://b/one"), request("http://b/two"))
         val hub = listOf(highScore, lowScore, uhd)
         val stored = listOf(request(uhd.uri)) + custom
-        assertEquals(listOf(uhd, highScore, lowScore) + custom, combinePlaybackRequests(hub, stored))
+        assertEquals(hub + custom, combinePlaybackRequests(hub, stored))
     }
 
     @Test fun catalogKeepsHubBadgesAndSourceKindsThroughNativeOrdering() {

@@ -252,11 +252,11 @@ class TestMedia3RouteExclusion(unittest.TestCase):
         self.assertNotIn('C', {c['key'] for c in obj['channels']})
         self.assertNotIn('http://x/c-only.flv', self._media3_urls())
 
-    def test_direct_m3u收集行为不变(self):
-        """工具路由过滤只作用于 live.media3.json；live.m3u 的 direct 收集不动。"""
+    def test_direct_m3u_rejects_flv_in_lineups_and_fallback(self):
         m3u = self._read('live.m3u')
-        # A 的 direct 明文 FLV 仍是 live.m3u 内容（旧行为保留：不因 media3 路由过滤移除）
-        self.assertIn('http://x/a.flv', m3u)
+        self.assertNotIn('.flv', m3u)
+        self.assertIn('http://x/a-ok.m3u8', m3u)
+        self.assertIn('http://x/b-ok.m3u8', m3u)
         # 非 direct 的 DRM 源仍被 live.m3u 物理隔离（与改动前一致）
         self.assertNotIn('http://x/a-wn.mpd', m3u)
         self.assertNotIn('http://x/a-sample.m3u8', m3u)

@@ -198,6 +198,37 @@ class TestSchemaV3Migration(unittest.TestCase):
         self.assertIn('need-key', NON_DELIVERABLE_PROFILES)
         self.assertIn('unsupported-drm', NON_DELIVERABLE_PROFILES)
 
+    def test_v12_to_v13_keeps_published_routes_and_resumes_partial_migration(self):
+        from unittest.mock import patch
+        from app import schema
+        from app.delivery import migration_waiting
+
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        with patch.object(schema, 'SCHEMA_VERSION', 12):
+            db.migrate()
+        sid = insert_source(db, 'http://a/live.m3u8', status='active', av='video')
+        db.execute("UPDATE sources SET quality_tier='qualified', media_verified_at=?, base_score=570", (utcnow(),))
+        db.execute("INSERT INTO lineups VALUES ('CCTV1', ?, 0, ?)", (sid, utcnow()))
+        before = db.query_one('SELECT * FROM sources')
+        db.execute('ALTER TABLE sources ADD COLUMN interlaced INTEGER')
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '13')
+        names = ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps')
+        columns = {r['name']: (r['type'], r['notnull'], r['dflt_value'])
+                   for r in db.query('PRAGMA table_info(sources)')}
+        for name in names:
+            self.assertEqual(columns[name], ('INTEGER', 0, None))
+        self.assertEqual(db.query_one('SELECT * FROM sources'), {**before, **dict.fromkeys(names)})
+        self.assertFalse(migration_waiting(db, ['CCTV1']))
+        self.assertEqual(db.query_one('SELECT source_id FROM lineups')['source_id'], sid)
+        db.execute('UPDATE sources SET startup_ms=321, interlaced=0')
+        db.set_meta('schema_version', 12)
+        db.migrate()
+        db.migrate()
+        self.assertEqual(db.query_one('SELECT startup_ms, interlaced FROM sources'),
+                         dict(startup_ms=321, interlaced=0))
+
     def test_v11_to_v12_migration_indexes_and_idempotence(self):
         """B3：v11 -> v12 幂等迁移，补齐 5 张时间索引并清理冗余 idx_sources_url_key。"""
         from unittest.mock import patch
@@ -214,8 +245,9 @@ class TestSchemaV3Migration(unittest.TestCase):
         db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
                    (sid, utcnow()))
 
-        db.migrate()
-        db.migrate()   # 幂等重跑
+        with patch.object(schema, 'SCHEMA_VERSION', 12):
+            db.migrate()
+            db.migrate()   # 幂等重跑
         self.assertEqual(db.get_meta('schema_version'), '12')
         after_idx = {r['name'] for r in db.query(
             "SELECT name FROM sqlite_master WHERE type='index'")}

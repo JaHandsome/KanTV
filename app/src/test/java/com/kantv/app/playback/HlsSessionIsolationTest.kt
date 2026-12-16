@@ -39,7 +39,7 @@ class HlsSessionIsolationTest {
             }
             assertFalse(startup.isAlive)
             assertEquals(HlsPrefetchProxy.StartResult.Fallback(HlsPrefetchProxy.Reason.NETWORK), result.get())
-            assertEquals(PrefetchStartupPolicy.StartupOutcome.CANCELLED, proxy.status().startupOutcome)
+            assertEquals(PrefetchOutcome.CANCELLED, proxy.status().startupOutcome)
             assertFalse(proxy.canReuse(emptyMap()))
         }
     }

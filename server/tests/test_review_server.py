@@ -239,6 +239,8 @@ class TestMediaSnapshot(unittest.TestCase):
         return self.db.query_one('SELECT * FROM sources')
 
     def test_same_url_metadata_change_invalidates_old_proof_and_lineup(self):
+        self.db.execute('UPDATE sources SET startup_ms=100, interlaced=0, first_idr_ms=50, '
+                        'av_pts_skew_ms=-10, audio_pts_jumps=4')
         self.db.set_meta(f'slow_retry:{self.sid}', 'exhausted')
         changed = dict(self.entry, drm='widevine', kid='new-kid', drm_key=None,
                        encryption='cbcs', keyformat='new-format', caps_required='{"widevine":true}')
@@ -248,6 +250,8 @@ class TestMediaSnapshot(unittest.TestCase):
             self.assertEqual(row[field], changed[field])
         self.assertEqual(row['status'], 'candidate')
         self.assertIsNone(row['av'])
+        for name in ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
+            self.assertIsNone(row[name], name)
         self.assertIsNone(row['last_verified'])
         self.assertIsNone(self.db.get_meta(f'slow_retry:{self.sid}'))
         self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
@@ -359,10 +363,9 @@ class TestThroughputEvidence(unittest.TestCase):
                 self.calls.append(url)
                 if len(self.calls) == 1:
                     return 200, b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8', '', 'https://synthetic.invalid/redirected/master.m3u8'
+                if kwargs.get('require_complete'):
+                    return 200, b'segment', '', 'https://edge.invalid/media.ts'
                 return 200, b'#EXTM3U\n#EXTINF:4,\nsegment.ts', '', 'https://cdn.invalid/session/media.m3u8'
-            def fetch_complete(self, url, **kwargs):
-                self.calls.append(url)
-                return 200, b'segment', ''
         net = Net()
         result = HealthMonitor(config(), None, net).probe_throughput({'container': 'hls', 'url': 'https://synthetic.invalid/initial'})
         self.assertEqual(result[0], 1)
@@ -374,12 +377,11 @@ class TestThroughputEvidence(unittest.TestCase):
             ua = 'synthetic'
 
             def fetch_ex(self, url, **kwargs):
+                if kwargs.get('require_complete'):
+                    wall[0] += 30.0
+                    mono[0] += 0.5
+                    return 200, b'segment-bytes', '', url
                 return 200, b'#EXTM3U\n#EXTINF:4.0,\nseg.ts', '', url
-
-            def fetch_complete(self, url, **kwargs):
-                wall[0] += 30.0
-                mono[0] += 0.5
-                return 200, b'segment-bytes', ''
 
         wall = [1_000_000.0]
         mono = [10_000.0]

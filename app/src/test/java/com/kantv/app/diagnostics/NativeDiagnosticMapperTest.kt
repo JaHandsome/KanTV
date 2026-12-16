@@ -310,7 +310,7 @@ class NativeDiagnosticMapperTest {
             prefetchCapMs = 12_000L,
             prefetchSegmentCount = 5,
             prefetchTargetDurationMs = 2_000L,
-            prefetchOutcome = com.kantv.app.playback.PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP,
+            prefetchOutcome = com.kantv.app.playback.PrefetchOutcome.VERIFIED_BOOTSTRAP,
         )
 
         val values = NativeDiagnosticMapper.fromSnapshot(snapshot)

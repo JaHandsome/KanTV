@@ -1,5 +1,10 @@
 package com.kantv.app.playback
 
+import androidx.media3.common.C
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -8,32 +13,44 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.InvocationTargetException
+import java.io.File
+import java.io.IOException
+import java.lang.reflect.Proxy
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class Media3ReplacementTest {
     private class Prepared(val generation: Long) : RuntimeException()
 
     @Test
-    fun directPrefetchAndExtractorRetryHaveDistinctOwners() {
+    fun everyExplicitHlsOpenIsDirectAndHasADistinctOwner() {
         val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
         val gate = RenderedFirstFrameSessionGate()
         gate.begin(7, 0)
         engine.field("activeSessionId").setLong(engine, 7)
         engine.field("firstFrameSessionGate").set(engine, gate)
         engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
-        // Intercept the actual prepare path at the runtime change, before Android constructs a player.
+        engine.field("loadErrorPolicy").set(engine, StartupLoadErrorPolicy())
+        val deliveries = mutableListOf<PlaybackTechnicalUpdate.StreamDeliverySelected>()
+        // Intercept the actual open at the runtime change, before Android constructs a player.
         engine.setEventListener { event ->
-            val runtime = (event as? PlaybackEvent.Technical)?.update as? PlaybackTechnicalUpdate.RuntimeGeneration
-            if (runtime != null) throw Prepared(runtime.generation)
+            when (val update = (event as? PlaybackEvent.Technical)?.update) {
+                is PlaybackTechnicalUpdate.StreamDeliverySelected -> deliveries += update
+                is PlaybackTechnicalUpdate.RuntimeGeneration -> throw Prepared(update.generation)
+                else -> Unit
+            }
         }
-        val prepare = engine.javaClass.getDeclaredMethod("prepare", PlaybackRequest::class.java, Boolean::class.javaPrimitiveType)
-        prepare.isAccessible = true
-        val direct = PlaybackRequest("one", "https://example.invalid/live")
-        val cached = cachedHlsPlaybackRequest(direct, "http://127.0.0.1:1234/test/playlist.m3u8")
+        val direct = PlaybackRequest("one", "https://example.invalid/live.m3u8?version=1")
+        val expected = PlaybackTechnicalUpdate.StreamDeliverySelected(
+            StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT,
+        )
         var previous = 0L
-        for (request in listOf(direct, cached, direct)) {
-            val thrown = assertThrows(InvocationTargetException::class.java) { prepare.invoke(engine, request, true) }
-            val generation = (thrown.cause as Prepared).generation
+        for (request in listOf(direct, direct.copy(uri = "https://example.invalid/live", mimeType = "application/x-mpegURL"))) {
+            assertTrue(request.isHls())
+            engine.field("activeRequest").set(engine, request)
+            val generation = assertThrows(Prepared::class.java) { engine.reopen(7) }.generation
+            assertEquals(expected, deliveries.single())
+            deliveries.clear()
+            assertSame(request, engine.field("activeRequest").get(engine))
             assertTrue(generation > previous)
             assertNull(gate.sessionFor("current"))
             gate.recordTimelinePeriod("stale", "7:$previous", generation)
@@ -46,17 +63,71 @@ class Media3ReplacementTest {
     }
 
     @Test
-    fun unsupportedCodecOnOneChannelDoesNotDisableItsEntireHost() {
+    fun oneDirectPrepareNoProxyAndStandardAudioOutputAreWiredIntoThePlayer() {
+        val source = File("src/main/java/com/kantv/app/playback/Media3PlaybackEngine.kt").readText()
+        val open = source.substringAfter("private fun open(").substringBefore("private fun clearKeySessionManager")
+        assertEquals(1, open.split("player.prepare()").size - 1)
+        assertTrue(open.contains("HlsMediaSource.Factory(dataSourceFactory)"))
+        assertTrue(open.contains(".setUri(request.uri)"))
+        assertEquals(3, source.split(".setLoadErrorHandlingPolicy(loadErrorPolicy)").size - 1)
+        assertFalse(source.contains("HlsPrefetchProxy"))
+        assertFalse(source.contains("cachedHlsPlaybackRequest"))
+        assertTrue(source.contains("AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED"))
+        assertFalse(source.contains("AUDIO_OFFLOAD_MODE_ENABLED"))
+        assertTrue(source.contains("AudioOnlyExtensionRenderersFactory("))
+        assertTrue(source.contains("EXTENSION_RENDERER_MODE_ON"))
+        val profile = BufferProfile.UPSTREAM_BASELINE
+        assertEquals(25_000, profile.minBufferMs)
+        assertEquals(45_000, profile.maxBufferMs)
+        assertEquals(1_000, profile.playbackBufferMs)
+        assertEquals(3_000, profile.rebufferMs)
+    }
+
+    @Test
+    fun seekToLiveKeepsTheItemAndSelectionChangeSilencesItWithoutStopping() {
         val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
-        val remembered = hashMapOf<String, HlsPrefetchProxy.Reason>()
-        engine.field("prefetchUnsupportedHosts").set(engine, remembered)
-        val remember = engine.javaClass.getDeclaredMethod(
-            "rememberPrefetchUnsupported", String::class.java, HlsPrefetchProxy.Reason::class.java,
-        ).apply { isAccessible = true }
-        remember.invoke(engine, "example.invalid", HlsPrefetchProxy.Reason.UNSUPPORTED_CODEC)
-        assertTrue(remembered.isEmpty())
-        remember.invoke(engine, "example.invalid", HlsPrefetchProxy.Reason.MASTER_PLAYLIST)
-        assertEquals(HlsPrefetchProxy.Reason.MASTER_PLAYLIST, remembered["example.invalid"])
+        val calls = mutableListOf<String>()
+        val player = Proxy.newProxyInstance(
+            javaClass.classLoader, arrayOf(ExoPlayer::class.java),
+        ) { _, method, args ->
+            calls += method.name + args.orEmpty().joinToString()
+            null
+        }
+        engine.field("player").set(engine, player)
+        engine.field("activeSessionId").setLong(engine, 7)
+        engine.field("playbackRequested").setBoolean(engine, true)
+        engine.recoverToLive(6)
+        assertTrue(calls.isEmpty())
+        engine.recoverToLive(7)
+        assertEquals(listOf("seekToDefaultPosition", "prepare", "setPlayWhenReadytrue"), calls)
+        calls.clear()
+        engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
+        engine.field("firstFrameSessionGate").set(engine, RenderedFirstFrameSessionGate())
+        engine.field("loadErrorPolicy").set(engine, StartupLoadErrorPolicy())
+        engine.stopForSelectionChange()
+        assertEquals(listOf("setPlayWhenReadyfalse"), calls.filterNot { it == "getCurrentMediaItem" })
+        assertEquals(0L, engine.field("activeSessionId").getLong(engine))
+    }
+
+    @Test
+    fun retriesFailFastOnlyBeforeFirstFrameWithAnotherCandidate() {
+        val policy = StartupLoadErrorPolicy()
+        val failure = LoadErrorHandlingPolicy.LoadErrorInfo(
+            withoutAndroidConstructor(LoadEventInfo::class.java),
+            withoutAndroidConstructor(MediaLoadData::class.java),
+            IOException("network"), 2,
+        )
+        for (hasBackup in listOf(true, false)) {
+            policy.hasBackupSource = hasBackup
+            for (rendered in listOf(false, true)) {
+                policy.renderedFirstFrame = rendered
+                val fast = hasBackup && !rendered
+                for (type in listOf(C.DATA_TYPE_MANIFEST, C.DATA_TYPE_MEDIA, C.DATA_TYPE_MEDIA_PROGRESSIVE_LIVE)) {
+                    assertEquals(if (fast) 0 else 3, policy.getMinimumLoadableRetryCount(type))
+                }
+                assertEquals(if (fast) C.TIME_UNSET else 1_000L, policy.getRetryDelayMsFor(failure))
+            }
+        }
     }
 
     @Test
@@ -80,6 +151,9 @@ class Media3ReplacementTest {
         val first = mapOf("X-Test" to "0")
         val factory = cache.forHeaders(first)
         assertSame(factory, cache.forHeaders(first))
+        assertEquals(3_500, factory.field("connectTimeoutMs").getInt(factory))
+        assertEquals(5_000, factory.field("readTimeoutMs").getInt(factory))
+        assertTrue(factory.field("allowCrossProtocolRedirects").getBoolean(factory))
         repeat(8) { cache.forHeaders(mapOf("X-Test" to (it + 1).toString())) }
         val replacement = cache.forHeaders(first)
         assertNotSame(factory, replacement)

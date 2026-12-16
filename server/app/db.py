@@ -161,6 +161,8 @@ class Database(object):
                     schema._apply_ddl_v10(self.conn)  # 同上：逐列守卫 + base_score 回填
                 elif version == 11:
                     schema._apply_ddl_v11(self.conn)
+                elif version == 13:
+                    schema._apply_ddl_v13(self.conn)
                 post = schema._MIGRATION_POST.get(version)
                 if post:
                     post(self.conn, settings)     # 版本后置钩子（v5 回填 + 碰撞消解）

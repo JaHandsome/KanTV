@@ -800,8 +800,8 @@ class TestMigrationV7(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn('idx_pr_channel_url_key', idx)
         self.assertIn('idx_pr_reported_at', idx)
-        # sources 结构不受 v7 影响；v10 追加 base_score（吞吐评分基线），v11 新增 13 列后共 41 列
-        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 41)
+        # sources 结构不受 v7 影响；v10 追加 base_score（吞吐评分基线），v11 加 13 列、v13 加 5 列后共 46 列
+        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 46)
         idx = {r['name'] for r in db.query(
             "SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn('uq_sources_url_key', idx)
@@ -1389,8 +1389,8 @@ class TestMigrationV8(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn('idx_notices_reported_at', idx)
         self.assertIn('idx_notices_code', idx)
-        # sources 结构不受 v8/v9 影响；v10 追加 base_score，v11 新增 13 列后共 41 列
-        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 41)
+        # sources 结构不受 v8/v9 影响；v10 追加 base_score，v11 加 13 列、v13 加 5 列后共 46 列
+        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 46)
         # v7 的表仍在（19 列 + v9 的 7 列 = 26）
         self.assertEqual(len(db.query('PRAGMA table_info(playback_reports)')), 26)
         db.close()

@@ -15,21 +15,68 @@ class LocalRouteHealthStoreTest {
     private val b = a.copy(uri = "https://media.invalid/b")
     private val c = a.copy(uri = "https://media.invalid/c")
 
-    @Test fun hubOrderAndStorageAreIndependentOfLocalHistoryEvenForSameUri() {
-        val hub1 = a.copy(routeSourceKind = RouteSourceKind.HUB)
-        val hub2 = b.copy(routeSourceKind = RouteSourceKind.HUB)
+    private val hub1 = a.copy(routeSourceKind = RouteSourceKind.HUB, hubUrlKey = "1".repeat(40))
+    private val hub2 = b.copy(routeSourceKind = RouteSourceKind.HUB, hubUrlKey = "2".repeat(40))
+
+    @Test fun hubFailureSurvivesSignedUrlRotationButExpiresAtFifteenMinutes() {
         store.recordFailure(hub1)
+        val rotated = hub1.copy(uri = "https://media.invalid/renewed", requestHeaders = emptyMap())
+        val original = listOf(rotated, hub2)
+        val reopened = LocalRouteHealthStore(prefs) { now }
+        now += 15 * 60_000L - 1
+        assertEquals(original.reversed(), reopened.order(original))
+        val otherChannel = original.map { it.copy(channelId = "other") }
+        assertEquals(otherChannel, reopened.order(otherChannel))
+        assertEquals(listOf(hub2, hub1), reopened.order(listOf(hub2, hub1)))
+        val raw = prefs.all.toString()
+        assertFalse(raw.contains(hub1.hubUrlKey!!))
+        assertFalse(raw.contains("media.invalid"))
+        assertFalse(raw.contains("header-value"))
+        now++
+        assertEquals(original, reopened.order(original))
+    }
+
+    @Test fun hubStableOnlyClearsItsOwnCooldownAndPreservesLocalPreference() {
         store.recordStable(hub2)
         assertTrue(prefs.all.isEmpty())
         val original = listOf(a, hub1, b, hub2, c)
-        assertEquals(listOf(hub1, hub2, a, b, c), store.order(original))
         store.recordStable(b)
-        store.recordFailure(a)
-        assertEquals(listOf(hub1, hub2, b, c, a), store.order(original))
-        val before = prefs.all
-        store.recordStable(hub1)
+        store.recordFailure(hub1)
+        assertEquals(listOf(hub2, b, a, c, hub1), store.order(original))
         store.recordFailure(hub2)
-        assertEquals(before, prefs.all)
+        store.recordStable(hub2)
+        assertEquals(listOf(hub2, b, a, c, hub1), store.order(original))
+        store.recordStable(hub1)
+        store.recordStable(hub2)
+        assertEquals(listOf(hub1, hub2, b, a, c), store.order(original))
+        val state = JSONObject(prefs.getString("channel", null)!!)
+        assertEquals(SourcePlaybackProfileStore.fingerprint(b), state.getString("preferredFingerprint"))
+    }
+
+    @Test fun hubWithoutKeyUsesOriginalFingerprintAndNeverPromotes() {
+        val first = hub1.copy(hubUrlKey = null)
+        val second = hub2.copy(hubUrlKey = "")
+        store.recordFailure(first)
+        assertEquals(listOf(second, first), store.order(listOf(first, second)))
+        val changed = first.copy(requestHeaders = emptyMap())
+        assertEquals(listOf(changed, second), store.order(listOf(changed, second)))
+        store.recordStable(first)
+        store.recordStable(second)
+        assertEquals(listOf(first, second), store.order(listOf(first, second)))
+        assertFalse(JSONObject(prefs.getString("channel", null)!!).has("preferredFingerprint"))
+    }
+
+    @Test fun mixedCoolingLinesUseEarliestExpiryAndKeepTheOnlyCandidate() {
+        store.recordFailure(a)
+        now++
+        store.recordFailure(hub2)
+        now++
+        store.recordFailure(hub1)
+        val routes = listOf(hub1, hub2, a)
+        assertEquals(listOf(hub2, hub1, a), store.order(routes))
+        assertEquals(listOf(hub1), store.order(listOf(hub1)))
+        now += 15 * 60_000L
+        assertEquals(routes, store.order(routes))
     }
 
     @Test fun coolingPreferredLineReturnsAfterThirtyMinutesAndStableClearsOnlyItsOwnFailure() {

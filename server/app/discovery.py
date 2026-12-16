@@ -948,6 +948,7 @@ class SourceDiscovery(object):
                 "UPDATE sources SET status='candidate', dead_since=NULL, "
                 'dead_backoff_until=NULL, backoff_until=NULL, fail_streak=0, ok_streak=0, '
                 'last_verified=NULL, media_verified_at=NULL, '
+                'startup_ms=NULL, interlaced=NULL, first_idr_ms=NULL, av_pts_skew_ms=NULL, audio_pts_jumps=NULL, '
                 "verdict_reason=CASE WHEN verdict_reason='expired' THEN NULL ELSE verdict_reason END "
                 'WHERE id=?', [(sid,) for sid in to_unfreeze_reverify])
             conn.executemany(
@@ -962,6 +963,7 @@ class SourceDiscovery(object):
                 "THEN verdict_reason END, "
                 "media_verified_at=NULL,quality_tier=NULL,quality_label=NULL,width=NULL,height=NULL,"
                 "fps=NULL,bitrate_kbps=NULL,video_codec=NULL,audio_codec=NULL,has_audio=NULL,"
+                "startup_ms=NULL,interlaced=NULL,first_idr_ms=NULL,av_pts_skew_ms=NULL,audio_pts_jumps=NULL,"
                 "ttfb_ms=NULL,backoff_until=NULL,dead_backoff_until=NULL WHERE id=?",
                 [(sid,) for sid in to_invalidate])
             conn.executemany('DELETE FROM lineups WHERE source_id=?',

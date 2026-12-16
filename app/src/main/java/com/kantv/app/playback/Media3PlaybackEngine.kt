@@ -3,7 +3,6 @@ package com.kantv.app.playback
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.os.Handler
@@ -13,7 +12,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -39,10 +37,11 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import com.kantv.app.BuildConfig
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
@@ -50,27 +49,16 @@ class Media3PlaybackEngine(
     context: Context,
     private val playerView: PlayerView,
     bufferProfile: BufferProfile = BufferProfile.UPSTREAM_BASELINE,
-    private val hlsPrefetchProxy: HlsPrefetchProxy = HlsPrefetchProxy(),
-    @Suppress("UNUSED_PARAMETER") debugDirectHls: Boolean = false,
 ) : PlaybackEngine {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var listener: (PlaybackEvent) -> Unit = {}
     private var activeRequest: PlaybackRequest? = null
-    // Async preflight may replace a source after pause; only explicit play/resume grants playback.
+    // Reopen and live recovery must preserve an explicit pause.
     private var playbackRequested = false
     @Volatile private var activeSessionId: Long = 0L
     private var forceHlsForActiveSession = false
     @Volatile private var progress = MediaProgressSignals()
-    private var lastTsObservation: TransportStreamObservation? = null
-    private val prefetchExecutor = Executors.newSingleThreadExecutor()
-    /** 正在运行的预检会话:reopen 时复用,避免重跑预检、丢弃已下载分片。 */
-    @Volatile private var activePrefetchOriginalUri: String? = null
-    @Volatile private var activePrefetchLocalPlaylistUri: String? = null
-    /** 已被证明不适合代理的 host(确定性源形状原因);引擎生命周期内跳过其预检。 */
-    private val prefetchUnsupportedHosts = HashMap<String, HlsPrefetchProxy.Reason>()
-    // A proxy can outlive multiple MediaItems, including AdaptivePlaybackEngine's new internal ids.
-    @Volatile private var prefetchGeneration = 0L
     @Volatile private var openGeneration = 0L
     @Volatile private var released = false
     private var lastMediaLoadDurationMs = -1L
@@ -78,8 +66,7 @@ class Media3PlaybackEngine(
     private var lastLoadErrorCode = -1
     private val nativeLoadTracker = NativeMediaLoadTracker()
     private val firstFrameSessionGate = RenderedFirstFrameSessionGate()
-    /** Set on every rendered first frame; cleared by play/stop/stopForSelectionChange. */
-    @Volatile private var sessionRenderedFirstFrame = false
+    private val loadErrorPolicy = StartupLoadErrorPolicy()
     private val audioSinkDispatcher = if (BuildConfig.KANTV_DIAGNOSTICS) CoalescingAudioSinkDispatcher(
         isDispatchThread = { Looper.myLooper() == mainHandler.looper },
         postDelayed = { task, delayMs -> mainHandler.postDelayed(task, delayMs) },
@@ -96,10 +83,11 @@ class Media3PlaybackEngine(
      * 每个请求的 HTTP 工厂（含 Referer/UA 等请求头）。用委托工厂让 player 自己的
      * MediaSourceFactory 也能拿到逐请求的头，从而在 DRM 场景仍走 setMediaItem（provider 生效）。
      */
-    @Volatile private var requestHttpFactory: DataSource.Factory = DefaultHttpDataSource.Factory()
+    private val httpFactoryCache = RequestHttpFactoryCache()
+    @Volatile private var requestHttpFactory: DataSource.Factory = httpFactoryCache.forHeaders(emptyMap())
 
     private val delegatingHttpFactory = DataSource.Factory {
-        LoopbackDataSource.factory(requestHttpFactory).createDataSource()
+        requestHttpFactory.createDataSource()
     }
 
     private val hubDataSourceFactory: DataSource.Factory =
@@ -117,6 +105,7 @@ class Media3PlaybackEngine(
 
     private val hubMediaSourceFactory: DefaultMediaSourceFactory =
         DefaultMediaSourceFactory(hubDataSourceFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
             .setDrmSessionManagerProvider { activeDrmSessionManager ?: DrmSessionManager.DRM_UNSUPPORTED }
 
     private val player = ExoPlayer.Builder(appContext, hubMediaSourceFactory)
@@ -185,7 +174,7 @@ class Media3PlaybackEngine(
                     if (signals.advancePts(presentationTimeUs)) {
                         listener(PlaybackEvent.Technical(
                             observedSessionId,
-                            PlaybackTechnicalUpdate.VideoFrameAdvanced(presentationTimeUs, sessionRenderedFirstFrame),
+                            PlaybackTechnicalUpdate.VideoFrameAdvanced(presentationTimeUs, loadErrorPolicy.renderedFirstFrame),
                         ))
                     }
                     debugLog("video_progress session=$observedSessionId ptsUs=$presentationTimeUs")
@@ -200,15 +189,6 @@ class Media3PlaybackEngine(
                             ),
                         ),
                     ))
-                    hlsPrefetchProxy.latestTsObservation()?.let { observation ->
-                        if (observation != lastTsObservation) {
-                            lastTsObservation = observation
-                            listener(PlaybackEvent.Technical(
-                                observedSessionId,
-                                PlaybackTechnicalUpdate.TransportStreamObserved(observation),
-                            ))
-                        }
-                    }
                 }
                 listener(PlaybackEvent.VideoProgress(observedSessionId, presentationTimeUs))
             }
@@ -268,7 +248,7 @@ class Media3PlaybackEngine(
                 renderTimeMs: Long,
             ) {
                 val sessionId = firstFrameSessionId(eventTime) ?: return
-                sessionRenderedFirstFrame = true
+                loadErrorPolicy.renderedFirstFrame = true
                 debugLog("first_frame session=$sessionId")
                 listener(PlaybackEvent.Technical(
                     sessionId,
@@ -496,9 +476,7 @@ class Media3PlaybackEngine(
                     debugLog("player_error_stale code=${error.errorCode}")
                     return
                 }
-                // No substitution here: during the next candidate's preflight the previous item has
-                // already been cleared, so `activeSessionId` would credit this error to the wrong
-                // candidate. Without an owner the error is dropped.
+                // Without a timeline owner we cannot safely assign this error to a candidate.
                 val sessionId = sessionIdFor(eventTime) ?: run {
                     debugLog("player_error_unowned code=${error.errorCode}")
                     return
@@ -515,14 +493,12 @@ class Media3PlaybackEngine(
                 if (
                     sessionId == activeSessionId &&
                     !forceHlsForActiveSession &&
-                    activeRequest?.mimeType == null &&
+                    activeRequest?.let { it.mimeType == null && !it.isHls() } == true &&
                     error.hasCause<UnrecognizedInputFormatException>()
                 ) {
                     forceHlsForActiveSession = true
                     debugLog("retry_original_hls session=$sessionId")
-                    abortPrefetch()
-                    prefetchExecutor.execute { hlsPrefetchProxy.stop() }
-                    activeRequest?.let { prepare(it, resetPosition = true) }
+                    activeRequest?.let(::open)
                     return
                 }
                 listener(PlaybackEvent.Error(sessionId, classify(error), error.errorCode))
@@ -534,6 +510,10 @@ class Media3PlaybackEngine(
         this.listener = listener
     }
 
+    override fun setHasBackupSource(available: Boolean) {
+        loadErrorPolicy.hasBackupSource = available
+    }
+
     override fun play(sessionId: Long, request: PlaybackRequest) {
         playbackRequested = true
         activeSessionId = sessionId
@@ -543,20 +523,16 @@ class Media3PlaybackEngine(
             .clearOverrides()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            // 音频 offload 把解码/播放下放到 DSP,长时间观看显著省电省 CPU;
-            // 不支持的设备会自动忽略该偏好。不开视频 tunneling:tunneling 模式下
-            // MediaCodecVideoRenderer 不再回调 frameMetadataListener,会弄瞎本应用的
-            // 帧推进/冻结检测。
+            // Keep audio on the standard playback path. Video tunneling stays off for frame progress.
             .setAudioOffloadPreferences(
                 TrackSelectionParameters.AudioOffloadPreferences.Builder()
                     .setAudioOffloadMode(
-                        TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED,
+                        TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED,
                     )
                     .build(),
             )
             .build()
         forceHlsForActiveSession = false
-        lastTsObservation = null
         open(request)
     }
 
@@ -633,11 +609,9 @@ class Media3PlaybackEngine(
         activeSessionId = 0L
         forceHlsForActiveSession = false
         activeDrmSessionManager = null
-        sessionRenderedFirstFrame = false
-        abortPrefetch()
-        prefetchExecutor.execute { hlsPrefetchProxy.stop() }
-        // 不调用 player.stop()/clearMediaItems():解码器与渲染链保持热备,下一次 play()
-        // 通过 setMediaSource/setMediaItem 直接复用。
+        loadErrorPolicy.renderedFirstFrame = false
+        // Silence the old channel during catalogue I/O without tearing down its renderer.
+        player.playWhenReady = false
     }
 
     override fun release() {
@@ -646,170 +620,38 @@ class Media3PlaybackEngine(
         audioSinkDispatcher?.close()
         released = true
         openGeneration++
-        abortPrefetch()
         clearHttpFactories()
         activeRequest = null
         activeDrmSessionManager = null
         playerView.player = null
         player.release()
-        prefetchExecutor.execute { hlsPrefetchProxy.close() }
-        prefetchExecutor.shutdown()
     }
 
-    private fun abortPrefetch() {
-        prefetchGeneration++
-        activePrefetchOriginalUri = null
-        activePrefetchLocalPlaylistUri = null
-        hlsPrefetchProxy.abortPendingSession()
+    private fun clearHttpFactories() {
+        httpFactoryCache.clear()
+        requestHttpFactory = httpFactoryCache.forHeaders(emptyMap())
     }
 
     private fun open(request: PlaybackRequest) {
         lastMediaLoadDurationMs = -1
         lastMediaLoadBytes = -1
         lastLoadErrorCode = -1
-        val observedSessionId = activeSessionId
-        // reopen 复用:同一源的预检会话仍在运行时直接使用其 localhost 播放单,
-        // 不重跑预检,已下载分片继续服务。
-        val runningLocalUri = activePrefetchLocalPlaylistUri
-        if (runningLocalUri != null && activePrefetchOriginalUri == request.uri &&
-            request.isOrdinaryHlsCandidate() && hlsPrefetchProxy.canReuse(request.requestHeaders)
-        ) {
-            reportDelivery(
-                observedSessionId,
-                StreamDeliveryStrategy.HLS_CACHED_PLAYLIST,
-                StreamDeliveryReason.PREFETCH_ENABLED,
-            )
-            prepare(cachedHlsPlaybackRequest(request, runningLocalUri), resetPosition = true)
-            return
-        }
-        abortPrefetch()
-        if (!request.isOrdinaryHlsCandidate()) {
-            prefetchExecutor.execute { hlsPrefetchProxy.stop() }
-            reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT)
-            reportPrefetchStartup(
-                observedSessionId,
-                HlsPrefetchProxy.PrefetchStatus(
-                    // The source is not an ordinary media playlist, so no preflight ran at all. This
-                    // is reported explicitly instead of leaving the outcome ambiguous.
-                    startupOutcome = PrefetchStartupPolicy.StartupOutcome.NOT_APPLICABLE,
-                    startupReason = null,
-                    startupWaitMs = -1L,
-                    startupCapMs = -1L,
-                    queued = -1,
-                    ready = -1,
-                    failed = -1,
-                    cancelled = -1,
-                    targetDurationMs = -1L,
-                    firstSegmentElapsedMs = null,
-                ),
-            )
-            prepare(request, resetPosition = true)
-            return
-        }
-        val host = runCatching { Uri.parse(request.uri).host }.getOrNull()
-        val remembered = host?.let(prefetchUnsupportedHosts::get)
-        if (remembered != null) {
-            // 该 host 的源形状已被证明不适合代理(主播放单/加密/字节范围等确定性原因),
-            // 跳过预检直接起播,省掉每次换台的一次探测往返。
-            prefetchExecutor.execute { hlsPrefetchProxy.stop() }
-            reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, remembered.toDeliveryReason())
-            prepare(request, resetPosition = true)
-            return
-        }
-        // 起播与预检并行:先直连 prepare 让画面尽快出现,预检在后台验证可解码起点;
-        // 验证通过后同会话内切到 localhost 缓存播放单,获得分片预取的抗抖动能力。
-        val observedPrefetch = prefetchGeneration
-        reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.PREFETCH_PENDING)
-        prepare(request, resetPosition = true)
-        prefetchExecutor.execute {
-            if (released || observedPrefetch != prefetchGeneration) return@execute
-            val result = hlsPrefetchProxy.start(request.uri, request.requestHeaders) {
-                released || observedPrefetch != prefetchGeneration
-            }
-            val status = hlsPrefetchProxy.status()
-            mainHandler.post {
-                if (
-                    released ||
-                    observedPrefetch != prefetchGeneration ||
-                    observedSessionId == 0L ||
-                    observedSessionId != activeSessionId
-                ) return@post
-                reportPrefetchStartup(observedSessionId, status)
-                when (result) {
-                    is HlsPrefetchProxy.StartResult.Started -> {
-                        debugLog("prefetch_started session=$observedSessionId")
-                        activePrefetchOriginalUri = request.uri
-                        activePrefetchLocalPlaylistUri = result.localPlaylistUri
-                        reportDelivery(
-                            observedSessionId,
-                            StreamDeliveryStrategy.HLS_CACHED_PLAYLIST,
-                            StreamDeliveryReason.PREFETCH_ENABLED,
-                        )
-                        prepare(
-                            cachedHlsPlaybackRequest(request, result.localPlaylistUri),
-                            resetPosition = true,
-                        )
-                    }
-                    is HlsPrefetchProxy.StartResult.Fallback -> {
-                        rememberPrefetchUnsupported(host, result.reason)
-                        // 直连播放已在进行;这里只更新投递方式报告,不再重复 prepare。
-                        reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, result.reason.toDeliveryReason())
-                    }
-                    is HlsPrefetchProxy.StartResult.Failed -> {
-                        reportDelivery(observedSessionId, StreamDeliveryStrategy.DIRECT, result.reason.toDeliveryReason())
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * 只记忆确定性的「源形状不适合代理」原因(主播放单/加密/字节范围等)。
-     * NETWORK / UNVERIFIED_BOOTSTRAP 是瞬时失败,不记忆,下次换台仍允许重试。
-     */
-    private fun rememberPrefetchUnsupported(host: String?, reason: HlsPrefetchProxy.Reason) {
-        if (host.isNullOrBlank()) return
-        when (reason) {
-            HlsPrefetchProxy.Reason.MASTER_PLAYLIST,
-            HlsPrefetchProxy.Reason.ENCRYPTED,
-            HlsPrefetchProxy.Reason.INITIALIZATION_SEGMENT,
-            HlsPrefetchProxy.Reason.INVALID_MEDIA_PLAYLIST,
-            HlsPrefetchProxy.Reason.BYTERANGE,
-            HlsPrefetchProxy.Reason.GAP,
-            HlsPrefetchProxy.Reason.LOW_LATENCY_HLS,
-            -> prefetchUnsupportedHosts[host] = reason
-            // A single TS window cannot establish the codec of every channel on this host.
-            HlsPrefetchProxy.Reason.UNSUPPORTED_CODEC,
-            HlsPrefetchProxy.Reason.NETWORK,
-            HlsPrefetchProxy.Reason.UNVERIFIED_BOOTSTRAP,
-            -> Unit
-        }
-    }
-
-    private val httpFactoryCache = RequestHttpFactoryCache()
-
-    private fun clearHttpFactories() {
-        httpFactoryCache.clear()
-        requestHttpFactory = DefaultHttpDataSource.Factory()
-    }
-
-    private fun prepare(request: PlaybackRequest, resetPosition: Boolean) {
-        // Every replacement needs a distinct owner, even inside one preflight or extractor retry.
+        // Every explicit open (including a format retry) owns exactly one original MediaItem.
         val observedGeneration = ++openGeneration
         val observedSessionId = activeSessionId
         firstFrameSessionGate.forgetPeriods()
-        sessionRenderedFirstFrame = false
+        loadErrorPolicy.renderedFirstFrame = false
         progress = MediaProgressSignals()
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.activate(observedGeneration)
         audioSinkDispatcher?.activate(AudioSinkDispatchToken(observedSessionId, observedGeneration))
+        listener(PlaybackEvent.Technical(
+            observedSessionId,
+            PlaybackTechnicalUpdate.StreamDeliverySelected(StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT),
+        ))
         listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration)))
         val httpFactory = httpFactoryCache.forHeaders(request.requestHeaders)
         requestHttpFactory = httpFactory
-        val isLocalPrefetch = Uri.parse(request.uri).host == "127.0.0.1"
-        val delegateFactory: DataSource.Factory = DefaultDataSource.Factory(
-            appContext,
-            LoopbackDataSource.factory(httpFactory),
-        )
+        val delegateFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val dataSourceFactory = if (BuildConfig.KANTV_DIAGNOSTICS) {
             val pipeline = nativeLoadTracker.preparePipeline(observedGeneration, request.drm == null)
             reportLiveContext(observedSessionId)
@@ -835,9 +677,9 @@ class Media3PlaybackEngine(
             .setUri(request.uri)
             .apply { request.mimeType?.let(::setMimeType) }
             .build()
-        val useHls = forceHlsForActiveSession || request.mimeType == MimeTypes.APPLICATION_M3U8
+        val useHls = forceHlsForActiveSession || request.isHls()
         debugLog(
-            "prepare session=$activeSessionId localProxy=$isLocalPrefetch " +
+            "prepare session=$activeSessionId " +
                 "useHls=$useHls mime=${request.mimeType ?: "none"} drm=${request.drm != null}",
         )
         if (request.drm != null) {
@@ -853,23 +695,23 @@ class Media3PlaybackEngine(
                 return
             }
             // 不先 stop():setMediaItem 替换媒体项时渲染器链保持热备,同编码流可复用解码器。
-            player.setMediaItem(mediaItem, resetPosition)
-            player.prepare()
-            player.playWhenReady = playbackRequested
-            return
+            player.setMediaItem(mediaItem, true)
+        } else {
+            activeDrmSessionManager = null
+            val mediaSource = if (useHls) {
+                val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                HlsMediaSource.Factory(dataSourceFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                    .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
+                    .createMediaSource(mediaItem)
+            } else {
+                DefaultMediaSourceFactory(dataSourceFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                    .createMediaSource(mediaItem)
+            }
+            player.setMediaSource(mediaSource, true)
         }
-        activeDrmSessionManager = null
-        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-        val mediaSource = when {
-            useHls -> HlsMediaSource.Factory(dataSourceFactory)
-                .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
-                .createMediaSource(mediaItem)
-            else -> DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
-        }
-        // 不先 stop()/clearMediaItems():setMediaSource 替换媒体项时渲染器链保持热备,
-        // 同编码流可复用解码器,换台不再需要重新初始化解码器。
-        player.setMediaSource(mediaSource, resetPosition)
         player.prepare()
         player.playWhenReady = playbackRequested
     }
@@ -957,7 +799,7 @@ class Media3PlaybackEngine(
         }
     }
 
-    /** Diagnostic callbacks cannot borrow the still-playing prior item during a new preflight. */
+    /** Diagnostic callbacks cannot borrow the still-playing prior item during a new open. */
     private fun nativeObservationSessionId(eventTime: AnalyticsListener.EventTime): Long? {
         if (!BuildConfig.KANTV_DIAGNOSTICS) return null
         return owningSessionId(eventTime)
@@ -1032,7 +874,7 @@ class Media3PlaybackEngine(
 
     /**
      * Media3 can report a genuine rendered-first-frame with an empty analytics timeline while a
-     * prefetch fallback or extractor retry is replacing the MediaSource. Resolve it from the
+     * format retry is replacing the MediaSource. Resolve it from the
      * previously observed MediaPeriod mapping; never infer ownership from the mutable current item.
      * A callback that names a *different* MediaItem than the one playing is a previous open
      * generation and is dropped.
@@ -1073,7 +915,7 @@ class Media3PlaybackEngine(
     }
 
     private fun classify(error: PlaybackException): PlaybackErrorKind {
-        if (!hasValidatedInternet()) return PlaybackErrorKind.OFFLINE
+        if (!appContext.hasPlaybackNetwork()) return PlaybackErrorKind.OFFLINE
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
             return PlaybackErrorKind.BEHIND_LIVE_WINDOW
         }
@@ -1105,66 +947,6 @@ class Media3PlaybackEngine(
             cause = cause.cause
         }
         return null
-    }
-
-    private fun hasValidatedInternet(): Boolean {
-        val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
-        val network = manager.activeNetwork ?: return false
-        val capabilities = manager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
-
-    private fun reportPrefetchStartup(sessionId: Long, status: HlsPrefetchProxy.PrefetchStatus) {
-        listener(
-            PlaybackEvent.Technical(
-                sessionId,
-                PlaybackTechnicalUpdate.PrefetchStartup(
-                    queued = status.queued,
-                    ready = status.ready,
-                    failed = status.failed,
-                    cancelled = status.cancelled,
-                    waitMs = status.startupWaitMs,
-                    capMs = status.startupCapMs,
-                    segmentCount = status.segmentCount(),
-                    targetDurationMs = status.targetDurationMs,
-                    outcome = status.startupOutcome,
-                ),
-            ),
-        )
-    }
-
-    private fun reportDelivery(
-        sessionId: Long,
-        strategy: StreamDeliveryStrategy,
-        reason: StreamDeliveryReason,
-    ) {
-        listener(
-            PlaybackEvent.Technical(
-                sessionId,
-                PlaybackTechnicalUpdate.StreamDeliverySelected(strategy, reason),
-            ),
-        )
-    }
-
-    private fun PlaybackRequest.isOrdinaryHlsCandidate(): Boolean {
-        val type = mimeType?.lowercase().orEmpty()
-        if ("mpegurl" in type) return true
-        return runCatching { Uri.parse(uri).lastPathSegment?.substringBefore('?')?.lowercase() }
-            .getOrNull()
-            ?.endsWith(".m3u8") == true
-    }
-
-    private fun HlsPrefetchProxy.Reason.toDeliveryReason(): StreamDeliveryReason = when (this) {
-        HlsPrefetchProxy.Reason.MASTER_PLAYLIST -> StreamDeliveryReason.MASTER_PLAYLIST
-        HlsPrefetchProxy.Reason.ENCRYPTED -> StreamDeliveryReason.ENCRYPTED_PLAYLIST
-        HlsPrefetchProxy.Reason.INITIALIZATION_SEGMENT -> StreamDeliveryReason.INITIALIZATION_SEGMENT
-        HlsPrefetchProxy.Reason.INVALID_MEDIA_PLAYLIST -> StreamDeliveryReason.INVALID_MEDIA_PLAYLIST
-        HlsPrefetchProxy.Reason.NETWORK -> StreamDeliveryReason.PREFETCH_NETWORK_FAILURE
-        HlsPrefetchProxy.Reason.BYTERANGE -> StreamDeliveryReason.BYTE_RANGE_PLAYLIST
-        HlsPrefetchProxy.Reason.GAP -> StreamDeliveryReason.GAP_PLAYLIST
-        HlsPrefetchProxy.Reason.LOW_LATENCY_HLS -> StreamDeliveryReason.LOW_LATENCY_PLAYLIST
-        HlsPrefetchProxy.Reason.UNSUPPORTED_CODEC -> StreamDeliveryReason.UNSUPPORTED_CODEC
-        HlsPrefetchProxy.Reason.UNVERIFIED_BOOTSTRAP -> StreamDeliveryReason.UNVERIFIED_BOOTSTRAP
     }
 
     private inline fun <reified T : Throwable> Throwable.hasCause(): Boolean {
@@ -1206,6 +988,32 @@ internal class MediaProgressSignals {
     }
 }
 
+internal fun Context.hasPlaybackNetwork(): Boolean {
+    val manager = getSystemService(ConnectivityManager::class.java) ?: return true
+    val network = manager.activeNetwork ?: return false
+    val capabilities = manager.getNetworkCapabilities(network) ?: return false
+    return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}
+
+internal fun PlaybackRequest.isHls(): Boolean =
+    mimeType?.contains("mpegurl", ignoreCase = true)
+        ?: uri.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+
+/** Media3 asks for a retry count when starting a load and for a delay when that load fails. */
+@OptIn(UnstableApi::class)
+internal class StartupLoadErrorPolicy : DefaultLoadErrorHandlingPolicy(DEFAULT_MIN_LOADABLE_RETRY_COUNT) {
+    @Volatile var hasBackupSource = false
+    @Volatile var renderedFirstFrame = false
+
+    private val failFast: Boolean get() = hasBackupSource && !renderedFirstFrame
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int =
+        if (failFast) 0 else super.getMinimumLoadableRetryCount(dataType)
+
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+        if (failFast) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+}
+
 /** Main-thread only. A different request header set requires a different factory. */
 @OptIn(UnstableApi::class)
 internal class RequestHttpFactoryCache {
@@ -1216,8 +1024,8 @@ internal class RequestHttpFactoryCache {
         if (factories.size >= 8) factories.remove(factories.keys.first())
         val key = headers.toMap()
         return DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(8_000)
+            .setConnectTimeoutMs(3_500)
+            .setReadTimeoutMs(5_000)
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(key)
             .also { factories[key] = it }

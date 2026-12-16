@@ -20,6 +20,10 @@ class AdaptivePlaybackEngine(
         this.listener = listener
     }
 
+    override fun setHasBackupSource(available: Boolean) {
+        ensureMedia3Engine().setHasBackupSource(available)
+    }
+
     override fun play(sessionId: Long, request: PlaybackRequest) {
         check(!released) { "Playback engine has been released" }
         val reason = if (request.preferredKernel == PlaybackKernel.MEDIA3) {
@@ -35,7 +39,8 @@ class AdaptivePlaybackEngine(
     }
 
     override fun recoverToLive(sessionId: Long) {
-        active?.takeIf { it.externalSessionId == sessionId }?.let(::restart)
+        val session = active?.takeIf { it.externalSessionId == sessionId } ?: return
+        media3Engine?.recoverToLive(session.internalSessionId)
     }
 
     override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, selectionId: String?): Boolean {

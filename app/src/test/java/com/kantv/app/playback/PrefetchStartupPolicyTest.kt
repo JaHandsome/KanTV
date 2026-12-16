@@ -66,7 +66,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = false,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP,
+            PrefetchOutcome.UNVERIFIED_BOOTSTRAP,
             (fallback as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
         )
     }
@@ -77,7 +77,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = false,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.INDEPENDENT_SEGMENTS,
+            PrefetchOutcome.INDEPENDENT_SEGMENTS,
             (independent as PrefetchStartupPolicy.StartupStatus.Ready).outcome,
         )
 
@@ -86,7 +86,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = false,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP,
+            PrefetchOutcome.VERIFIED_BOOTSTRAP,
             (verified as PrefetchStartupPolicy.StartupStatus.Ready).outcome,
         )
 
@@ -105,7 +105,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = true,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.CANCELLED,
+            PrefetchOutcome.CANCELLED,
             (status as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
         )
     }
@@ -117,8 +117,8 @@ class PrefetchStartupPolicyTest {
                 deadlineElapsed = false,
             )
             assertEquals(
-                if (known) PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP
-                else PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_CODEC,
+                if (known) PrefetchOutcome.UNVERIFIED_BOOTSTRAP
+                else PrefetchOutcome.UNSUPPORTED_CODEC,
                 (result as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
             )
         }
@@ -130,7 +130,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = false,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.DOWNLOAD_FAILED,
+            PrefetchOutcome.DOWNLOAD_FAILED,
             (status as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
         )
     }
@@ -141,7 +141,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = true,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.VERIFICATION_TIMEOUT,
+            PrefetchOutcome.VERIFICATION_TIMEOUT,
             (unknown as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
         )
 
@@ -150,7 +150,7 @@ class PrefetchStartupPolicyTest {
             deadlineElapsed = true,
         )
         assertEquals(
-            PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP,
+            PrefetchOutcome.UNVERIFIED_BOOTSTRAP,
             (h264 as PrefetchStartupPolicy.StartupStatus.Fallback).outcome,
         )
     }

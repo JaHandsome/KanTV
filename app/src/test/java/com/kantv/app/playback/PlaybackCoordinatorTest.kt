@@ -281,7 +281,7 @@ class PlaybackCoordinatorTest {
         }
         assertEquals(50, engine.playedRequests.size)
         assertEquals(PlaybackUiState.Loading("same"), states.last())
-        assertTrue(scheduler.tasks.isEmpty())
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
     }
 
     @Test
@@ -313,7 +313,7 @@ class PlaybackCoordinatorTest {
         engine.emit(PlaybackEvent.Error(oldSession, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
 
         assertEquals(PlaybackUiState.Loading("two"), states.last())
-        assertTrue(scheduler.tasks.isEmpty())
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
     }
 
     @Test
@@ -372,7 +372,7 @@ class PlaybackCoordinatorTest {
         assertTrue(engine.playedRequests.last().uri.endsWith("/backup"))
         assertEquals(primarySession, engine.lastSession)
         assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), states.last())
-        assertTrue(scheduler.tasks.isEmpty())
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
     }
 
     @Test
@@ -386,7 +386,7 @@ class PlaybackCoordinatorTest {
 
         assertTrue(engine.playedRequests.last().uri.endsWith("/backup"))
         assertEquals(0, engine.reopenCount)
-        assertTrue(scheduler.tasks.isEmpty())
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
     }
 
     @Test
@@ -398,7 +398,7 @@ class PlaybackCoordinatorTest {
         coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
         val primarySession = engine.lastSession
         engine.emit(PlaybackEvent.Loading(primarySession))
-        val oldDeadline = scheduler.tasks.first { it.delayMs == 15_000L }.action
+        val oldDeadline = scheduler.tasks.single { it.delayMs == 5_500L }.action
         engine.emit(PlaybackEvent.Error(primarySession, PlaybackErrorKind.DECODER, 1))
         oldDeadline()
 
@@ -469,7 +469,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test
-    fun compatibilityPrebufferDeadlineWithoutFirstFrameSwitchesToNextSource() {
+    fun firstFrameDeadlineWithBackupSwitchesImmediately() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
         val coordinator = coordinator(engine, scheduler, mutableListOf())
@@ -477,7 +477,7 @@ class PlaybackCoordinatorTest {
         val primarySession = engine.lastSession
         engine.emit(PlaybackEvent.Loading(primarySession))
 
-        scheduler.runNextWithDelay(15_000)
+        scheduler.runNextWithDelay(5_500)
 
         assertTrue(engine.playedRequests.last().uri.endsWith("/backup"))
         assertEquals(primarySession, engine.lastSession)
@@ -816,9 +816,11 @@ internal class FakeEngine : PlaybackEngine {
     var alternativeAttempts = 0
     var stableNotifications = 0
     var recoverToLiveCount = 0
+    var backupAvailable = false
     val playedRequests = mutableListOf<PlaybackRequest>()
 
     override fun setEventListener(listener: (PlaybackEvent) -> Unit) { this.listener = listener }
+    override fun setHasBackupSource(available: Boolean) { backupAvailable = available }
     override fun play(sessionId: Long, request: PlaybackRequest) {
         lastSession = sessionId
         playedRequests += request

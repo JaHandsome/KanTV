@@ -57,42 +57,6 @@ object PrefetchStartupPolicy {
         )
     }
 
-    /** Why the proxy did or did not hand a localhost playlist to the player. */
-    enum class StartupOutcome {
-        /** The media playlist declares `#EXT-X-INDEPENDENT-SEGMENTS`: every segment decodes alone. */
-        INDEPENDENT_SEGMENTS,
-
-        /**
-         * No independence declaration, so the only proof accepted is the inspector's own
-         * `independentlyDecodable` evidence for the published run.
-         *
-         * A ready *count* is explicitly **not** proof: this outcome is only reachable from
-         * [StartupEvidence].decodableStartVerified.
-         */
-        VERIFIED_BOOTSTRAP,
-
-        /** The window resolved (or the budget elapsed) with no decodable start proven. */
-        UNVERIFIED_BOOTSTRAP,
-
-        /** The media playlist cannot be verified as a supported codec (fail-closed fallback). */
-        UNSUPPORTED_CODEC,
-
-        /** A recognized HLS shape that this fail-closed proxy deliberately does not rewrite. */
-        UNSUPPORTED_PLAYLIST,
-
-        /** Every queued segment of the window failed to download. */
-        DOWNLOAD_FAILED,
-
-        /** The bounded startup budget elapsed while at least one download was still in flight. */
-        VERIFICATION_TIMEOUT,
-
-        /** The proxy was stopped, superseded, or its generation changed during the preflight. */
-        CANCELLED,
-
-        /** The requested source is not an ordinary media playlist; no preflight was attempted. */
-        NOT_APPLICABLE,
-    }
-
     /** Everything the evidence decision is allowed to look at. */
     data class StartupEvidence(
         val targetDurationMs: Long,
@@ -126,13 +90,13 @@ object PrefetchStartupPolicy {
     /** The startup decision for the current evidence. */
     sealed interface StartupStatus {
         /** The player may be handed the localhost playlist. */
-        data class Ready(val outcome: StartupOutcome) : StartupStatus
+        data class Ready(val outcome: PrefetchOutcome) : StartupStatus
 
         /** Keep downloading until the preflight deadline; re-evaluate when new evidence arrives. */
-        data class Waiting(val outcome: StartupOutcome, val missingEvidenceSegments: Int) : StartupStatus
+        data class Waiting(val outcome: PrefetchOutcome, val missingEvidenceSegments: Int) : StartupStatus
 
         /** Stop and let the caller use the original source directly. */
-        data class Fallback(val outcome: StartupOutcome) : StartupStatus
+        data class Fallback(val outcome: PrefetchOutcome) : StartupStatus
     }
 
     /**
@@ -150,7 +114,7 @@ object PrefetchStartupPolicy {
         if (budget.independentSegments && budget.readySegments >= 1) {
             return StartupPlan(
                 satisfiedWithoutWait = true,
-                reason = StartupOutcome.INDEPENDENT_SEGMENTS,
+                reason = PrefetchOutcome.INDEPENDENT_SEGMENTS,
                 capMs = duration,
                 missingEvidenceSegments = 0,
             )
@@ -162,7 +126,7 @@ object PrefetchStartupPolicy {
         val derived = 3 * duration + missing * perSegment
         return StartupPlan(
             satisfiedWithoutWait = false,
-            reason = StartupOutcome.VERIFICATION_TIMEOUT,
+            reason = PrefetchOutcome.VERIFICATION_TIMEOUT,
             capMs = derived.coerceIn(MIN_STARTUP_CAP_MS, MAX_STARTUP_CAP_MS),
             missingEvidenceSegments = missing,
         )
@@ -181,7 +145,7 @@ object PrefetchStartupPolicy {
     data class StartupPlan(
         /** The preflight is allowed to return immediately. */
         val satisfiedWithoutWait: Boolean,
-        val reason: StartupOutcome,
+        val reason: PrefetchOutcome,
         /** Upper bound for this preflight; never an unconditional sleep. */
         val capMs: Long,
         /** Evidence segments still missing when the plan was computed. */
@@ -208,34 +172,34 @@ object PrefetchStartupPolicy {
         evidence: StartupEvidence,
         deadlineElapsed: Boolean,
     ): StartupStatus {
-        if (evidence.cancelled) return StartupStatus.Fallback(StartupOutcome.CANCELLED)
+        if (evidence.cancelled) return StartupStatus.Fallback(PrefetchOutcome.CANCELLED)
         if (evidence.independentSegments && evidence.ready >= 1) {
-            return StartupStatus.Ready(StartupOutcome.INDEPENDENT_SEGMENTS)
+            return StartupStatus.Ready(PrefetchOutcome.INDEPENDENT_SEGMENTS)
         }
         if (evidence.decodableStartVerified) {
-            return StartupStatus.Ready(StartupOutcome.VERIFIED_BOOTSTRAP)
+            return StartupStatus.Ready(PrefetchOutcome.VERIFIED_BOOTSTRAP)
         }
         if (evidence.queued == 0 && evidence.ready == 0 && evidence.unresolvedQueued == 0 && evidence.failed > 0) {
-            return StartupStatus.Fallback(StartupOutcome.DOWNLOAD_FAILED)
+            return StartupStatus.Fallback(PrefetchOutcome.DOWNLOAD_FAILED)
         }
         if (evidence.windowResolved) {
             if (evidence.ready == 0 && evidence.failed > 0) {
-                return StartupStatus.Fallback(StartupOutcome.DOWNLOAD_FAILED)
+                return StartupStatus.Fallback(PrefetchOutcome.DOWNLOAD_FAILED)
             }
             // No more evidence can arrive for this window: report it honestly instead of
             // publishing a partial GOP. H.264 that we recognise but cannot verify keeps the
             // dedicated reason so the report shows the difference from an unknown codec.
             return StartupStatus.Fallback(
-                if (evidence.h264Observed) StartupOutcome.UNVERIFIED_BOOTSTRAP else StartupOutcome.UNSUPPORTED_CODEC,
+                if (evidence.h264Observed) PrefetchOutcome.UNVERIFIED_BOOTSTRAP else PrefetchOutcome.UNSUPPORTED_CODEC,
             )
         }
         if (deadlineElapsed) {
             return StartupStatus.Fallback(
-                if (evidence.h264Observed) StartupOutcome.UNVERIFIED_BOOTSTRAP else StartupOutcome.VERIFICATION_TIMEOUT,
+                if (evidence.h264Observed) PrefetchOutcome.UNVERIFIED_BOOTSTRAP else PrefetchOutcome.VERIFICATION_TIMEOUT,
             )
         }
         return StartupStatus.Waiting(
-            outcome = StartupOutcome.VERIFICATION_TIMEOUT,
+            outcome = PrefetchOutcome.VERIFICATION_TIMEOUT,
             missingEvidenceSegments = 0,
         )
     }

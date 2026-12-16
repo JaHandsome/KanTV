@@ -3,6 +3,7 @@ package com.kantv.app.playback
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.kantv.app.util.Hashing
 import org.json.JSONObject
 
 data class LocalRouteHealthState(
@@ -13,6 +14,7 @@ data class LocalRouteHealthState(
 
 object LocalRouteHealthPolicy {
     const val COOLDOWN_MS = 30L * 60 * 1_000
+    const val HUB_COOLDOWN_MS = 15L * 60 * 1_000
     private const val MAX_FAILURES = 16
 
     fun order(
@@ -20,36 +22,53 @@ object LocalRouteHealthPolicy {
         state: LocalRouteHealthState?,
         nowMs: Long,
     ): List<PlaybackRequest> {
-        val (hub, local) = requests.partition { it.routeSourceKind == RouteSourceKind.HUB }
-        if (state == null || local.size < 2) return hub + local
-        // 每条本地线路只计算一次摘要。稳定排序保留同档来源的订阅顺序。
-        val ranked = local.map { request ->
-            val fingerprint = SourcePlaybackProfileStore.fingerprint(request)
-            val until = state.failedUntilMs[fingerprint]
+        if (requests.size < 2) return requests
+        if (state == null) {
+            val (hub, local) = requests.partition { it.routeSourceKind == RouteSourceKind.HUB }
+            return hub + local
+        }
+        // Stable within each group. Only M3U can gain preference, and every healthy line
+        // precedes cooling lines. If all failed, the earliest expiry wins.
+        return requests.map { request ->
+            val hub = request.routeSourceKind == RouteSourceKind.HUB
+            val key = fingerprint(request)
+            val until = state.failedUntilMs[key]
             val rank = when {
                 until != null && until > nowMs -> until
-                fingerprint == state.preferredFingerprint -> Long.MIN_VALUE
+                hub -> Long.MIN_VALUE
+                key == state.preferredFingerprint -> Long.MIN_VALUE + 1
                 else -> nowMs
             }
             request to rank
+        }.sortedBy { it.second }.map { it.first }
+    }
+
+    private fun fingerprint(request: PlaybackRequest): String {
+        val key = request.hubUrlKey
+        if (request.routeSourceKind != RouteSourceKind.HUB || key.isNullOrBlank()) {
+            return SourcePlaybackProfileStore.fingerprint(request)
         }
-        return hub + ranked.sortedBy { it.second }.map { it.first }
+        // channelId is the stable internal projection of channel_id. Never hash a rotating
+        // signed URL when the server already supplied its identity.
+        return Hashing.sha256Hex("hub:${request.channelId}:$key".toByteArray())
     }
 
     internal fun updated(
         previous: LocalRouteHealthState,
-        fingerprint: String,
+        request: PlaybackRequest,
         stable: Boolean,
         nowMs: Long,
     ): LocalRouteHealthState {
+        val hub = request.routeSourceKind == RouteSourceKind.HUB
+        val fingerprint = fingerprint(request)
         val failures = previous.failedUntilMs.filterValues { it > nowMs }.toMutableMap()
         failures.remove(fingerprint)
         if (!stable) {
-            failures[fingerprint] = nowMs + COOLDOWN_MS
+            failures[fingerprint] = nowMs + if (hub) HUB_COOLDOWN_MS else COOLDOWN_MS
             if (failures.size > MAX_FAILURES) failures.remove(failures.minBy { it.value }.key)
         }
         return LocalRouteHealthState(
-            preferredFingerprint = if (stable) fingerprint else previous.preferredFingerprint,
+            preferredFingerprint = if (stable && !hub) fingerprint else previous.preferredFingerprint,
             failedUntilMs = failures,
             updatedAtMs = nowMs,
         )
@@ -68,8 +87,8 @@ class LocalRouteHealthStore internal constructor(
     }
 
     fun order(requests: List<PlaybackRequest>): List<PlaybackRequest> {
-        val local = requests.firstOrNull { it.routeSourceKind != RouteSourceKind.HUB } ?: return requests
-        val state = synchronized(this) { states[local.channelId] }
+        val channel = requests.firstOrNull()?.channelId ?: return requests
+        val state = synchronized(this) { states[channel] }
         return LocalRouteHealthPolicy.order(requests, state, clock())
     }
 
@@ -79,12 +98,14 @@ class LocalRouteHealthStore internal constructor(
 
     @Synchronized
     private fun record(request: PlaybackRequest, stable: Boolean) {
-        if (request.routeSourceKind == RouteSourceKind.HUB) return
         val id = request.channelId
+        val previous = states[id] ?: LocalRouteHealthState()
         val state = LocalRouteHealthPolicy.updated(
-            states.remove(id) ?: LocalRouteHealthState(),
-            SourcePlaybackProfileStore.fingerprint(request), stable, clock(),
+            previous, request, stable, clock(),
         )
+        if (stable && request.routeSourceKind == RouteSourceKind.HUB &&
+            previous.failedUntilMs == state.failedUntilMs
+        ) return
         states[id] = state
         prefs.edit {
             putString(id, encode(state))

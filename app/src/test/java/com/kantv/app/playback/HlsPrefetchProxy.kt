@@ -25,7 +25,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * A small local-only proxy for ordinary, unencrypted HLS media playlists.
+ * Test fixture for the original HLS proxy and its protocol, cancellation and TS regression tests.
+ * Excluded from both debug and release playback.
  *
  * Debug logging is limited to generation, sequence, byte, and timing counters; source URLs and
  * request headers may contain credentials and are never logged.
@@ -62,7 +63,7 @@ class HlsPrefetchProxy(
      * durations: the proxy never reports a URI, a header, or a segment body.
      */
     data class PrefetchStatus(
-        val startupOutcome: PrefetchStartupPolicy.StartupOutcome,
+        val startupOutcome: PrefetchOutcome,
         val startupReason: Reason?,
         /** Wall-clock time spent inside the bounded startup preflight. */
         val startupWaitMs: Long,
@@ -77,7 +78,7 @@ class HlsPrefetchProxy(
         val firstSegmentElapsedMs: Long?,
     ) {
         /** Referenced segment count for the preflight window; zero when no preflight ran. */
-        fun segmentCount(): Int = if (startupOutcome == PrefetchStartupPolicy.StartupOutcome.NOT_APPLICABLE) {
+        fun segmentCount(): Int = if (startupOutcome == PrefetchOutcome.NOT_APPLICABLE) {
             0
         } else {
             queued.coerceAtLeast(0) + ready.coerceAtLeast(0) + failed.coerceAtLeast(0)
@@ -174,7 +175,7 @@ class HlsPrefetchProxy(
     private var latestTsObservationSequence = Long.MIN_VALUE
     private val debugTimelineAnchors = if (BuildConfig.DEBUG && BuildConfig.KANTV_DIAGNOSTICS) HlsTsTimelineInspector.Anchors() else null
     /** Startup preflight bookkeeping. Counts only; nothing here can identify a source. */
-    private var startupOutcome = PrefetchStartupPolicy.StartupOutcome.NOT_APPLICABLE
+    private var startupOutcome = PrefetchOutcome.NOT_APPLICABLE
     private var startupReason: Reason? = null
     private var startupWaitMs = -1L
     private var startupCapMs = -1L
@@ -271,7 +272,7 @@ class HlsPrefetchProxy(
             )
         } catch (_: Exception) {
             val terminalStatus = synchronized(lock) {
-                startupOutcome = PrefetchStartupPolicy.StartupOutcome.DOWNLOAD_FAILED
+                startupOutcome = PrefetchOutcome.DOWNLOAD_FAILED
                 startupReason = Reason.NETWORK
                 statusLocked()
             }
@@ -283,7 +284,7 @@ class HlsPrefetchProxy(
 
     private fun cancelledStartResult(): StartResult.Fallback {
         val terminalStatus = synchronized(lock) {
-            startupOutcome = PrefetchStartupPolicy.StartupOutcome.CANCELLED
+            startupOutcome = PrefetchOutcome.CANCELLED
             startupReason = Reason.NETWORK
             startupWaitMs = startupWaitMs.coerceAtLeast(0L)
             startupCapMs = startupCapMs.coerceAtLeast(0L)
@@ -297,9 +298,9 @@ class HlsPrefetchProxy(
     private fun rememberUnsupportedStatus(reason: Reason) {
         synchronized(lock) {
             startupOutcome = when (reason) {
-                Reason.NETWORK -> PrefetchStartupPolicy.StartupOutcome.DOWNLOAD_FAILED
-                Reason.UNSUPPORTED_CODEC -> PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_CODEC
-                else -> PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_PLAYLIST
+                Reason.NETWORK -> PrefetchOutcome.DOWNLOAD_FAILED
+                Reason.UNSUPPORTED_CODEC -> PrefetchOutcome.UNSUPPORTED_CODEC
+                else -> PrefetchOutcome.UNSUPPORTED_PLAYLIST
             }
             startupReason = reason
             startupWaitMs = 0L
@@ -333,7 +334,7 @@ class HlsPrefetchProxy(
             latestTsObservation = null
             latestTsObservationSequence = Long.MIN_VALUE
             if (BuildConfig.DEBUG && BuildConfig.KANTV_DIAGNOSTICS) debugTimelineAnchors?.reset()
-            startupOutcome = PrefetchStartupPolicy.StartupOutcome.NOT_APPLICABLE
+            startupOutcome = PrefetchOutcome.NOT_APPLICABLE
             startupReason = null
             startupWaitMs = -1L
             startupCapMs = -1L
@@ -621,13 +622,13 @@ class HlsPrefetchProxy(
      */
     private fun awaitVerifiedStartupFallback(observedGeneration: Long): Reason? {
         if (initialStreamSegments != null) {
-            synchronized(lock) { startupOutcome = PrefetchStartupPolicy.StartupOutcome.INDEPENDENT_SEGMENTS }
+            synchronized(lock) { startupOutcome = PrefetchOutcome.INDEPENDENT_SEGMENTS }
             return null
         }
         val startedAtNs = System.nanoTime()
         return synchronized(lock) {
             val current = playlist ?: run {
-                startupOutcome = PrefetchStartupPolicy.StartupOutcome.DOWNLOAD_FAILED
+                startupOutcome = PrefetchOutcome.DOWNLOAD_FAILED
                 startupReason = Reason.NETWORK
                 startupWaitMs = 0L
                 return@synchronized Reason.NETWORK
@@ -667,7 +668,7 @@ class HlsPrefetchProxy(
             if (generation != observedGeneration || sessionCancelled()) {
                 // stop()/abortPendingSession() closed the session during the preflight: this is
                 // cancellation, never a download failure.
-                startupOutcome = PrefetchStartupPolicy.StartupOutcome.CANCELLED
+                startupOutcome = PrefetchOutcome.CANCELLED
                 startupReason = Reason.NETWORK
                 return@synchronized Reason.NETWORK
             }
@@ -684,7 +685,7 @@ class HlsPrefetchProxy(
                     startupReason
                 }
                 is PrefetchStartupPolicy.StartupStatus.Waiting -> {
-                    startupOutcome = PrefetchStartupPolicy.StartupOutcome.VERIFICATION_TIMEOUT
+                    startupOutcome = PrefetchOutcome.VERIFICATION_TIMEOUT
                     startupReason = Reason.NETWORK
                     startupReason
                 }
@@ -756,17 +757,17 @@ class HlsPrefetchProxy(
         return durations.takeIf { it.isNotEmpty() }?.average()?.toLong() ?: current.targetDurationMs
     }
 
-    private fun PrefetchStartupPolicy.StartupOutcome.toPrefetchReason(): Reason? = when (this) {
-        PrefetchStartupPolicy.StartupOutcome.INDEPENDENT_SEGMENTS,
-        PrefetchStartupPolicy.StartupOutcome.VERIFIED_BOOTSTRAP,
+    private fun PrefetchOutcome.toPrefetchReason(): Reason? = when (this) {
+        PrefetchOutcome.INDEPENDENT_SEGMENTS,
+        PrefetchOutcome.VERIFIED_BOOTSTRAP,
         -> null
-        PrefetchStartupPolicy.StartupOutcome.UNVERIFIED_BOOTSTRAP -> Reason.UNVERIFIED_BOOTSTRAP
-        PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_CODEC -> Reason.UNSUPPORTED_CODEC
-        PrefetchStartupPolicy.StartupOutcome.UNSUPPORTED_PLAYLIST -> null
-        PrefetchStartupPolicy.StartupOutcome.DOWNLOAD_FAILED -> Reason.NETWORK
-        PrefetchStartupPolicy.StartupOutcome.VERIFICATION_TIMEOUT -> Reason.NETWORK
-        PrefetchStartupPolicy.StartupOutcome.CANCELLED -> Reason.NETWORK
-        PrefetchStartupPolicy.StartupOutcome.NOT_APPLICABLE -> null
+        PrefetchOutcome.UNVERIFIED_BOOTSTRAP -> Reason.UNVERIFIED_BOOTSTRAP
+        PrefetchOutcome.UNSUPPORTED_CODEC -> Reason.UNSUPPORTED_CODEC
+        PrefetchOutcome.UNSUPPORTED_PLAYLIST -> null
+        PrefetchOutcome.DOWNLOAD_FAILED -> Reason.NETWORK
+        PrefetchOutcome.VERIFICATION_TIMEOUT -> Reason.NETWORK
+        PrefetchOutcome.CANCELLED -> Reason.NETWORK
+        PrefetchOutcome.NOT_APPLICABLE -> null
     }
 
     private fun statusLocked(): PrefetchStatus = PrefetchStatus(

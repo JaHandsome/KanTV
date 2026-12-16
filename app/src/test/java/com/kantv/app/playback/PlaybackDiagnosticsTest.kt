@@ -28,6 +28,22 @@ class PlaybackDiagnosticsTest {
     }
 
     @Test
+    fun directPlaybackReportsNoPrefetchMeasurements() {
+        val diagnostics = PlaybackDiagnostics()
+        diagnostics.beginSource(7, "channel", 1, 2)
+        diagnostics.recordTechnical(
+            7,
+            PlaybackTechnicalUpdate.StreamDeliverySelected(StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT),
+        )
+        val snapshot = requireNotNull(diagnostics.currentSnapshot())
+        assertEquals(StreamDeliveryStrategy.DIRECT, snapshot.streamDeliveryStrategy)
+        assertEquals(StreamDeliveryReason.DEFAULT, snapshot.streamDeliveryReason)
+        assertEquals(PrefetchOutcome.NOT_APPLICABLE, snapshot.prefetchOutcome)
+        assertEquals(-1, snapshot.prefetchQueued)
+        assertEquals(-1L, snapshot.prefetchWaitMs)
+    }
+
+    @Test
     fun cachedPlaylistStrategyIsAppendedWithoutChangingExistingOrdinals() {
         assertEquals(0, StreamDeliveryStrategy.DIRECT.ordinal)
         assertEquals(1, StreamDeliveryStrategy.HLS_PARALLEL_PREFETCH.ordinal)

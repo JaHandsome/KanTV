@@ -18,7 +18,10 @@
 builder/hub 各自只做输出投影；`parse_clearkey` / `deliverable_container`
 是两端投影共用的容错叶子，也不许多份。
 """
+import hashlib
+import ipaddress
 import json
+from urllib.parse import urlsplit
 
 from app.db import DELIVERABLE_PROFILES, infer_container_from_url
 from app.parser import clearkey_kid
@@ -43,6 +46,28 @@ _PLAINTEXT_ENC = ('',)
 # 静态 `live.media3.json` = 基于本集合的**候选全集**（不含请求 caps 过滤）；
 # Hub 以同一候选集为基础，再按客户端声明 caps 取子集。
 MEDIA3_DELIVERABLE_ROUTES = ('hls-ts', 'hls-aes128', 'dash-clearkey')
+
+
+def landing_key(location):
+    """Group by IPv4 /24 or parent domain without DNS. Store only the digest."""
+    try:
+        parts = urlsplit(location if '://' in location else '//' + location)
+        name = (parts.hostname or '').lower().rstrip('.')
+    except ValueError:
+        name = location.lower()
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        labels = name.split('.')
+        # Common two-part country suffixes (com.cn, com.hk, co.uk, ...).
+        two_part = (len(labels) >= 3 and len(labels[-1]) == 2
+                    and labels[-2] in ('com', 'net', 'org', 'edu', 'gov', 'co', 'ac'))
+        count = 3 if two_part else 2
+        group = '.'.join(labels[-count:])
+    else:
+        group = str(ipaddress.ip_network((address, 24), strict=False)) if address.version == 4 else str(address)
+    return hashlib.sha256(group.encode()).hexdigest()
+
 
 # lineups JOIN 与 sources 直查两条路径共用的取列清单（(表达式, 别名)）。
 # 必须用同一个清单生成 SQL：两条路径字段漂移会让"枢纽能投的 ≠ 构建器能投的"。
@@ -282,16 +307,23 @@ def migration_waiting(db, channels):
         r['quality_tier'] == 'qualified' for r in active_routes(db, channels))
 
 
-def active_routes(db, channels=None, window=0):
+def active_routes(db, channels=None, window=0, *, recent_checks=False):
     """Narrow rows for ranking. Filter routes before any per-channel limit."""
     scope, params = channel_scope(channels)
     samples = ''
+    # 回流可能清空 media_verified_at 以唤醒复验，不能因此重新计入上次验证前的故障。
+    since = "COALESCE(s.media_verified_at, s.last_verified, '')"
     if window:
-        samples = """, (SELECT group_concat(value) FROM (
-            SELECT CASE WHEN ok=0 THEN %f ELSE ratio END AS value
-            FROM throughput_checks t WHERE t.source_id=s.id
-              AND (s.media_verified_at IS NULL OR t.ts >= s.media_verified_at)
-            ORDER BY ts DESC, id DESC LIMIT %d)) AS samples""" % (THROUGHPUT_FAIL_RATIO, max(1, int(window)))
+        samples = f""", (SELECT group_concat(value) FROM (
+            SELECT CASE WHEN ok=0 THEN {THROUGHPUT_FAIL_RATIO} ELSE ratio END AS value
+            FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since}
+            ORDER BY ts DESC, id DESC LIMIT {max(1, int(window))})) AS samples"""
+    if recent_checks:
+        samples += f""",
+            (SELECT ok FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since}
+              ORDER BY ts DESC, id DESC LIMIT 1) AS latest_ok,
+            (SELECT latency_ms FROM health_checks h WHERE h.source_id=s.id AND h.ts >= {since}
+              ORDER BY ts DESC, id DESC LIMIT 1) AS latency_ms"""
     rows = db.query("""
         SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,
                width, height, fps, bitrate_kbps, quality_label, quality_tier, media_verified_at,

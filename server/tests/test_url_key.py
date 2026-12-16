@@ -187,7 +187,7 @@ class TestV5Migration(unittest.TestCase):
         insert_v4(db, 'http://a/1.m3u8')
         db.migrate(SETTINGS)
         cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
-        self.assertEqual(len(cols), 41)          # v5 26 列 + v6 drm_key + v10 base_score + v11 13 列
+        self.assertEqual(len(cols), 46)          # v5 26 列 + v6 drm_key + v10 base_score + v11 13 列 + v13 5 列
         for c in ('url_key', 'key_source', 'url_observed_at', 'drm_key'):
             self.assertIn(c, cols)
         idx = {r['name'] for r in db.query(
@@ -345,6 +345,7 @@ class TestIngestDedupRefresh(unittest.TestCase):
         sid = self.db.query_one('SELECT id FROM sources')['id']
         self.db.execute(
             "UPDATE sources SET status='candidate', fail_streak=3, backoff_until=?, "
+            "startup_ms=4000,interlaced=1,first_idr_ms=-1,av_pts_skew_ms=800,audio_pts_jumps=7, "
             "verdict_reason='expired', last_verified='2020-01-01T00:00:00Z' WHERE id=?",
             (iso_plus_hours(720), sid))
         v = Verifier(self.cfg, self.db, None)
@@ -352,13 +353,16 @@ class TestIngestDedupRefresh(unittest.TestCase):
 
         self.disc.ingest([{'url': TVB_B, 'name': '翡翠台'}], 'test')
         row = self.db.query_one(
-            'SELECT url, status, fail_streak, backoff_until, last_verified FROM sources WHERE id=?',
+            'SELECT url, status, fail_streak, backoff_until, last_verified, startup_ms, interlaced, '
+            'first_idr_ms, av_pts_skew_ms, audio_pts_jumps FROM sources WHERE id=?',
             (sid,))
         self.assertEqual(row['url'], TVB_B)
         self.assertEqual(row['status'], 'candidate')
         self.assertEqual(row['fail_streak'], 0)
         self.assertIsNone(row['backoff_until'])
         self.assertIsNone(row['last_verified'])
+        for name in ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
+            self.assertIsNone(row[name], name)
         self.assertEqual([r['id'] for r in v._select_batch(10)], [sid])
 
     def test_signature_rotation_promotes_dead_back_to_candidate(self):

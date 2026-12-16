@@ -75,9 +75,9 @@ class HubSubscriptionParserMediaTest {
             ),
             plans,
         )
-        assertEquals(listOf("slower", "fast", "tie", "local", "cached"), requests.map { it.uri })
-        assertEquals(listOf("4K · 50fps", "1080p", null, null, null), requests.map { it.mediaLabel })
-        assertEquals("key", requests[1].hubUrlKey)
+        assertEquals(listOf("fast", "tie", "slower", "local", "cached"), requests.map { it.uri })
+        assertEquals(listOf("1080p", null, "4K · 50fps", null, null), requests.map { it.mediaLabel })
+        assertEquals("key", requests.first().hubUrlKey)
         assertEquals(mapOf("X-Test" to "opaque"), requests[3].requestHeaders)
         assertEquals(
             listOf(

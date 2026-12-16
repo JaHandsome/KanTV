@@ -22,7 +22,7 @@ from app.status import StatusProvider
 from app.throughput import throughput_factor
 from app.verifier import (Verifier, _RoundExpired, _RoundNet, _media_phase, _sample, classify_verdict,
                           media_score, probe, probe_m3u8)
-from docker_private_sources_fixture import avc, make_ts_video, packet
+from docker_private_sources_fixture import avc, make_ts_video, packet, rbsp, ue
 from offline_fixtures import HD_MEDIA, LICENSE, make_config
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
@@ -68,13 +68,98 @@ class FakeNet:
         return 200, data[:limit], ''
 
 
+def timed_pes(pid, pts, payload):
+    pts &= (1 << 33) - 1
+    stamp = (0x21 | ((pts >> 29) & 14)).to_bytes(1)
+    stamp += (((pts >> 15) & 32767) * 2 + 1).to_bytes(2)
+    stamp += ((pts & 32767) * 2 + 1).to_bytes(2)
+    stream = b'\xe0' if pid == 256 else b'\xc0'
+    return packet(pid, b'\0\0\1' + stream + b'\0\0\x80\x80\x05' + stamp + payload)
+
+
+def timed_ts(audio_pts, start=0, audio_type=15, frame=b'\xff\xf1', key_ms=0, hevc=False):
+    psi = make_ts_video(hevc=hevc and HEVC)[:376]
+    psi = psi.replace(b'\x0f\xe1\x01', bytes([audio_type, 225, 1]))
+    body = psi + timed_pes(256, start, b'\0\0\1' + (HEVC if hevc else avc()))
+    if key_ms is not None:
+        nal = b'\x2a\x01' if hevc else b'\x65\x88'
+        body += timed_pes(256, start + key_ms * 90, b'\0\0\0\1' + nal)
+    return body + b''.join(timed_pes(257, pts, frame) for pts in audio_pts)
+
+
 class TestBitstream(unittest.TestCase):
     def test_cropping_vui_and_escape(self):
         for func, nal, w, h in [(bitstream.parse_h264_sps, avc(), 1920, 1080),
                                  (bitstream.parse_h265_sps, HEVC, 3840, 2160)]:
-            self.assertEqual(func(nal), dict(width=w, height=h, fps=50))
+            expected = dict(width=w, height=h, fps=50)
+            if func == bitstream.parse_h264_sps:
+                expected['interlaced'] = 0
+            self.assertEqual(func(nal), expected)
             self.assertIsNone(func(nal[:4]))
         self.assertEqual(bitstream.inspect_ts(make_ts_video(hevc=HEVC))['width'], 3840)
+
+    def test_interlaced_sps_preserves_cropped_dimensions(self):
+        bits = '1111' + ue(1) + '0' + ue(119) + ue(33) + '0011' + '111' + ue(2) + '0'
+        sps = b'\x67\x42\0\x2a' + rbsp(bits)
+        self.assertEqual(bitstream.parse_h264_sps(sps),
+                         dict(width=1920, height=1080, fps=None, interlaced=1))
+
+    def test_mpeg_audio_layer_from_first_pes_and_pmt_fallback(self):
+        for kind in (3, 4):
+            for header, codec in ((b'\xff\xfd\x80\0', 'MP2'), (b'\xff\xfb\x90\0', 'MP3'),
+                                  (b'\xff\xf7\x80\0', 'MP1'), (b'\xff\xf9\x80\0', 'MP2'),
+                                  (b'\xff\xfb\xfc\0', 'MP2'), (b'', 'MP2')):
+                with self.subTest(kind=kind, header=header):
+                    data = timed_ts([0], audio_type=kind, frame=header)
+                    info = bitstream.inspect_ts(data)
+                    self.assertEqual(info['audio_codec'], codec)
+                    self.assertEqual(info['types'], ['H.264视频', codec])
+
+    def test_wrap_skew_keyframes_and_audio_thresholds_in_ticks(self):
+        start = (1 << 33) - 900
+        for hevc in (False, True):
+            for skew in (-100, 40):
+                pts = [start + skew * 90]
+                for delta in (16200, 16201, -4500, -4501):
+                    pts.append(pts[-1] + delta)
+                info = bitstream.inspect_ts(timed_ts(pts, start, key_ms=600, hevc=hevc))
+                self.assertEqual(info['first_idr_ms'], 600)
+                self.assertEqual(info['av_pts_skew_ms'], skew)
+                self.assertEqual(info['audio_pts_jumps'], 2)
+        self.assertEqual(bitstream.inspect_ts(timed_ts([0], key_ms=None))['first_idr_ms'], -1)
+        self.assertEqual(bitstream.inspect_ts(timed_ts([0]))['first_idr_ms'], 0)
+        for field in ('first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
+            self.assertIsNone(bitstream.inspect_ts(make_ts_video())[field])
+
+    def test_split_idr_after_sps_and_invalid_pts_remain_distinct_from_no_key(self):
+        start = timed_ts([], key_ms=None)
+        # A split Annex B start code after the existing SPS scan window.
+        start += packet(256, bytes(184), False) * 400
+        key = timed_pes(256, 9000, bytes(168) + b'\0\0')
+        tail = packet(256, b'\1\x65', False)
+        self.assertEqual(bitstream.inspect_ts(start + key + tail)['first_idr_ms'], 100)
+        broken = key[:17] + b'\0' + key[18:]
+        self.assertIsNone(bitstream.inspect_ts(start + broken + tail)['first_idr_ms'])
+
+    def test_split_pes_timestamp_and_audio_frame_header(self):
+        head = timed_ts([], audio_type=3, key_ms=None)
+        pes = timed_pes(257, 1800, b'\xff\xfb\x90\0')[4:]
+        for cut in (8, 12, 15):
+            # A long adaptation field leaves only part of the PES header or the frame sync.
+            first = b'\x47\x41\x01\x30' + bytes([183 - cut]) + bytes(183 - cut) + pes[:cut]
+            info = bitstream.inspect_ts(head + first + packet(257, pes[cut:], False))
+            self.assertEqual(info['audio_codec'], 'MP3')
+            self.assertEqual(info['av_pts_skew_ms'], 20)
+            self.assertIsNone(info['audio_pts_jumps'])
+
+    def test_bounded_scan_cannot_infer_missing_key_or_audio_end_from_prefix(self):
+        head = timed_ts([0], key_ms=None)
+        body = head + timed_pes(256, 9000, b'\0\0\1\x65\x88') + timed_pes(257, 9000, b'')
+        with patch.object(bitstream, '_TS_LIMIT', len(head)):
+            info = bitstream.inspect_ts(body)
+        self.assertIsNone(info['first_idr_ms'])
+        self.assertIsNone(info['last_audio_pts'])
+        self.assertIsNone(info['audio_pts_jumps'])
 
     def test_pat_pmt_program_and_es_descriptors(self):
         for tag, codec in ((0x6a, 'AC3'), (0x7a, 'EAC3')):
@@ -325,7 +410,7 @@ class TestQuality(unittest.TestCase):
             ('live.mpd', DYNAMIC_MPD, b'<MPD type="static"/>', '点播(static)'),
         ):
             with self.subTest(reason=reason), patch('app.verifier.time') as clock:
-                clock.monotonic.side_effect = [0, 0, 2, 2]
+                clock.monotonic.side_effect = [0, 0, 0, 2, 2]
                 net, gate = FakeNet(), Mock()
                 final = ROOT+'redirect/'+path
                 net.fetch_ex = Mock(side_effect=[(200, initial, '', final), (200, refreshed, '', final)])
@@ -348,7 +433,7 @@ class TestQuality(unittest.TestCase):
         for path, body in (('live.m3u8', MEDIA), ('live.mpd', DYNAMIC_MPD)):
             for end in (3, 60):
                 with self.subTest(path=path, end=end), patch('app.verifier.time') as clock:
-                    clock.monotonic.side_effect = [0, 0, 2, 2, end]
+                    clock.monotonic.side_effect = [0, 0, 0, 2, 2, end]
                     net, gate = FakeNet(), Mock()
                     url = ROOT+path
                     net.fetch = Mock(side_effect=[(200, body, ''), HTTPError(url, 503, 'busy', {}, None)])
@@ -469,7 +554,7 @@ class TestQuality(unittest.TestCase):
                       patch.object(bitstream, 'fragment_info', return_value=HD_MEDIA)):
                     clock.monotonic.return_value = 10
                     self.assertEqual(probe(net, ROOT+path)['sample_count'], 3)
-                    self.assertEqual([c.args[-1] for c in sample.call_args_list], [55] * 3)
+                    self.assertEqual([c.args[4] for c in sample.call_args_list], [55] * 3)
                     clock.monotonic.return_value = 55
                     with self.assertRaises(TimeoutError):
                         _sample(net, ROOT+'a', None, 100000, 55)
@@ -706,7 +791,7 @@ class TestQuality(unittest.TestCase):
                     self.check_dependency_failure(route, HTTPError(ROOT, code, 'missing', {}, None), retry=False)
         self.check_dependency_failure('aes', bytes(15), retry=False)
 
-    def test_flv_media_rate_quality_and_direct_only_delivery(self):
+    def test_flv_media_rate_is_measurable_but_never_delivered(self):
         def tag(kind, ms, body):
             ts = ms.to_bytes(4, 'big')
             return (bytes([kind]) + len(body).to_bytes(3, 'big') + ts[1:] + ts[:1] + bytes(3)
@@ -734,7 +819,7 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.db.query_one('SELECT bitrate_kbps FROM sources')['bitrate_kbps'], 800)
         builder = OutputBuilder(self.cfg, self.db)
         items = builder._collect_items()
-        self.assertIn(url, builder.render_m3u(items))
+        self.assertNotIn(url, builder.render_m3u(items))
         self.assertFalse(builder._collect_media3_items())
         self.assertFalse(Hub(self.cfg, self.db).build_subscription('flv')['channels'][0].get('routes'))
 
@@ -773,6 +858,76 @@ class TestQuality(unittest.TestCase):
         result = probe_m3u8(net, ROOT+'master', None)
         self.assertEqual(result['sample_count'], 1)
         self.assertEqual(result['verdict_reason'], 'incomplete_samples')
+
+    def test_audio_boundaries_exclude_discontinuities_and_missing_segments(self):
+        net = FakeNet()
+        net.data.update(a=timed_ts([0, 90]), b=timed_ts([90000]), c=timed_ts([180000, 210000]))
+        for separator, jumps in ((b'', 3), (b'#EXT-X-DISCONTINUITY\n', 2)):
+            net.data['uhd'] = MEDIA.replace(b'b\n', separator + b'b\n')
+            result = probe_m3u8(net, ROOT+'uhd', None)
+            self.assertEqual(result['audio_pts_jumps'], jumps)
+        net.data.update(uhd=MEDIA, b=TimeoutError())
+        self.assertEqual(probe_m3u8(net, ROOT+'uhd', None)['audio_pts_jumps'], 1)
+        net.data.update(a=timed_ts([-90]), b=timed_ts([0]), c=timed_ts([90]))
+        self.assertEqual(probe_m3u8(net, ROOT+'uhd', None)['audio_pts_jumps'], 0)
+
+    def test_aes_prefix_cannot_claim_missing_idr_or_jump_across_unread_tail(self):
+        net = FakeNet()
+        net.data['uhd'] = MEDIA.replace(b'#EXTM3U\n', b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n')
+        net.data['key'] = bytes(16)
+        prefixes = [timed_ts([i * 90000], key_ms=None) for i in range(3)]
+        with patch('app.verifier._aes_cbc_decrypt', side_effect=prefixes):
+            result = probe_m3u8(net, ROOT+'uhd', None)
+        self.assertEqual(result['sample_count'], 3)
+        self.assertIsNone(result['startup_ms'])
+        self.assertIsNone(result['first_idr_ms'])
+        self.assertIsNone(result['audio_pts_jumps'])
+
+    def test_startup_includes_manifests_and_first_byte_but_excludes_queue_and_transfer(self):
+        from test_verifier_dash import _dash_net
+        client = NetClient(self.cfg)
+        for dash in (True, False):
+            gate = Mock()
+            now = 0
+            dash_net = _dash_net()
+            net = FakeNet()
+            for i, name in enumerate('abc'):
+                net.data[name] = timed_ts([i * 9000 + 450, i * 9000 + 1350], i * 9000, key_ms=100)
+                net.data[name] += packet(8191, b'', False) * 330
+
+            def wait(timeout):
+                nonlocal now
+                now += 1.25
+                return True
+
+            def fetch(url, **kwargs):
+                nonlocal now
+                if kwargs.get('require_complete'):
+                    kwargs['timing']['first_byte'] = now + (.125 if now < 2 else .6)
+                    now += .7
+                else:
+                    now += .2
+                if dash:
+                    return dash_net.fetch_ex(url)
+                return (*net.fetch(url), url.replace('entry.invalid', 'media.example.invalid'))
+
+            gate.acquire.side_effect = wait
+            with (self.subTest(dash=dash), patch.object(client, 'fetch_ex', side_effect=fetch) as call,
+                  patch('app.verifier.time') as clock):
+                clock.monotonic.side_effect = lambda: now
+                url = 'http://x/v.mpd' if dash else 'https://entry.invalid/master'
+                result = probe(_RoundNet(client, 60, 8, gate), url)
+                self.assertEqual(call.call_count, 5)
+                self.assertEqual(result['startup_ms'], 525)
+                self.assertEqual(result['ttfb_ms'], 600)
+                if not dash:
+                    self.assertEqual(net.calls[1], ROOT+'uhd')
+                    row = self.source(url)
+                    self.assertEqual(self.verifier.record(row, result, 42), 'ok')
+                    saved = self.db.query_one('SELECT * FROM sources WHERE id=?', (row['id'],))
+                    self.assertEqual([saved[k] for k in ('startup_ms', 'interlaced', 'first_idr_ms',
+                                                        'av_pts_skew_ms', 'audio_pts_jumps')],
+                                     [525, 0, 100, 5, 0])
 
     def test_ttfb_and_completeness_reach_the_real_client_interface(self):
         client = NetClient(self.cfg)
@@ -845,16 +1000,16 @@ class TestQuality(unittest.TestCase):
                     self.assertEqual((saved['height'], saved['quality_label']), (720, '720p'))
 
     def test_score_thresholds_and_declared_resolution(self):
-        self.assertEqual([throughput_factor(r) for r in (.34, .35, .55, .75, .94, .95)],
-                         [1, .9, .75, .55, .55, .05])
+        self.assertEqual([throughput_factor(r) for r in (.05, .15, .34, .35, .55, .75, .85, .94, .95)],
+                         [1, .94, .94, .84, .68, .50, .32, .32, .05])
         base, score = media_score(dict(HD_MEDIA, ttfb_ms=100, ratio=.55), 'test')
-        self.assertEqual(base, 450+30+32+50+50+2)
-        self.assertEqual(score, round(base*.75))
-        for ratio in (.75, .86, .94):
+        self.assertEqual(base, 450+30+16+50+120+2)
+        self.assertEqual(score, round(base*.68))
+        for ratio, factor in ((.75, .50), (.86, .32), (.94, .32)):
             result = dict(HD_MEDIA, alive=True, av='video', ratio=ratio)
             self.assertEqual(classify_verdict(result, {})[0], 'ok')
             base, score = media_score(result, 'test')
-            self.assertEqual(score, round(base*.55))
+            self.assertEqual(score, round(base*factor))
             self.assertLess(score, media_score(dict(result, ratio=.34), 'test')[1])
             self.assertEqual(classify_verdict(result, {}, {'max_deliverable_ratio': .75})[2], 'slow')
         for override, reason in [(dict(declared_height=720), 'below_min_resolution'),
@@ -865,6 +1020,33 @@ class TestQuality(unittest.TestCase):
             out = dict(HD_MEDIA, alive=True, av='video')
             out.update(override)
             self.assertEqual(classify_verdict(out, {})[2], reason)
+
+    def test_startup_and_clean_audio_outweigh_high_bitrate_without_changing_admission(self):
+        fast = dict(HD_MEDIA, alive=True, av='video', startup_ms=250, ratio=.03)
+        congested = dict(fast, startup_ms=3000, ttfb_ms=50, ratio=.82, bitrate_kbps=9000,
+                         audio_codec='MP2', audio_pts_jumps=10)
+        self.assertEqual(classify_verdict(congested, {})[0], 'ok')
+        self.assertGreater(media_score(fast, 'test')[1], 3 * media_score(congested, 'test')[1])
+        self.assertGreater(media_score(fast, 'test')[0],
+                           media_score(dict(fast, bitrate_kbps=9000, audio_codec='MP2'), 'test')[0])
+
+        def base(**changes):
+            return media_score(dict(HD_MEDIA, **changes), 'test')[0]
+
+        neutral = base()
+        self.assertEqual(base(startup_ms=None, ttfb_ms=None, first_idr_ms=None, interlaced=None,
+                              av_pts_skew_ms=None, audio_pts_jumps=None, audio_codec=None), neutral)
+        self.assertEqual(base(startup_ms=None, ttfb_ms=100), base(startup_ms=100, ttfb_ms=5000))
+        self.assertGreater(base(startup_ms=0), neutral)
+        self.assertLess(base(startup_ms=2500, ttfb_ms=0), neutral)
+        self.assertEqual(base(first_idr_ms=499, audio_pts_jumps=2, av_pts_skew_ms=-499), neutral)
+        for field, values in (('audio_pts_jumps', (3, 10)), ('av_pts_skew_ms', (-500, 800)),
+                              ('av_pts_skew_ms', (500, -800))):
+            light, heavy = (base(**{field: v}) for v in values)
+            self.assertGreater(neutral, light)
+            self.assertGreater(light, heavy)
+        for options in (dict(first_idr_ms=-1), dict(first_idr_ms=500), dict(interlaced=1)):
+            self.assertLess(base(**options), neutral)
 
     def test_coverage_and_clean_line_count_use_the_same_window_as_lineups(self):
         row = self.activate(ratio=.33)
@@ -1074,6 +1256,56 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.verifier._clean_line_counts(['CCTV1']), {'CCTV1': 3})
         self.assertNotIn(rows[-1]['id'], [r['id'] for r in self.health._throughput_targets()])
 
+    def test_hub_and_static_routes_keep_diverse_rank_even_at_score_floor(self):
+        for i, landing in enumerate(('a.cdn.example.com.cn:8000', 'B.example.com.cn.:8443',
+                                     'a.other.com.cn')):
+            row = self.activate(ROOT+str(i), host=landing)
+            self.db.execute('UPDATE sources SET score=? WHERE id=?', (900 - i * 100, row['id']))
+        self.health.rebuild_lineups()
+        expected = [ROOT+'0', ROOT+'2', ROOT+'1']
+        builder = OutputBuilder(self.cfg, self.db)
+        items = builder._collect_items()
+        self.assertEqual(items[0]['urls'], expected)
+        self.assertEqual(builder.render_m3u(items).splitlines()[-1], expected[0])
+        lines = builder._collect_media3_items()[0]['lines']
+        self.assertEqual([(r['url'], r['rank']) for r in lines], list(zip(expected, (1, 2, 3))))
+        hub = Hub(self.cfg, self.db)
+        for scores in ([900, 700, 699], [3, 2, 1]):
+            routes = hub.build_subscription(caps='hls-ts')['channels'][0]['routes']
+            self.assertEqual([r['url'] for r in routes], expected)
+            self.assertEqual([r['score'] for r in routes], scores)
+            self.assertTrue(all(type(r['score']) is int for r in routes))
+            if scores[0] == 900:
+                self.assertEqual([r['score'] for r in self.db.query('SELECT score FROM sources ORDER BY id')],
+                                 [900, 800, 700])
+                self.db.execute('UPDATE sources SET score=0')
+
+    def test_throughput_refreshes_redirected_landing_network_in_one_download(self):
+        sources = [self.activate('https://short%d.invalid/start' % i, host='old%d.invalid' % i,
+                                 ratio=.02) for i in range(3)]
+        net = NetClient(self.cfg)
+        edges = ('192.0.2.1:443', '192.0.2.98:8080', '198.51.100.8')
+
+        def fetch(url, **kwargs):
+            i = int(url.split('short')[1][0])
+            if url.endswith('/start'):
+                return 200, MEDIA, '', url
+            self.assertTrue(kwargs['require_complete'])
+            return 200, b'media', '', 'https://' + edges[i] + '/file'
+
+        monitor = HealthMonitor(self.cfg, self.db, net)
+        with patch.object(net, 'fetch_ex', side_effect=fetch) as calls:
+            summary = monitor._run_throughput_round(2)
+            self.assertEqual(calls.call_count, 9)
+            self.assertEqual(summary['ok'], 3)
+        landing = [self.db.get_meta('landing:' + str(r['id'])) for r in sources]
+        self.assertEqual(landing[0], landing[1])
+        self.assertNotEqual(landing[1], landing[2])
+        self.assertTrue(all(len(value) == 64 for value in landing))
+        monitor.rebuild_lineups()
+        routes = Hub(self.cfg, self.db).build_subscription(caps='hls-ts')['channels'][0]['routes']
+        self.assertEqual([r['url'] for r in routes], [sources[i]['url'] for i in (0, 2, 1)])
+
     def test_rotation_and_dead_backoff_cleanup(self):
         rows = [self.activate(ROOT+str(i)) for i in range(14)]
         self.health.rebuild_lineups()
@@ -1125,7 +1357,22 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
         self.assertEqual(len(self.db.query('SELECT * FROM source_origins WHERE source_id=?',
                                            (row['id'],))), 2)
-        self.assertEqual(schema.SCHEMA_VERSION, 12)
+        self.assertEqual(schema.SCHEMA_VERSION, 13)
+
+    def test_feedback_cannot_reintroduce_pre_verification_outages_into_scores(self):
+        row = self.activate(ratio=.02)
+        self.db.executemany("INSERT INTO throughput_checks(source_id,ts,ok) VALUES (?,'2000',0)",
+                            [(row['id'],)] * 2)
+        self.db.execute("INSERT INTO health_checks(source_id,ts,alive,latency_ms) VALUES (?,'2000',1,5000)",
+                        (row['id'],))
+        self.health.rebuild_lineups()
+        hub = Hub(self.cfg, self.db)
+        hub.record_feedback({'results': [dict(outcome='fail', url_key=row['url_key'])]})
+        self.health.apply_throughput_scores()
+        self.health.rebuild_lineups()
+        self.assertEqual(self.db.query_one('SELECT score,quality_tier FROM sources'),
+                         dict(score=row['score'], quality_tier='qualified'))
+        self.assertEqual(self.db.query_one('SELECT source_id FROM lineups')['source_id'], row['id'])
 
     def test_hub_feedback_reverification_and_status(self):
         row = self.activate()

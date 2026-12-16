@@ -54,6 +54,7 @@ import com.kantv.app.diagnostics.PlaybackFeedbackCollector
 import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.playback.MainThreadRetryScheduler
 import com.kantv.app.playback.Media3PlaybackEngine
+import com.kantv.app.playback.hasPlaybackNetwork
 import com.kantv.app.playback.AdaptivePlaybackEngine
 import com.kantv.app.playback.PictureMode
 import com.kantv.app.playback.PlaybackEngineFactory
@@ -180,7 +181,6 @@ class MainActivity : AppCompatActivity() {
     // 宿主事实（播放状态、屏幕/菜单、抓帧目标、提示渲染）经构造参数注入，这里只持有并委托。
     // Fixed for this Activity instance; a new test launch is required to change the control.
     private var debugDisablePixelCopy = false
-    private var debugDirectHls = false
     private val nativeDiagnostics by lazy {
         NativeDiagnosticsSampler(
             context = this,
@@ -287,7 +287,6 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         if (BuildConfig.DEBUG) {
             debugDisablePixelCopy = intent.getBooleanExtra("debug_disable_pixel_copy", false)
-            debugDirectHls = intent.getBooleanExtra("debug_direct_hls", false)
             runCatching {
                 android.util.Log.d(
                     "KanTvGlControl",
@@ -319,7 +318,7 @@ class MainActivity : AppCompatActivity() {
             engineFactory = PlaybackEngineFactory {
                 AdaptivePlaybackEngine(
                     media3Factory = PlaybackEngineFactory {
-                        Media3PlaybackEngine(this, playerView, debugDirectHls = debugDirectHls)
+                        Media3PlaybackEngine(this, playerView)
                     },
                     onKernelChanged = ::showPlaybackKernel,
                 )
@@ -360,12 +359,14 @@ class MainActivity : AppCompatActivity() {
             },
             // 同一会话自动换源时结算上一条线路，切到非 Hub 来源后停止归因。
             onActiveSourceChanged = { request ->
+                playerView.setKeepContentOnPlayerReset(false)
                 if (request.hubUrlKey != activeFeedbackUrlKey) {
                     finishHubFeedback()
                     activeChannel?.let { beginHubFeedback(it, request) }
                 }
             },
             onPlaybackStable = localRouteHealth::recordStable,
+            isNetworkAvailable = { hasPlaybackNetwork() },
             onSourceAttemptFailed = { request, _ -> localRouteHealth.recordFailure(request) },
             onNativeSourceFailed = { request, kind ->
                 if (request.hubUrlKey != null && request.hubUrlKey == activeFeedbackUrlKey) {
@@ -694,6 +695,8 @@ class MainActivity : AppCompatActivity() {
      * 3. 失败后触发一次进程内枢纽快速同步，有新订阅时自动重试一次，彻底失败时优雅回退。
      */
     private fun handlePlaybackStateChanged(state: PlaybackUiState) {
+        // Only bridge a normal channel change. Stop, failure and recovery restore the shutter.
+        if (state !is PlaybackUiState.Loading) playerView.setKeepContentOnPlayerReset(false)
         when (state) {
             is PlaybackUiState.Loading -> {
                 pendingTerminalFallback = null
@@ -1168,6 +1171,7 @@ class MainActivity : AppCompatActivity() {
         currentAttemptRouteSnapshots = emptyList()
         pendingPlayOnStart = null
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
+        playerView.setKeepContentOnPlayerReset(currentPlaybackState is PlaybackUiState.Ready)
         val selection = coordinator.beginSelection(channel.id)
         // beginSelection 使用 notifyIdle=false 软停旧流；此处复位状态并显式释放播放占用标志，
         // 既避免 showFullscreen() 误渲染旧频道的 Ready 状态，也让挂起订阅在读取新线路前落地。
@@ -1205,7 +1209,7 @@ class MainActivity : AppCompatActivity() {
             ),
         )
         scope.launch {
-            withContext(Dispatchers.IO) {
+            val requests = withContext(Dispatchers.IO) {
                 runCatchingUnlessCancelled {
                     HubWiring.applyDeferredIfAny(
                         context = this@MainActivity,
@@ -1213,8 +1217,10 @@ class MainActivity : AppCompatActivity() {
                         playbackActive = PlaybackActivityFlag::isActive,
                     )
                 }
+                // Read the current row after applying pending updates. Even a Hub identity can
+                // include merged M3U sources or a retired URL that must stay excluded.
+                repository.playbackRequests(channel.id)
             }
-            val requests = withContext(Dispatchers.IO) { repository.playbackRequests(channel.id) }
             if (isFinishing || isDestroyed || !coordinator.isSelectionPending(selection)) return@launch
             if (!activityStarted) {
                 pendingPlayOnStart = PendingPlay(selection, channel, manualSource)

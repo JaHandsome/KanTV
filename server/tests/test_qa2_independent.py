@@ -505,11 +505,12 @@ class TestV5ToV6MigrationSynthetic(unittest.TestCase):
         db.migrate(cfg.settings)                       # v5 -> v6
         cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
         self.assertEqual(len(pre_cols), 26)
-        self.assertEqual(len(cols), 41)
+        self.assertEqual(len(cols), 46)
         self.assertEqual([c for c in cols if c not in pre_cols], [
             'drm_key', 'base_score', 'width', 'height', 'fps', 'bitrate_kbps', 'video_codec',
             'audio_codec', 'has_audio', 'quality_label', 'quality_tier', 'ttfb_ms',
-            'media_verified_at', 'dead_since', 'dead_backoff_until'])
+            'media_verified_at', 'dead_since', 'dead_backoff_until', 'startup_ms', 'interlaced',
+            'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'])
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))  # v9（含 v7 playback_reports）
         self.assertEqual(db.query_one('SELECT COUNT(*) c FROM sources')['c'], pre_rows)
         self.assertEqual(db.query_one(
@@ -520,7 +521,7 @@ class TestV5ToV6MigrationSynthetic(unittest.TestCase):
         self.assertIn('uq_sources_url', idx)
         db.migrate(cfg.settings)                       # 幂等
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
-        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 41)
+        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 46)
         db.close()
         shutil.rmtree(tmp, ignore_errors=True)
 

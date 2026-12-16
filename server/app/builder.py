@@ -16,7 +16,7 @@ import time
 
 from app.db import DELIVERABLE_PROFILES, utcnow
 from app.delivery import (collect_deliverable_lines, deliverable_container,
-                          lineup_slot_counts, migration_waiting, parse_clearkey)
+                          lineup_slot_counts, media3_deliverable_route, migration_waiting, parse_clearkey)
 from app.hub import Hub
 from app.logutil import get_logger
 from app.parser import clearkey_kid
@@ -59,14 +59,19 @@ class OutputBuilder(object):
         urls_by_key = {}
         slot_count = lineup_slot_counts(self.db, channels)
         allowed = set(profiles)
+
+        def direct_route(row):
+            return media3_deliverable_route(row['container'], row['encryption'], row['drm'],
+                                            row['url']) in ('hls-ts', 'hls-aes128')
+
         # 先看全部 profile 的 lineups，才能分辨「名额被其它画像占满」和「本来就没排满」。
         rows = self.db.query(
-            'SELECT l.channel_key AS k, s.url AS url, s.profile AS profile '
+            'SELECT l.channel_key AS k, s.url, s.profile, s.container, s.encryption, s.drm '
             'FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'ORDER BY l.channel_key, l.rank')
         for r in rows:
-            if r['profile'] in allowed:
+            if r['profile'] in allowed and direct_route(r):
                 urls_by_key.setdefault(r['k'], []).append(r['url'])
 
         # 回退补 sources：没有 lineups，或快照已满但 direct 被滤短。
@@ -87,13 +92,14 @@ class OutputBuilder(object):
         if short:
             key_marks = ','.join('?' * len(short))
             rows = self.db.query(
-                'SELECT channel_key, url FROM sources WHERE channel_key IN (%s) '
+                'SELECT channel_key, url, container, encryption, drm FROM sources WHERE channel_key IN (%s) '
                 "AND status='active' AND av LIKE 'video%%' AND COALESCE(quality_tier,'') NOT IN ('pending','slow','rejected') AND profile IN (%s) "
                 'ORDER BY channel_key, score DESC, id ASC' % (key_marks, marks),
                 tuple(short) + tuple(profiles))
             grouped = {}
             for r in rows:
-                grouped.setdefault(r['channel_key'], []).append(r['url'])
+                if direct_route(r):
+                    grouped.setdefault(r['channel_key'], []).append(r['url'])
             for key in short:
                 have = list(urls_by_key.get(key) or [])
                 seen_urls = set(have)

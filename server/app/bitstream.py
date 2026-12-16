@@ -2,10 +2,15 @@
 import re
 
 VIDEO = {1: 'MPEG1', 2: 'MPEG2', 0x1b: 'H.264', 0x24: 'H.265', 0xdb: 'H.264'}
-AUDIO = {3: 'MP3', 4: 'MP3', 15: 'AAC', 17: 'AAC(LATM)', 0x81: 'AC3', 0x87: 'EAC3', 0xcf: 'AAC'}
+AUDIO = {3: 'MP2', 4: 'MP2', 15: 'AAC', 17: 'AAC(LATM)', 0x81: 'AC3', 0x87: 'EAC3', 0xcf: 'AAC'}
+_TS_LIMIT = 32 << 20
 _ES_LIMIT = 4 << 20
 _SPS_WINDOW = 65536 + 4  # Keep a split Annex B prefix and the longest SPS we decode.
 _NAL_START = re.compile(b'\0\0\1(?=[\x07\x27\x47\x67\x42\x43])')
+_KEY_NAL = {
+    'H.264': re.compile(b'\0\0\1[\x05\x25\x45\x65]'),  # nal_unit_type 5
+    'H.265': re.compile(b'\0\0\1[\x20-\x2f]'),          # IRAP 16..23
+}
 _MPEG_RATES = (None, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60)
 _ERRORS = (ValueError, TypeError, IndexError, OverflowError, ZeroDivisionError, BufferError)
 
@@ -132,7 +137,10 @@ def parse_h264_sps(nal):
         if b.read():
             w -= (b.ue() + b.ue()) * (2 if chroma in (1, 2) else 1)
             h -= (b.ue() + b.ue()) * (2 if chroma == 1 else 1)
-        return _dimensions(w, h * (2 - frame), _vui(b))
+        dims = _dimensions(w, h * (2 - frame), _vui(b))
+        if dims:
+            dims['interlaced'] = 1 - frame
+        return dims
     except _ERRORS:
         return None
 
@@ -210,7 +218,7 @@ def parse_h265_sps(nal):
 
 def _info(video=None, audio=None, dims=None):
     result = dict(video_codec=video, audio_codec=audio, has_video=bool(video),
-                  has_audio=bool(audio), width=None, height=None, fps=None)
+                  has_audio=bool(audio), width=None, height=None, fps=None, interlaced=None)
     result.update(dims or {})
     return result
 
@@ -299,8 +307,37 @@ def _es_dimensions(es, video):
     return video, None
 
 
+def _pes_pts(pes):
+    """90 kHz, 33 bits. Reject missing timestamps and malformed marker bits."""
+    flags = pes[7] >> 6
+    if flags < 2 or pes[8] < 5 or pes[6] >> 6 != 2:
+        return None
+    a, b, c, d, e = pes[9:14]
+    if a >> 4 != flags or not (a & c & e & 1):
+        return None
+    return ((a & 14) << 29) | (b << 22) | ((c & 254) << 14) | (d << 7) | (e >> 1)
+
+
+def _pts_delta(current, previous):
+    return ((current - previous + (1 << 32)) % (1 << 33)) - (1 << 32)
+
+
+def audio_pts_jump(current, previous):
+    # Compare in ticks before rounding, including at a segment boundary.
+    return not -50 * 90 <= _pts_delta(current, previous) <= 180 * 90
+
+
+def _mpeg_audio_layer(data):
+    for i in range(len(data) - 3):
+        if data[i] != 255 or data[i + 1] & 224 != 224:
+            continue
+        version, layer = (data[i + 1] >> 3) & 3, (data[i + 1] >> 1) & 3
+        if version != 1 and layer and data[i + 2] >> 4 != 15 and data[i + 2] & 12 != 12:
+            return ('MP3', 'MP2', 'MP1')[layer - 1]
+
+
 def inspect_ts(data):
-    """Parse TS PSI and count only PES headers at payload unit starts."""
+    """One bounded TS pass. Measure the first video and audio PIDs independently."""
     if not isinstance(data, (bytes, bytearray)) or len(data) < 188:
         return None
     pmts, streams, buffers = set(), {}, {}
@@ -310,13 +347,21 @@ def inspect_ts(data):
     dims = None
     es_bytes = 0
     next_scan = _SPS_WINDOW
-    video_pid = None
+    video_pid = audio_pid = None
+    headers = {}
+    audio_prefix = None
+    first_video = first_audio = first_valid_audio = last_audio = None
+    video_pts = jumps = idr_ms = None
+    key_pattern = None
+    key_seen = False
+    nal_tail = b''
     start = next((i for i in range(min(188, len(data) - 187)) if data[i] == 71
                   and (i + 376 > len(data) or data[i + 188] == 71)), None)
     if start is None:
         return None
-    for i in range(start, len(data) - 187, 188):
-        if dims and not buffers and not data[i + 1] & 64:
+    for i in range(start, min(len(data), _TS_LIMIT) - 187, 188):
+        if (dims and (first_video is None or key_seen) and audio_prefix is None
+                and not buffers and not headers and not data[i + 1] & 64):
             continue  # Keep counting PES starts, without copying more video payload.
         p = data[i:i + 188]
         if p[0] != 71 or p[1] & 128 or p[3] & 192 or not p[3] & 16:
@@ -337,18 +382,58 @@ def inspect_ts(data):
             continue
         vc, ac, _ = streams.get(pid, (None, None, False))
         if pusi:
-            if len(payload) < 9 or payload[:3] != b'\0\0\1':
+            headers.pop(pid, None)
+        elif pid in headers:
+            payload = headers.pop(pid) + payload
+            pusi = True
+        if pusi:
+            if len(payload) >= 3 and payload[:3] != b'\0\0\1':
+                continue
+            if len(payload) < 9 or len(payload) < 9 + payload[8]:
+                headers[pid] = payload  # At most 9 + 255 bytes per incomplete PES header.
                 continue
             sid = payload[3]
             if 0xe0 <= sid <= 0xef and (vc or not streams):
                 vids += 1
-                video = vc or video
+                pts = _pes_pts(payload)
                 if video_pid is None:
                     video_pid = pid
+                    first_video = pts
+                    key_pattern = _KEY_NAL.get(vc)
+                if pid == video_pid:
+                    video = vc or video
+                    video_pts = pts
+                    nal_tail = b''
             elif (0xc0 <= sid <= 0xdf or (sid == 0xbd and ac)) and (ac or not streams):
                 auds += 1
-                audio = ac or audio
+                pts = _pes_pts(payload)
+                if audio_pid is None:
+                    audio_pid, audio = pid, ac
+                    first_audio = pts
+                    if ac == 'MP2':
+                        audio_prefix = b''
+                elif pid == audio_pid:
+                    audio_prefix = None
+                if pid == audio_pid and pts is not None:
+                    if last_audio is not None:
+                        jumps = (jumps or 0) + audio_pts_jump(pts, last_audio)
+                    else:
+                        first_valid_audio = pts
+                    last_audio = pts
             payload = payload[9 + payload[8]:]
+        if pid == audio_pid and audio_prefix is not None:
+            audio_prefix += payload[:512 - len(audio_prefix)]
+            layer = _mpeg_audio_layer(audio_prefix)
+            if layer or len(audio_prefix) >= 512:
+                audio = layer or audio
+                audio_prefix = None
+        if pid == video_pid and first_video is not None and not key_seen and key_pattern:
+            chunk = nal_tail + payload
+            if key_pattern.search(chunk):
+                key_seen = True
+                if video_pts is not None:
+                    idr_ms = round(_pts_delta(video_pts, first_video) / 90)
+            nal_tail = chunk[-3:]
         if pid == video_pid and not dims and es_bytes < _ES_LIMIT:
             payload = payload[:_ES_LIMIT - es_bytes]
             es.extend(payload)
@@ -365,6 +450,14 @@ def inspect_ts(data):
     if es and not dims:
         video, dims = _es_dimensions(es, video)
     result = _info(video, audio, dims)
+    if audio_pid in streams and streams[audio_pid][1] == 'MP2':
+        streams[audio_pid] = (None, audio, False)
+    if not key_seen and first_video is not None and key_pattern and len(data) <= _TS_LIMIT:
+        idr_ms = -1
+    skew = (round(_pts_delta(first_audio, first_video) / 90)
+            if first_audio is not None and first_video is not None else None)
+    result.update(first_idr_ms=idr_ms, av_pts_skew_ms=skew, audio_pts_jumps=jumps,
+                  first_audio_pts=first_valid_audio, last_audio_pts=last_audio if len(data) <= _TS_LIMIT else None)
     types = [v + '视频' if v else a for v, a, _ in streams.values() if v or a]
     if any(protected for _, _, protected in streams.values()):
         result['sample_aes'] = True

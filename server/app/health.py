@@ -1,5 +1,4 @@
 """Tiered liveness probes and throughput-aware Media3 lineup selection."""
-import hashlib
 import re
 import xml.etree.ElementTree as ET
 import time
@@ -8,9 +7,8 @@ from urllib.parse import urljoin
 
 from app.config import DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
-from app.delivery import active_routes, channel_scope, media3_deliverable_route, pending_channels
+from app.delivery import active_routes, channel_scope, landing_key, media3_deliverable_route, pending_channels
 from app.manifests import best_variant, dash_track, parse_media_playlist
-from app.urlkey import host
 from app.logutil import get_logger, redact_exc
 from app.net import NetBodyLimitError, NetClient, completed_probes, stopping
 from app.throughput import (THROUGHPUT_REALTIME_RATIO, is_slow_window,
@@ -230,7 +228,7 @@ class HealthMonitor(object):
 
     # ---------- 分片吞吐探测（v10） ----------
     def probe_throughput(self, row):
-        """完整 HLS/DASH 分片的总下载耗时除以总播放时长。"""
+        """完整分片下载比。成功时把末片落点摘要带回本轮独占的 row，留给主线程批量写库。"""
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
@@ -277,12 +275,13 @@ class HealthMonitor(object):
             # 单调钟避免系统校时拉长下载耗时。
             t0 = time.monotonic()
             try:
-                fetch_complete = getattr(self.net, 'fetch_complete', None)
-                if fetch_complete is not None:
-                    _st, data, _ct = fetch_complete(
-                        seg_url, ua=ua, limit=max_bytes, timeout=seg_timeout)
+                fetch_ex = getattr(self.net, 'fetch_ex', None)
+                if fetch_ex is not None:
+                    _st, data, _ct, landed = fetch_ex(
+                        seg_url, ua=ua, limit=max_bytes, timeout=seg_timeout, require_complete=True)
                 else:
                     # 兼容历史测试桩；没有完成标志时触顶只能视作证据不足。
+                    landed = seg_url
                     _st, data, _ct = self.net.fetch(
                         seg_url, ua=ua, limit=max_bytes, timeout=seg_timeout)
                     if len(data) >= max_bytes:
@@ -304,6 +303,7 @@ class HealthMonitor(object):
         if len(durations) != len(picked):
             return 0, None, None, download_total, last_err or '不完整分片'
         duration_total = sum(durations)
+        row['sampled_landing'] = landing_key(landed or seg_url)
         return 1, download_total / duration_total, duration_total, download_total, ''
 
     def _throughput_targets(self):
@@ -369,6 +369,8 @@ class HealthMonitor(object):
         if results:
             rows = [(sid, now, seg_ms, dl_ms, ratio, ok, reason)
                     for sid, ok, ratio, seg_ms, dl_ms, reason in results]
+            landings = [(r['sampled_landing'], r['id'], r['url']) for r in targets
+                        if r.get('sampled_landing') and r['sampled_landing'] != r['landing']]
             with self.db.transaction() as conn:
                 self.db.mark_non_deliverable()
                 try:
@@ -396,6 +398,10 @@ class HealthMonitor(object):
                             ok_count += 1
                         else:
                             fail_count += 1
+                # 探测期间若源被移除或替换，不把旧落点挂到新源上。
+                if landings:
+                    conn.executemany("""INSERT OR REPLACE INTO meta(key,value)
+                        SELECT 'landing:' || id, ? FROM sources WHERE id=? AND url=?""", landings)
         updated = self.apply_throughput_scores()
         summary = {'probed': len(results), 'ok': ok_count, 'fail': fail_count}
         self._last_throughput_updated = updated
@@ -406,7 +412,7 @@ class HealthMonitor(object):
         """按最近 window 次吞吐检查折算 sources.score（值变化才 UPDATE）。
 
         最近 window 次检查取中位数，ok=0 按 2.0 计入。默认三次窗口内两次
-        达到 0.95 即判慢，两次低于门槛即可恢复。新 score = round(base_score x factor)。
+        达到 0.95 即判慢，两次低于门槛即可恢复。最近的高延迟和断片只叠加排序折扣。
         base_score 是 v10 迁移时从 score 快照的"纯净基线"（防复利漂移），
         为 NULL（迁移后新入库源）时用当前 score 并顺手回填。
         只在 score 实际变化时 UPDATE，避免每轮无意义写放大。
@@ -419,22 +425,29 @@ class HealthMonitor(object):
         realtime = float(h.get('throughput_realtime_ratio',
                                THROUGHPUT_REALTIME_RATIO))
         updates = []
-        for r in active_routes(self.db, window=window):
+        for r in active_routes(self.db, window=window, recent_checks=True):
             ratios = r['ratios']
-            if not ratios:
+            latency = r['latency_ms']
+            delayed = latency is not None and latency >= 2500
+            if not ratios and latency is None:
                 continue
             factor = throughput_window_factor(ratios, realtime)
+            if delayed:
+                factor *= 0.8
+            if r['latest_ok'] == 0:
+                factor *= 0.75
             base = r['base_score']
             if base is None:
                 base = r['score']
             new_score = max(0, min(1000, round(float(base) * factor)))
             tier = r['quality_tier']
-            if tier not in ('pending', 'rejected'):
+            if ratios and tier not in ('pending', 'rejected'):
                 if is_slow_window(ratios, self._ratio_limit()):
                     tier = 'slow'
                 elif tier == 'slow':
                     tier = 'qualified'
-            if new_score == r['score'] and r['base_score'] is not None and tier == r['quality_tier']:
+            if (new_score == r['score'] and tier == r['quality_tier']
+                    and (r['base_score'] is not None or not ratios)):
                 continue
             updates.append((new_score, base, tier, r['id']))
         if updates:
@@ -448,7 +461,7 @@ class HealthMonitor(object):
         return self.cfg.settings.get('quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)
 
     def rebuild_lineups(self):
-        """One smooth route per landing host before filling remaining slots."""
+        """Prefer one eligible route per landing group before filling remaining slots."""
         now = utcnow()
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         channels = [k for k in (self.cfg.channels.get('channels') or []) if k]
@@ -464,7 +477,7 @@ class HealthMonitor(object):
             key = row['channel_key']
             if row['quality_tier'] == 'qualified':
                 preserve.discard(key)
-            landing = row['landing'] or hashlib.sha256(host(row['url']).lower().encode()).hexdigest()
+            landing = row['landing'] or landing_key(row['url'])
             seen = hosts.setdefault(key, set())
             bucket = overflow if landing in seen else grouped
             bucket.setdefault(key, []).append(row)
@@ -629,11 +642,14 @@ class HealthMonitor(object):
         tp_updated = 0
         if stopping(self.net):
             return stats
-        if h.get('throughput_enabled') and rnd % tp_every == 0:
+        if h.get('throughput_enabled'):
             try:
-                self._last_throughput_updated = 0
-                self._run_throughput_round(rnd)
-                tp_updated = int(getattr(self, '_last_throughput_updated', 0))
+                if rnd % tp_every == 0:
+                    self._last_throughput_updated = 0
+                    self._run_throughput_round(rnd)
+                    tp_updated = self._last_throughput_updated
+                else:
+                    tp_updated = self.apply_throughput_scores()
             except Exception as e:  # noqa: BLE001 - 吞吐失败不影响本轮线路重排
                 log.error('吞吐探测轮 %d 异常: %s', rnd, redact_exc(e))
         if stopping(self.net):

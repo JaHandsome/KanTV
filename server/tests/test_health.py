@@ -429,9 +429,9 @@ class TestHealth(unittest.TestCase):
 
     def test_median_window_thresholds_and_stricter_limits(self):
         for ratios, median, slow, factor in (
-                ([], None, False, 1), ([.86], .86, False, .55), ([1.11], 1.11, True, .05),
-                ([.5, 1], .75, False, .55), ([2, .52, .69], .69, False, .75),
-                ([1.8, 2, .52], 1.8, True, .05), ([.34, .37, 2], .37, False, .9)):
+                ([], None, False, 1), ([.86], .86, False, .32), ([1.11], 1.11, True, .05),
+                ([.5, 1], .75, False, .50), ([2, .52, .69], .69, False, .68),
+                ([1.8, 2, .52], 1.8, True, .05), ([.34, .37, 2], .37, False, .84)):
             with self.subTest(ratios=ratios):
                 self.assertEqual(effective_window_ratio(ratios), median)
                 self.assertEqual(is_slow_window(ratios), slow)
@@ -455,12 +455,39 @@ class TestHealth(unittest.TestCase):
             self.assertEqual(saved, dict(quality_tier=tier, score=score, base_score=100))
             self.assertEqual(bool(self.db.query('SELECT 1 FROM lineups')), tier == 'qualified')
 
-        check(.52, 'qualified', 90)
-        check(.69, 'qualified', 75)
-        check(None, 'qualified', 75)
+        check(.52, 'qualified', 84)
+        check(.69, 'qualified', 68)
+        check(None, 'qualified', 51)
         check(1.8, 'slow', 5)
         check(.34, 'slow', 5)
-        check(.37, 'qualified', 90)
+        check(.37, 'qualified', 84)
+
+    def test_latest_handshake_and_failed_segment_stack_without_score_drift(self):
+        sid = self._add('http://x/live.m3u8', score=800)
+        monitor = self._monitor([])
+        now = utcnow()
+        self.db.executemany('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,.03,1)',
+                            [(sid, now)] * 2)
+
+        def handshake(ms):
+            self.db.execute('INSERT INTO health_checks(source_id,ts,alive,latency_ms) VALUES (?,?,1,?)',
+                            (sid, now, ms))
+
+        def check(score):
+            monitor.apply_throughput_scores()
+            self.assertEqual(monitor.apply_throughput_scores(), 0)
+            self.assertEqual(self.db.query_one('SELECT score,base_score FROM sources WHERE id=?', (sid,)),
+                             dict(score=score, base_score=800))
+
+        check(800)
+        handshake(2500)
+        check(640)
+        self.db.execute('INSERT INTO throughput_checks(source_id,ts,ok) VALUES (?,?,0)', (sid, now))
+        check(480)
+        handshake(2499)
+        check(600)
+        self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,.02,1)', (sid, now))
+        check(800)
 
     def test_throughput_targets_one_query_preserves_channel_order_and_cap(self):
         """吞吐目标一次取回：按清单顺序拼接，频道内 score DESC / id ASC，名额=max_lines+候补。"""

@@ -24,6 +24,12 @@ data class DiagnosticEvent(
     val code: Int?,
 )
 
+// The diagnostic journal has a fixed vocabulary, including historical proxy outcomes.
+enum class PrefetchOutcome {
+    INDEPENDENT_SEGMENTS, VERIFIED_BOOTSTRAP, UNVERIFIED_BOOTSTRAP, UNSUPPORTED_CODEC,
+    UNSUPPORTED_PLAYLIST, DOWNLOAD_FAILED, VERIFICATION_TIMEOUT, CANCELLED, NOT_APPLICABLE,
+}
+
 data class PlaybackDiagnosticSnapshot(
     val sessionId: Long,
     val channelId: String,
@@ -73,7 +79,7 @@ data class PlaybackDiagnosticSnapshot(
     val rebufferTotalMs: Long = 0L,
     /** Last audio clock already accounted for by the sampler; never exposed as media content. */
     val lastAudioClockMs: Long = -1L,
-    /** HLS prefetch startup counters and enumerated outcome. */
+    /** Reserved diagnostic fields. Direct playback has no prefetch measurements. */
     val prefetchQueued: Int = -1,
     val prefetchReady: Int = -1,
     val prefetchFailed: Int = -1,
@@ -82,7 +88,7 @@ data class PlaybackDiagnosticSnapshot(
     val prefetchCapMs: Long = -1L,
     val prefetchSegmentCount: Int = -1,
     val prefetchTargetDurationMs: Long = -1L,
-    val prefetchOutcome: PrefetchStartupPolicy.StartupOutcome? = null,
+    val prefetchOutcome: PrefetchOutcome? = null,
     /** Frames the video pipeline produced, and how many arrived before any rendered picture. */
     val frameAdvanceCount: Long = 0L,
     val framesAdvancedBeforeFirstFrame: Long = 0L,
@@ -305,17 +311,9 @@ class PlaybackDiagnostics(
             is PlaybackTechnicalUpdate.StreamDeliverySelected -> snapshot.copy(
                 streamDeliveryStrategy = update.strategy,
                 streamDeliveryReason = update.reason,
-            )
-            is PlaybackTechnicalUpdate.PrefetchStartup -> snapshot.copy(
-                prefetchQueued = update.queued,
-                prefetchReady = update.ready,
-                prefetchFailed = update.failed,
-                prefetchCancelled = update.cancelled,
-                prefetchWaitMs = update.waitMs,
-                prefetchCapMs = update.capMs,
-                prefetchSegmentCount = update.segmentCount,
-                prefetchTargetDurationMs = update.targetDurationMs,
-                prefetchOutcome = update.outcome,
+                prefetchOutcome = if (update.strategy == StreamDeliveryStrategy.DIRECT) {
+                    PrefetchOutcome.NOT_APPLICABLE
+                } else null,
             )
         }
     }
