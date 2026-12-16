@@ -738,7 +738,11 @@ class MainActivity : AppCompatActivity() {
     private fun handleBack(): Boolean {
         when (screen) {
             Screen.CHANNELS, Screen.CONTROLS, Screen.MENU -> resumeTelevision()
-            Screen.SETTINGS -> if (activeChannelId == null) showCurrentChannelList() else resumeTelevision()
+            Screen.SETTINGS -> if (PlaybackUxPolicy.shouldOpenChannelsFromSettingsBack(activeChannelId, webPlayerClosed)) {
+                showCurrentChannelList()
+            } else {
+                resumeTelevision()
+            }
             Screen.SUBSCRIPTIONS -> settingsPanel.showSettings()
             Screen.UPDATE -> settingsPanel.showSettings()
             Screen.ADVANCED -> settingsPanel.showSettings()
@@ -1140,10 +1144,10 @@ class MainActivity : AppCompatActivity() {
         com.kantv.app.diagnostics.HubFeedbackUploadWorker.schedule(this)
     }
 
-    private suspend fun restoreLastChannel() {
+    private suspend fun restoreLastChannel(expectedScreen: Screen = Screen.FULLSCREEN) {
         refreshRecentsAndFavoritesCache()
         val channel = preferences.resolveLastChannel(channels)
-        if (screen != Screen.FULLSCREEN) return
+        if (screen != expectedScreen) return
         if (channel == null) {
             showCurrentChannelList()
             return
@@ -1809,6 +1813,8 @@ class MainActivity : AppCompatActivity() {
     private fun finishImport(result: CatalogImportResult, origin: Screen) {
         when (result) {
             is CatalogImportResult.Imported -> {
+                osdHandler.removeCallbacks(hideStatusRunnable)
+                status.visibility = View.GONE
                 scope.launch {
                     defaultPlaylistMode = withContext(Dispatchers.IO) { repository.defaultPlaylistMode() }
                     com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
@@ -1831,7 +1837,7 @@ class MainActivity : AppCompatActivity() {
                     channels = ordered
                     activeChannelId = null
                     initialRestoreCompleted = true
-                    restoreLastChannel()
+                    restoreLastChannel(expectedScreen = origin)
                 }
             }
             is CatalogImportResult.Rejected -> showSettingsResult("没有找到可用频道，原频道列表已保留", origin)

@@ -1890,6 +1890,7 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
                     manage = { finishTo("settings") },
                     exit = { finishTo("exit") },
                     dismiss = ::dismissOverlay,
+                    switchChannel = if (loginMessageShown) ({ showOverlay(Overlay.CHANNELS) }) else null,
                 ).also { it.show() }
             }
         }

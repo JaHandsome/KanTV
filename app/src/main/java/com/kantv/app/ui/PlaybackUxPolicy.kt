@@ -405,6 +405,10 @@ internal object PlaybackUxPolicy {
             rawMessage
         }
 
+    /** From Settings, BACK returns to channel list when no active native playback exists or a web player was closed (avoiding login-loop re-entry). */
+    fun shouldOpenChannelsFromSettingsBack(activeChannelId: String?, webPlayerClosed: Boolean): Boolean =
+        activeChannelId == null || webPlayerClosed
+
     fun channelOsdContent(channelName: String, isFavorite: Boolean): String {
         val name = channelName.replace('\r', ' ').replace('\n', ' ').trim().ifBlank { "当前频道" }
         return if (isFavorite) "★ $name" else name

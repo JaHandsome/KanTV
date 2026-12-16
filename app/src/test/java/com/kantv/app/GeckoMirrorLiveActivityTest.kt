@@ -84,4 +84,10 @@ class GeckoMirrorLiveActivityTest {
             groups[1].channels.map { it.id },
         )
     }
+
+    @Test fun settingsBackOpensChannelListAfterWebPlayerClosesToPreventLoginLoop() {
+        assertTrue(PlaybackUxPolicy.shouldOpenChannelsFromSettingsBack(activeChannelId = null, webPlayerClosed = false))
+        assertTrue(PlaybackUxPolicy.shouldOpenChannelsFromSettingsBack(activeChannelId = "official:yicai", webPlayerClosed = true))
+        assertFalse(PlaybackUxPolicy.shouldOpenChannelsFromSettingsBack(activeChannelId = "hub:cctv1", webPlayerClosed = false))
+    }
 }
