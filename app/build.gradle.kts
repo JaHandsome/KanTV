@@ -23,15 +23,13 @@ check(ffmpegActualSha256 == ffmpegExpectedSha256) {
     "FFmpeg AAR SHA256 differs from provenance manifest: $ffmpegAarName"
 }
 
-val pairedDiagnosticEndpoint = providers.environmentVariable("KANTV_DIAGNOSTIC_ENDPOINT").orNull.orEmpty()
-val pairedDiagnosticToken = providers.environmentVariable("KANTV_DIAGNOSTIC_TOKEN").orNull.orEmpty()
 val pairedUpdateEndpoint = providers.environmentVariable("KANTV_UPDATE_ENDPOINT").orNull.orEmpty()
 val pairedUpdateToken = providers.environmentVariable("KANTV_UPDATE_TOKEN").orNull.orEmpty()
 // 枢纽（HUB CONTRACT v1）端点与回流 token。token 只经构建期环境变量注入，绝不入库。
 // 端点与 token 默认空串；仅注入端点的构建启用枢纽，通用构建不访问家庭服务。
 val pairedHubEndpoint = providers.environmentVariable("KANTV_HUB_ENDPOINT").orNull.orEmpty()
 val pairedHubToken = providers.environmentVariable("KANTV_HUB_FEEDBACK_TOKEN").orNull.orEmpty()
-// 仅当本次确实要构建 release 时才提示（不影响 debug/diagnostic 构建）。
+// 仅当本次确实要构建 release 时才提示（不影响 debug 构建）。
 val releaseBuildRequested = gradle.startParameter.taskNames.any { it.contains("Release") }
 val releaseKeystoreFile = providers.environmentVariable("KANTV_RELEASE_KEYSTORE_FILE").orNull.orEmpty()
 val releaseKeystorePassword = providers.environmentVariable("KANTV_RELEASE_KEYSTORE_PASSWORD").orNull.orEmpty()
@@ -126,26 +124,17 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             if (releaseSigningConfigured) signingConfig = signingConfigs.getByName("formalRelease")
-            buildConfigField("String", "DIAGNOSTIC_DEFAULT_ENDPOINT", buildConfigString(pairedDiagnosticEndpoint))
-            buildConfigField("String", "DIAGNOSTIC_DEFAULT_TOKEN", buildConfigString(pairedDiagnosticToken))
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
             // 枢纽回流 token 只在构建期经环境变量注入。缺失时回流通道会静默关闭
             // （Skipped("TOKEN_MISSING")），且无法在不重新构建的情况下补上——所以这里只给出
-            // 一条非致命提醒，绝不失败，也不影响 debug/diagnostic 构建。
+            // 一条非致命提醒，绝不失败，也不影响 debug 构建。
             if (releaseBuildRequested && pairedHubToken.isBlank()) {
                 logger.warn(
                     "KANTV_HUB_FEEDBACK_TOKEN 未注入：本次 release 发布后枢纽回流将静默关闭（TOKEN_MISSING），" +
                         "必须重新构建才能补上——建议本次一并注入该环境变量后重建 release 产物。"
-                )
-            }
-            if (releaseBuildRequested &&
-                (pairedDiagnosticEndpoint.isBlank() || pairedDiagnosticToken.isBlank())
-            ) {
-                logger.warn(
-                    "诊断端点或上传码未注入：本次 release 只会本地记录，不会自动上传。"
                 )
             }
         }

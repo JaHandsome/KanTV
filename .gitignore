@@ -54,7 +54,7 @@
 /server/docs/live.kodiprop.sample.m3u
 /server/docs/offline_targets*.json
 /server/docs/static_offline_targets*.json
-# 服务端根目录的现场输出留档（含真实签名地址）；_hub_accept*.sh 脚本与 _hub_contract_v11_block.md 可入库。
+# 服务端根目录的现场输出留档（含真实签名地址）；下方的 _hub_accept*.sh 亦已单独忽略，仅留本机。
 /server/_*.txt
 /server/_*.json
 # 服务端备份目录 / 隔离区 / Python 缓存

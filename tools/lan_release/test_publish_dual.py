@@ -184,7 +184,94 @@ class PublishTests(_Harness):
             publish.publish(str(self.staging), 'fake-host.invalid', str(self.target),
                             'com.kantv.app', _FAKE_CERT, socket.gethostname())
         self.assertEqual('ssh', calls[0][0])
+        # Receiver modules travel inside the stdin tar stream; remote argv stays < 1 KB (no E2BIG cliff).
+        self.assertLess(len(calls[0][-1].encode('utf-8')), 1024)
         self.assert_preserved()
+
+    def test_rollback_restores_previous_manifests_preserving_modes_and_apks(self):
+        for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
+            (self.target / name).chmod(mode)
+        saved_name = self.apply(activate=True)
+        for name in publish.MANIFEST_NAMES:
+            self.assertEqual(54, release.load_manifest_file(str(self.target / name))['versionCode'])
+
+        restored = publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
+        self.assertEqual(saved_name, restored)
+        self.assert_preserved()
+        for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
+            self.assertEqual(53, release.load_manifest_file(str(self.target / name))['versionCode'])
+            self.assertEqual(mode, (self.target / name).stat().st_mode & 0o777)
+        # Candidate directory, rollback snapshots, and v54 APKs remain intact for audit.
+        self.assertTrue((self.target / 'candidates' / saved_name).is_dir())
+        self.assertTrue((self.target / 'com.kantv.app-v54-arm64-v8a.apk').is_file())
+
+    def test_rollback_rejects_traversal_symlinks_tampered_apk_and_pin_mismatch(self):
+        saved_name = self.apply(activate=True)
+        for bad_name in ('', '.', '..', '../outside', 'a/b', 'a\\b'):
+            with self.assertRaises(release.ManifestError):
+                publish.rollback_candidate(self.target, bad_name, 'com.kantv.app', _FAKE_CERT)
+
+        for app, cert in [('com.other.app', _FAKE_CERT), ('com.kantv.app', 'b' * 64)]:
+            with self.assertRaises(release.ManifestError):
+                publish.rollback_candidate(self.target, saved_name, app, cert)
+
+        with self.assertRaises(release.ManifestError):
+            publish.receive_rollback(self.target, saved_name, 'com.kantv.app', _FAKE_CERT, 'wrong-host.invalid')
+
+        # Damaged rollback target APK blocks rollback cleanly without modifying v54 manifests.
+        (self.target / 'com.kantv.app-v53-arm64-v8a.apk').write_bytes(b'corrupted-v53')
+        with self.assertRaises(release.ManifestError) as error:
+            publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
+        self.assertIn(error.exception.code, (release.REASON_SIZE, release.REASON_HASH))
+        for name in publish.MANIFEST_NAMES:
+            self.assertEqual(54, release.load_manifest_file(str(self.target / name))['versionCode'])
+
+    def test_rollback_second_manifest_failure_restores_pre_rollback_state(self):
+        saved_name = self.apply(activate=True)
+        v54_snapshot = {name: (self.target / name).read_text(encoding='utf-8') for name in publish.MANIFEST_NAMES}
+        original_write = publish._atomic_write_manifest
+
+        def fail_legacy_once(path, text, mode):
+            if Path(path) == self.target / 'latest.json' and '"versionCode": 53' in text:
+                raise OSError('injected second rollback manifest failure')
+            return original_write(path, text, mode)
+
+        with mock.patch.object(publish, '_atomic_write_manifest', side_effect=fail_legacy_once):
+            with self.assertRaises(OSError):
+                publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
+        for name, expected in v54_snapshot.items():
+            self.assertEqual(expected, (self.target / name).read_text(encoding='utf-8'))
+
+    def test_ssh_rollback_adapter_uses_small_argv_and_restores_manifests(self):
+        saved_name = self.apply(activate=True)
+        popen = subprocess.Popen
+        calls = []
+
+        def fake_ssh(args, **kwargs):
+            import shlex
+            calls.append(args)
+            return popen(shlex.split(args[-1]), **kwargs)
+
+        with mock.patch.object(publish.subprocess, 'Popen', side_effect=fake_ssh):
+            publish.rollback(saved_name, 'fake-host.invalid', str(self.target),
+                             'com.kantv.app', _FAKE_CERT, socket.gethostname())
+        self.assertEqual('ssh', calls[0][0])
+        self.assertLess(len(calls[0][-1].encode('utf-8')), 1024)
+        self.assert_preserved()
+
+    def test_cli_rejects_conflicting_rollback_and_staging_or_activate(self):
+        base = [
+            '--ssh-host', 'fake-host.invalid',
+            '--release-dir', str(self.target),
+            '--expect-application-id', 'com.kantv.app',
+            '--expect-signing-cert-sha256', _FAKE_CERT,
+            '--expect-nas-hostname', socket.gethostname(),
+            '--rollback', 'v54-abc',
+        ]
+        for extra in (['--activate'], ['--staging', str(self.staging)]):
+            with self.assertRaises(SystemExit) as exited:
+                publish.main(base + extra)
+            self.assertEqual(2, exited.exception.code)
 
     def test_mutable_build_output_can_be_rebuilt(self):
         source = self.staging / 'com.kantv.app-v54-arm64-v8a.apk'

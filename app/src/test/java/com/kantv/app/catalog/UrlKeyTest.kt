@@ -23,19 +23,28 @@ import java.io.File
 class UrlKeyTest {
     /** 名单优先取「服务端 payload 里的 signed_params」（真实权威），其次取仓库内的脱敏基线。 */
     private val signedParams: HubSignedParams by lazy {
-        val payloadPath = System.getProperty(PAYLOAD_OVERRIDE_PROPERTY)?.takeIf { it.isNotBlank() }
+        loadSignedParams(System.getProperty(PAYLOAD_OVERRIDE_PROPERTY)?.takeIf { it.isNotBlank() })
+    }
+
+    private fun loadSignedParams(payloadPath: String?): HubSignedParams {
         if (payloadPath != null) {
             val file = File(payloadPath)
-            if (file.isFile) {
-                val parsed = HubSubscriptionParser.parse(file.readText(Charsets.UTF_8))
-                (parsed as? HubParseOutcome.Parsed)?.subscription?.signedParams?.let { return@lazy it }
+            require(file.isFile) {
+                "系统属性 $PAYLOAD_OVERRIDE_PROPERTY 指向的文件不存在：$payloadPath"
+            }
+            val parsed = HubSubscriptionParser.parse(file.readText(Charsets.UTF_8))
+            require(parsed is HubParseOutcome.Parsed) {
+                "系统属性 $PAYLOAD_OVERRIDE_PROPERTY 指向的 payload 无法解析：$parsed"
+            }
+            return requireNotNull(parsed.subscription.signedParams) {
+                "系统属性 $PAYLOAD_OVERRIDE_PROPERTY 指向的 payload 缺少 signed_params（禁止静默回落基线）"
             }
         }
         val config = requireNotNull(javaClass.getResourceAsStream("/urlkey_signed_params.json")) {
             "缺少名单文件 app/src/test/resources/urlkey_signed_params.json"
         }.bufferedReader(Charsets.UTF_8).use { it.readText() }
         val root = JSONObject(config)
-        HubSignedParams(
+        return HubSignedParams(
             global = root.optJSONArray("global").stringList(),
             byHost = root.optJSONObject("by_host")?.let { hosts ->
                 hosts.keys().asSequence().associateWith { key -> hosts.optJSONArray(key).stringList() }
@@ -216,6 +225,51 @@ class UrlKeyTest {
             UrlKey.urlKey("http://a.invalid/b.m3u8?token=T1", signedParams),
             UrlKey.urlKey("http://a.invalid/b.m3u8?token=T2", signedParams),
         )
+    }
+
+    @Test fun `explicit payload override fails closed when missing invalid or lacking signed params`() {
+        val missing = File(System.getProperty("java.io.tmpdir"), "kantv-nonexistent-payload-${System.nanoTime()}.json")
+        try {
+            loadSignedParams(missing.absolutePath)
+            throw AssertionError("缺失 payload 文件应失败关闭，不得回落基线")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message.orEmpty().contains("不存在"))
+        }
+
+        val malformed = File.createTempFile("kantv-bad-payload-", ".json")
+        val withoutSignedParams = File.createTempFile("kantv-no-signed-params-", ".json")
+        try {
+            malformed.writeText("{not valid json", Charsets.UTF_8)
+            try {
+                loadSignedParams(malformed.absolutePath)
+                throw AssertionError("非法 payload 应失败关闭，不得回落基线")
+            } catch (expected: IllegalArgumentException) {
+                assertTrue(expected.message.orEmpty().contains("无法解析"))
+            }
+
+            withoutSignedParams.writeText(
+                """
+                {
+                  "hub_schema": 2,
+                  "seq": 1,
+                  "generated_at": "2026-10-01T00:00:00Z",
+                  "groups": [],
+                  "aliases": [],
+                  "channels": []
+                }
+                """.trimIndent(),
+                Charsets.UTF_8,
+            )
+            try {
+                loadSignedParams(withoutSignedParams.absolutePath)
+                throw AssertionError("缺少 signed_params 的 payload 应失败关闭，不得回落基线")
+            } catch (expected: IllegalArgumentException) {
+                assertTrue(expected.message.orEmpty().contains("signed_params"))
+            }
+        } finally {
+            malformed.delete()
+            withoutSignedParams.delete()
+        }
     }
 
     private fun strip(url: String): String = UrlKey.stripSignedParams(url, signedParams)

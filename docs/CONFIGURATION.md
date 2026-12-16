@@ -1,13 +1,13 @@
 # 构建与实例配置
 
-KanTV 源码和 [FFmpeg r2 构建材料](https://github.com/JaHandsome/KanTV/releases/tag/ffmpeg-build-1.11.0-b37bf81-20261018) 已公开，目前没有预编译 APK。普通客户端构建直接使用仓库内已验证的 AAR；无需先下载约 499 MB 的源码材料或重编 FFmpeg。
+KanTV 源码、[FFmpeg r2 构建材料](https://github.com/JaHandsome/KanTV/releases/tag/ffmpeg-build-1.11.0-b37bf81-20261018)与公开测试版预编译 APK（[`v0.2.41-rc1`](https://github.com/JaHandsome/KanTV/releases/tag/v0.2.41-rc1)，versionCode `54`，详情见 [APK 发布说明](APK_RELEASE.md)）均已公开。如需从当前开发源码自行编译，普通客户端构建直接使用仓库内已验证的 AAR；无需先下载约 499 MB 的源码材料或重编 FFmpeg。
 
 ## 构建环境
 
 | 项目 | 当前要求 |
 | --- | --- |
 | JDK | 17；Android Studio 中选择 Gradle JDK 17，命令行使用自己的 `JAVA_HOME` |
-| Android SDK | Platform 36、Build-Tools 35.0.0、Platform-Tools；命令行配置自己的 `ANDROID_HOME` |
+| Android SDK | Platform 36、Build-Tools 36.0.0（与 CI 一致）、Platform-Tools；命令行配置自己的 `ANDROID_HOME` |
 | Gradle / Android 插件 | Wrapper 启动固定的 Gradle 8.11.1，AGP 8.10.1；使用仓库脚本，不用全局 Gradle 替代 |
 | 目标设备 | Android 8.0 / API 26 或更新，ARM 64 位或 32 位 |
 | 网络 | 首次构建需访问 Gradle distribution、Google Maven、Maven Central、Gradle Plugin Portal 与 Mozilla Maven |
@@ -15,12 +15,12 @@ KanTV 源码和 [FFmpeg r2 构建材料](https://github.com/JaHandsome/KanTV/rel
 Android Studio 可直接打开仓库目录并通过 SDK Manager 安装组件。使用命令行工具时，确认 `sdkmanager` 在自己的 PATH 中，执行：
 
 ```sh
-sdkmanager "platforms;android-36" "build-tools;35.0.0" "platform-tools"
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 sdkmanager --licenses
 java -version
 ```
 
-按提示阅读并接受 SDK 许可。`java -version` 应为 17；Studio 的 Gradle JDK 与终端 JDK 是分别配置的。[AGP 8.10 兼容表](https://developer.android.com/build/releases/past-releases/agp-8-10-0-release-notes)列明 JDK 17、Gradle 8.11.1 和默认 Build-Tools 35.0.0，支持到 API 36。
+按提示阅读并接受 SDK 许可。`java -version` 应为 17；Studio 的 Gradle JDK 与终端 JDK 是分别配置的。[AGP 8.10 兼容表](https://developer.android.com/build/releases/past-releases/agp-8-10-0-release-notes)列明 JDK 17、Gradle 8.11.1 和最低默认 Build-Tools 35.0.0，支持到 API 36；本仓库 CI 统一安装 `build-tools;36.0.0`。
 
 `local.properties` 可以由 IDE 保存本机 SDK 路径，它已被忽略，不应提交。仅重建 FFmpeg 库时才需要按 [独立配方](../tools/ffmpeg/README.md) 准备固定 NDK/CMake 等工具。
 
@@ -57,7 +57,7 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 
 启动后可使用官网目录，或在设置中导入以 `#EXTM3U` 开头的 M3U 播放列表。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。
 
-若已部署自己的列表服务，在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`，无需重新编译客户端。`/live.txt` 供 TVBox 使用。
+若已部署自己的列表服务，在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`，无需重新编译客户端（旧版 TVBox 专用 `/live.txt` 与 `/tvbox_lives_snippet.json` 已退役）。
 
 ## 实例配对与签名
 
@@ -66,7 +66,7 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 | `KANTV_HUB_ENDPOINT` | 自己的 Hub 基地址；空值关闭 Hub 默认订阅与回流 |
 | `KANTV_HUB_FEEDBACK_TOKEN` | 自己服务端的回流凭据；未配置时不上传回流 |
 | `KANTV_UPDATE_ENDPOINT` / `KANTV_UPDATE_TOKEN` | 自己的更新清单与认证；两者配对后才启用 |
-| `KANTV_DIAGNOSTIC_ENDPOINT` / `KANTV_DIAGNOSTIC_TOKEN` | 仅需诊断的构建使用；正式包重诊断始终关闭 |
+| `KANTV_DIAGNOSTIC_ENDPOINT` / `KANTV_DIAGNOSTIC_TOKEN` | 保留的诊断默认字段；正式 `release` 包始终保持 `KANTV_DIAGNOSTICS=false` 且默认值为空 |
 | `KANTV_RELEASE_KEYSTORE_FILE` / `KANTV_RELEASE_KEYSTORE_PASSWORD` / `KANTV_RELEASE_KEY_ALIAS` / `KANTV_RELEASE_KEY_PASSWORD` | 自己的正式签名材料；需要签名时四项同时提供 |
 
 端点由构建配置控制。没有有效构建端点的通用版本不会启用旧 Hub 偏好，也不删除旧偏好或用户已导入的 M3U 订阅。有效配对构建沿用自己的实例流程。不要把令牌、私钥或密码写入项目文件、命令历史、CI 日志或示例。
@@ -105,9 +105,12 @@ Windows 可用 `Get-FileHash -Algorithm SHA256 <文件路径>` 与清单逐项�
 
 ## 验证与故障排查
 
-客户端常规验证在仓库根目录执行：
+客户端与全仓常规验证在仓库根目录执行：
 
 ```sh
+python3.12 tools/verify.py --fast
+python3.12 tools/verify.py --android
+# 或直接运行 Gradle 调试验证：
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ```
 

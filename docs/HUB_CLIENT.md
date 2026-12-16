@@ -22,11 +22,11 @@
 | `catalog/PlaylistRefreshScheduler/Worker` | 枢纽成为**首选来源**，仍沿用「失败保留上次成功版本」的语义 |
 | `catalog/CatalogRepository` | 新增 `applyHubSubscription`，复用既有的 owner/source 合并机制 |
 | `data/M3uPlaylistImporter` | 新增可选的服务端别名表注入；命中即按 `channel_id` 归因，未命中行为不变 |
-| `playback/AdaptivePlaybackEngine` | **未改动**其已定型结论（翡翠台 Media3 / TVB 财经 VLC）；VLC 兜底仍由它执行 |
-| `OfficialWebLiveActivity` / `SupportedWebLivePage` | 就是 `web-embed` 与「本地官网内嵌目录」的执行者 |
-| `diagnostics/DiagnosticUploadWorker` | token 注入与 WorkManager 模式照抄；回流独立成 Worker，避免互相阻塞 |
+| `playback/AdaptivePlaybackEngine` / `Media3PlaybackEngine` | 单内核 Media3 播放引擎（VLC 已于 2026-09-15 移除），承载 HLS / FLV / DASH-ClearKey 线路 |
+| `GeckoMirrorLiveActivity` / `SupportedWebLivePage` | 承载 `web-embed` 与「本地官网内嵌目录」（替代已移除的 `OfficialWebLiveActivity`） |
+| `diagnostics/DiagnosticUploadWorker` | WorkManager 后台上传模式参考；回流独立成 Worker，避免互相阻塞 |
 | `diagnostics/StallDetector` | 停帧信号复用：`PlaybackUiState.Recovering`（由既有帧进度门驱动）等价于一次停帧 |
-| `update/LanUpdateClient` | 佐证 `192.168.1.10` 已可达；端点/token 的构建期注入模式一致 |
+| `update/LanUpdateClient` | 端点/token 的构建期环境变量注入模式一致 |
 
 ## 3. url_key 向量与强制门禁（v1.1 §2.5）
 
@@ -37,11 +37,12 @@ v1.1 要求：服务端提供 `GET /api/hub/v1/urlkey-vectors`（**≥40 组**�
 ### 3.1 门禁命令（契约正文或 `catalog/UrlKey.kt` 变更后必跑）
 
 ```bash
+# 将示例地址 http://example.invalid:8420 替换为自己的 Hub 实例
 # 1) 权威向量（含真实地址 → 只落 /tmp，不入库）
-curl -s 'http://192.168.1.10:8420/api/hub/v1/urlkey-vectors' > /tmp/server_vectors.json
+curl -s 'http://example.invalid:8420/api/hub/v1/urlkey-vectors' > /tmp/server_vectors.json
 # 2) 真实订阅 payload：用于取服务端当前的 signed_params（本地实现的名单必须来自服务端）
-curl -s 'http://192.168.1.10:8420/api/hub/v1/subscription?client=kantv&schema=1&caps=hls-ts,hls-aes128,flv,dash-clearkey,web-embed' > /tmp/hub_payload.json
-# 3) 门禁：必须 0 失败
+curl -s 'http://example.invalid:8420/api/hub/v1/subscription?client=kantv&schema=2&caps=hls-ts,hls-aes128,flv,dash-clearkey,web-embed' > /tmp/hub_payload.json
+# 3) 门禁：必须 0 失败（显式传入 -Dkantv.hub.payload 时缺失/非法/缺 signed_params 均失败关闭）
 ./gradlew :app:testDebugUnitTest --tests '*UrlKeyTest*' \
   -Dkantv.urlkey.vectors=/tmp/server_vectors.json \
   -Dkantv.hub.payload=/tmp/hub_payload.json
@@ -49,17 +50,18 @@ curl -s 'http://192.168.1.10:8420/api/hub/v1/subscription?client=kantv&schema=1&
 ./gradlew :app:testDebugUnitTest --tests '*HubServerPayloadSmokeTest*' -Dkantv.hub.payload=/tmp/hub_payload.json
 ```
 
-> ⚠️ 若第 1 步返回 `404`，说明服务端尚未落地该端点；此时第 3 步会退化为仓库内的**脱敏回归基线**
-> （`urlkey_vectors.json` + `urlkey_signed_params.json`，54 条 / 名单取自契约 §2.2 记录的服务端配置）。
-> 基线**不是**权威；端点上线的第一件事就是复跑第 3 步。
+> 仓库内保留了 63 条脱敏回归基线（`urlkey_vectors.json` + `urlkey_signed_params.json`），在离线单测中同时由
+> `server/tests/test_urlkey_parity.py`（对照 `server/app/urlkey.py`）和 Android `UrlKeyTest`（对照 `UrlKey.kt`）
+> 双端互检。基线**不能替代**针对真实实例的第 3 步权威向量门禁；若部署实例尚未导出静态 `urlkey_vectors.json`，
+> 第 1 步会按 §2.5 fail-closed 返回 `404`。
 
 ### 3.2 修前 / 修后对照（v1 → v1.1）
 
 `QueryOrder` 与排序分支已按 §2.4 **删除**。对照可用独立的 v1 算法模拟器复现：
 
 ```bash
-python3 tools/legacy_urlkey_v1_reference.py app/src/test/resources/urlkey_vectors.json
-# vectors=54 v1_mismatched=29 (53.7%)   ← 修前
+python3.12 tools/legacy_urlkey_v1_reference.py app/src/test/resources/urlkey_vectors.json
+# vectors=63 v1_mismatched=23 (36.5%)   ← 修前
 ./gradlew :app:testDebugUnitTest --tests '*UrlKeyTest*'   # 修后：0 失败
 ```
 
@@ -76,11 +78,11 @@ v1 的四处错误（均由本轮单测锁死）：
 
 `UrlKey.urlKey(url, signedParams)` 只用于**非枢纽来源**（如用户自建 M3U）。
 `signedParams` 必须来自服务端 payload；**缺失即视为本地计算不可用**，绝不回落到硬编码名单。
-重新生成脱敏基线：
+重新生成脱敏基线（脚本直接复用 `server/app/urlkey.py`）：
 
 ```bash
-python3 tools/generate_urlkey_vectors.py > app/src/test/resources/urlkey_vectors.json
-python3 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resources/urlkey_signed_params.json
+python3.12 tools/generate_urlkey_vectors.py > app/src/test/resources/urlkey_vectors.json
+python3.12 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resources/urlkey_signed_params.json
 ```
 
 ## 4. 语义决定与解释
@@ -114,11 +116,9 @@ python3 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resource
 
 这两个坑的判定被做成纯值对象，可在 JVM 单测里回归（`HubRouteSelectorTest`）。
 
-### 4.4 播放中不应用（契约 §6）
+### 4.4 播放中目录应用与失败保留（契约 §6）
 
-`PlaybackActivityFlag` 是主线程与后台 Worker 之间的唯一桥梁；Worker 在播放中拉到新订阅时
-记录为 `Deferred`（缓存 payload / etag，但不重建目录、不推进已应用水位、不写别名表），
-播放停止后由前台调用 `applyDeferredIfAny` 补应用。
+按契约 §6（2026-12-16 澄清）：客户端允许在播放中静默应用新订阅目录，前提是不中断当前正在播放的流、也不破坏浏览/搜索焦点；若某些路径延迟应用，须在播放停止或切台前补应用。拉取失败或收到 HTTP `503` 时严格保留上一次成功快照，绝不清空目录。
 
 ### 4.5 归因纪律（v1.1 §2.5 / §4）
 
@@ -129,19 +129,17 @@ python3 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resource
   名单缺失时本地计算整体不可用（不回落硬编码）。
 - 协议级事件走 §4 `notices[]`（`schema_unsupported` 等），不再受「results 必须有非空 channel_id」限制。
 
-## 5. v1.1 状态与遗留（全部为服务端侧未落地项）
+## 5. v1.1（`hub_schema=2`）服务端上线状态与已知限制
 
-以下 1–3 项**不是客户端缺陷**，而是服务端本轮修复尚未上线导致的验证盲区；端点上线的第一件事是复跑门禁。
+状态与详细实测记录以 [`server/docs/HUB_CONTRACT_CHANGELOG.md`](../server/docs/HUB_CONTRACT_CHANGELOG.md) 为准：
 
-1. **`GET /api/hub/v1/urlkey-vectors` 仍返回 `404`**（实测 2026-09-11）。
-   因此权威向量门禁暂退化为仓库内的脱敏回归基线（54 条）；修前/修后对照见 §3.2。
-2. **订阅响应仍无 `signed_params`**（实测 `signedParams=false`），
-   也无法覆盖签名参数路径 —— 这正是审查指出的「门禁与 bug 同时被挡住」。
-   客户端已按 v1.1 实现消费逻辑（缺失即本地计算不可用），单测用脱敏基线覆盖该路径。
-3. **订阅响应仍无 `drm_uuid`、仍不投递 `dash-clearkey` / `web-embed` route，也仍不下发 `fallback`**
-   （实测 `caps=dash-clearkey` → 0 条；103/103 频道无 fallback）。
-   因此 ClearKey 真机出画与 fallback 第 ① 步仍无验证对象；
-   兜底实际只剩契约 §3 的第 ② 步（客户端本地官网内嵌目录），已实现。
+1. **`GET /api/hub/v1/urlkey-vectors`、`signed_params`、`routes[].url_key` 与 `notices` 已于 2026-09 上线**。
+   仓库内 63 条脱敏回归基线由 `server/tests/test_urlkey_parity.py` 与 `UrlKeyTest` 持续跨语言互检；
+   容器实例若未挂载/导出静态 `urlkey_vectors.json`，该端点按 §2.5 fail-closed 返回 `404`。
+2. **`routes[].drm_uuid` 按 F5 约定省略**：当 MPD 未声明 ClearKey `schemeIdUri` 时服务端不伪造该字段，
+   客户端统一回落 Media3 的 `C.CLEARKEY_UUID`。
+3. **`dash-clearkey` / `web-embed` 与 `fallback` 投递**：取决于服务端当前有效源配置；
+   客户端已实现 `dash-clearkey` 与本地官网内嵌目录兜底（契约 §3 第 ② 步）。
 4. **§1.1 步骤 3 的 t2s 覆盖有限。** `TraditionalToSimplified` 是纯 Kotlin 字符级映射（142 条，
    覆盖频道/栏目/省市词汇）。v1.1 已明确「覆盖面差异须登记契约变更，不得单方面扩大映射」。
 

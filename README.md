@@ -19,7 +19,7 @@ KanTV 是 Android TV 直播客户端，支持导入自己的 M3U 播放列表和
 
 ## 快速开始：构建客户端
 
-准备 Git、**JDK 17**、Android SDK Platform **36** 和 Build-Tools **35.0.0**。可以通过 Android Studio 的 SDK Manager 安装 SDK，并把项目的 Gradle JDK 设为 17；命令行构建需配置自己的 `JAVA_HOME` 和 `ANDROID_HOME`。
+准备 Git、**JDK 17**、Android SDK Platform **36** 和 Build-Tools **36.0.0**（与 CI 一致）。可以通过 Android Studio 的 SDK Manager 安装 SDK，并把项目的 Gradle JDK 设为 17；命令行构建需配置自己的 `JAVA_HOME` 和 `ANDROID_HOME`。
 
 ```sh
 git clone https://github.com/JaHandsome/KanTV.git
@@ -50,7 +50,7 @@ cd KanTV
 需要集中维护播放源时，准备 Python 3.12 或更新版本、Docker Engine 和 Docker Compose v2 或更新版本，在仓库根目录执行：
 
 ```sh
-python3 server/tools/init_config.py --output server/runtime/config
+python3.12 server/tools/init_config.py --output server/runtime/config
 cd server
 docker compose config --quiet
 docker compose up -d --build
@@ -59,7 +59,7 @@ curl -fsS http://127.0.0.1:8420/healthz
 
 容器启动后再检查健康接口；若尚未就绪，用 `docker compose ps` 和 `docker compose logs --tail=100 iptv-nas` 查看状态。若 Docker Hub 基础镜像下载失败，见 [官方镜像备用路径](server/deploy/README.md#基础镜像下载失败)。初始配置没有来源和目标频道，空播放列表是正常结果。按 [服务端部署说明](server/deploy/README.md#添加自己有权使用的来源) 先配置目标频道，再添加自己有权使用的来源，并显式配置局域网访问。
 
-在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`。KanTV 要求播放列表以 `#EXTM3U` 开头。`/live.txt` 供 TVBox 使用。普通 M3U 订阅无需 Hub 配对。
+在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`。KanTV 要求播放列表以 `#EXTM3U` 开头。普通 M3U 订阅无需 Hub 配对（旧版 TVBox 专用 `/live.txt` 与 `/tvbox_lives_snippet.json` 已退役）。
 
 默认 Compose 只向宿主机回环地址映射端口，不适合直接映射公网。
 
@@ -79,28 +79,41 @@ NAS 上的固定内网媒体来源可按 [显式内网授权](server/deploy/READ
 
 ## 开发与验证
 
-在仓库根目录运行：
+仓库提供统一的验证入口 `tools/verify.py`（Python 3.12 标准库，与 `.github/workflows/ci.yml` 对齐），在仓库根目录运行：
 
 ```sh
-./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
-python3.12 server/tests/run_offline.py
-python3.12 -m unittest discover -s tools/diagnostics_receiver -p 'test_*.py'
-node tools/test_gecko_audio_observer.cjs
-node tools/test_gecko_frame_observer.cjs
-node tools/test_gecko_startup_resource.cjs
-python3 tools/check_public_tree.py
-python3 tools/check_public_history.py
+# 快速离线检查（隐私树/历史、工具单测、release_local.sh 语法、Gecko JS 检查、服务端离线单测、诊断接收器单测）
+python3.12 tools/verify.py --fast
+
+# Android 调试单测、APK 构建与 Lint
+python3.12 tools/verify.py --android
+
+# 正式构建契约（ABI / release 诊断关闭）与精确 runtime notice 校验
+python3.12 tools/verify.py --release-check
+
+# 完整本地 CI 校验（包含 Docker；跳过 Docker 可加 --skip-docker）
+python3.12 tools/verify.py --all
 ```
 
-服务端没有 pip 依赖；CI 与 Docker 镜像统一使用 Python 3.12，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
+服务端没有 pip 依赖（由 `server/tests/test_stdlib_only.py` 静态守卫）；CI 与 Docker 镜像统一使用 Python 3.12，TLS 回归需本机 `openssl`，Gecko 资源检查需 Node.js。Android 中依赖真实 Hub 载荷或外部 EPG 快照的检查需要另行提供输入。更多验证范围见 [构建说明](docs/CONFIGURATION.md#验证与故障排查)。
 
 安装并启动本机 Docker 后，还可运行内网源授权的完整合成验收；CI 的 `server-docker` 任务执行相同入口：
 
 ```sh
-python3 server/tests/run_docker_private_sources.py
+python3.12 tools/verify.py --docker
+# 或直接调用：
+python3.12 server/tests/run_docker_private_sources.py
 ```
 
 脚本覆盖默认拒绝、精确放行、撤销及容器重建后的持久化，使用独立配置和 Docker 资源。前提、证据与失败处理见 [Docker 自动验收](server/deploy/README.md#docker-内网源自动验收)。
+
+### 可选 Git Hooks（提交前隐私与邮箱守卫）
+
+仓库在 `.githooks/` 提供可选的本地 Git hooks：`pre-commit` 校验 author/committer 邮箱是否为 GitHub noreply 地址并执行 `tools/check_public_tree.py`，`pre-push` 执行 `tools/check_public_history.py`。按需在本机克隆中启用：
+
+```sh
+git config core.hooksPath .githooks
+```
 
 ## 项目结构与使用边界
 
@@ -109,7 +122,7 @@ python3 server/tests/run_docker_private_sources.py
 | `app/` | Android TV 客户端、变体和测试 |
 | `server/` | 可选的 Python 自托管列表与 Hub 服务 |
 | `tools/` | 构建、材料复现与受控发布工具 |
-| `docs/` | 配置、接口契约和验证记录 |
+| `docs/` | 配置、接口契约和验证记录（目录索引见 [docs/README.md](docs/README.md)） |
 | `third_party/` | 随仓库保留的第三方许可与来源记录 |
 
 当前开发树的播放候选仍待真实设备持续播放验收，构建或模拟器通过不代表音画同步通过。[播放稳定性约定](docs/PLAYBACK_STABILITY.md) 记录 v53 的验收边界；v53 原件、旧历史、家庭配置与签名资料继续私有保留。公开源码与库材料不会自动更新已安装的家庭应用或稳定入口。

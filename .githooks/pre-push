@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Opt-in pre-push guard (enable via: git config core.hooksPath .githooks)
+# Runs tools/check_public_history.py against full commit ancestry before pushing.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+PYTHON_BIN="python3"
+if command -v python3.12 >/dev/null 2>&1; then
+  PYTHON_BIN="python3.12"
+fi
+
+"$PYTHON_BIN" "$ROOT/tools/check_public_history.py" --root "$ROOT"

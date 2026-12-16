@@ -13,7 +13,8 @@ import org.junit.Test
  * 线上线路当前多为「零命中」形态，本地复算会平凡通过。
  *
  * ```
- * curl -s 'http://192.168.1.10:8420/api/hub/v1/subscription?client=kantv&schema=1&caps=hls-ts,hls-aes128,flv,dash-clearkey,web-embed' > /tmp/hub_payload.json
+ * # 将示例地址替换为自己的 Hub 实例
+ * curl -s 'http://example.invalid:8420/api/hub/v1/subscription?client=kantv&schema=2&caps=hls-ts,hls-aes128,flv,dash-clearkey,web-embed' > /tmp/hub_payload.json
  * ./gradlew :app:testDebugUnitTest --tests '*HubServerPayloadSmokeTest*' -Dkantv.hub.payload=/tmp/hub_payload.json
  * ```
  */

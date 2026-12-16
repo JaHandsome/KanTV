@@ -9,7 +9,7 @@
 ```sh
 git clone https://github.com/JaHandsome/KanTV.git
 cd KanTV
-python3 server/tools/init_config.py --output server/runtime/config
+python3.12 server/tools/init_config.py --output server/runtime/config
 cd server
 docker compose config --quiet
 docker compose up -d --build
@@ -18,15 +18,14 @@ docker compose ps
 
 初始化器仅用代码中的公开默认值生成 `settings.json`、`channels.json`、`repos.json`、`rules.json` 和 `url_lists.json`。若目标目录已有这些文件之一或同名符号链接，命令会失败且不会覆盖；保留现有配置，或改用新的空目录并调整下文的 `IPTV_CONFIG_DIR`。`docker compose config --quiet` 在创建容器前检查 Compose 配置语法，不连接 Docker daemon。
 
-Compose 默认把宿主机 `127.0.0.1:8420` 映射到容器 `8420`，容器内服务监听 `0.0.0.0:8420`。程序启动时先构建播放列表文件，再启动 HTTP 服务，所以在正常启动后 `/live.m3u` 和 `/live.txt` 都会存在，即使尚无频道。检查服务和当前列表：
+Compose 默认把宿主机 `127.0.0.1:8420` 映射到容器 `8420`，容器内服务监听 `0.0.0.0:8420`。程序启动时先构建播放列表文件，再启动 HTTP 服务，所以在正常启动后 `/live.m3u` 会存在，即使尚无频道。检查服务和当前列表：
 
 ```sh
 curl -i http://127.0.0.1:8420/healthz
 curl -i http://127.0.0.1:8420/live.m3u
-curl -i http://127.0.0.1:8420/live.txt
 ```
 
-`/healthz` 检查进程和调度器心跳；它成功不代表已有可播放来源。默认空配置会生成不含频道条目的播放列表；M3U 仍有文件头和 EPG 元数据。`/live.txt` 或 `/live.m3u` 返回 `404 not ready` 表示输出文件尚未生成，通常应先查看容器日志和启动错误。
+`/healthz` 检查进程和调度器心跳；它成功不代表已有可播放来源。默认空配置会生成不含频道条目的播放列表；M3U 仍有文件头和 EPG 元数据。`/live.m3u` 返回 `404 not ready` 表示输出文件尚未生成，通常应先查看容器日志和启动错误。
 
 ## 基础镜像下载失败
 
@@ -144,7 +143,7 @@ docker compose up -d --no-build --pull never
 docker compose restart iptv-nas
 ```
 
-重启会重新开始调度，启动后的首轮会按当前配置运行到期任务；首次部署启动时也会立即开始首轮调度。若 `refresh_minutes` 阻止 URL 清单再次拉取，重启会清空该间隔的进程内计时并再次尝试。读取 `live.txt` 或 `live.m3u` 确认最终生成内容；仅在 `/healthz` 返回成功时不能判断来源是否可用。
+重启会重新开始调度，启动后的首轮会按当前配置运行到期任务；首次部署启动时也会立即开始首轮调度。若 `refresh_minutes` 阻止 URL 清单再次拉取，重启会清空该间隔的进程内计时并再次尝试。读取 `live.m3u` 确认最终生成内容；仅在 `/healthz` 返回成功时不能判断来源是否可用。
 
 ## 局域网客户端访问
 
@@ -157,11 +156,9 @@ IPTV_BIND_ADDRESS=192.168.1.10 docker compose up -d --no-build --pull never
 将示例地址替换为该主机当前实际使用的局域网 IP。先从另一台局域网设备确认订阅地址可达。
 
 - KanTV 和其他 M3U 播放器使用 `http://192.168.1.10:8420/live.m3u`。KanTV 要求列表以 `#EXTM3U` 开头。
-- `/live.txt` 供 TVBox 使用，示例地址为 `http://192.168.1.10:8420/live.txt`。
+- 旧版 TVBox 专用输出（`/live.txt` 与 `/tvbox_lives_snippet.json`）已退役，不再由服务提供；请统一使用 `/live.m3u` 或 Hub 接口 `/api/hub/v1/*`。
 
-不要把服务直接映射到公网。每次运行 `docker compose up` 创建或更新服务时都要带上相同的 `IPTV_BIND_ADDRESS` 赋值，否则 Compose 会按默认值改回 `127.0.0.1`。`docker compose start` 只是启动现有容器，不更改端口映射。仓库当前未忽略 `server/.env`，不要把 Compose 变量写入该文件以免误提交。
-
-如果使用生成的 TVBox snippet，需将 `server/runtime/config/settings.json` 中 `http.snippet_host` 改成客户端可访问的主机名或 IP。snippet 使用 `http.port`（默认 8420），因此改变宿主映射端口时请直接配置 TVBox 使用 `http://主机:端口/live.txt`，不要依赖 snippet。
+不要把服务直接映射到公网。每次运行 `docker compose up` 创建或更新服务时都要带上相同的 `IPTV_BIND_ADDRESS` 赋值，否则 Compose 会按默认值改回 `127.0.0.1`。`docker compose start` 只是启动现有容器，不更改端口映射。`.gitignore` 已忽略 `.env`（包含 `server/.env`），但仍不建议将敏感值或本机部署覆盖长期留在仓库目录中。
 
 普通 M3U 订阅不需要启用 Hub、配对或重编客户端。Hub 是独立的进阶接口，默认关闭且 token 为空；只有在了解既有 [Hub 契约](../docs/HUB_CONTRACT_V1.md)并完成独立的安全配置后才应启用。不要把 token 写入公开仓库、镜像或示例文件。
 
@@ -181,7 +178,7 @@ docker compose down
 
 `stop` 停止容器但保留目录和数据；`start` 重新启动已有容器；`down` 移除容器和 Compose 网络，宿主机 bind mount 的 `runtime/config` 与 `runtime/data` 仍保留。代码没有变化时，用 `docker compose up -d --no-build --pull never` 重新创建容器。
 
-拉取或切换代码后需要重建镜像：默认路径用 `docker compose up -d --build`；使用 ECR 备用路径时，重复 [基础镜像下载失败](#基础镜像下载失败) 中带 `BASE_IMAGE` 的构建与本地启动两步。两种路径都要保留原来的 `IPTV_*` 变量。首次部署或升级后查看 `docker compose ps` 和日志，再检查 `/healthz`、`/live.txt`。不要用会删除卷或目录的命令清理运行数据。
+拉取或切换代码后需要重建镜像：默认路径用 `docker compose up -d --build`；使用 ECR 备用路径时，重复 [基础镜像下载失败](#基础镜像下载失败) 中带 `BASE_IMAGE` 的构建与本地启动两步。两种路径都要保留原来的 `IPTV_*` 变量。首次部署或升级后查看 `docker compose ps` 和日志，再检查 `/healthz`、`/live.m3u`。不要用会删除卷或目录的命令清理运行数据。
 
 可在 `server/` 启动命令前设置以下变量：
 
@@ -197,22 +194,34 @@ Compose 文件中的相对挂载路径以 `server/`（`docker-compose.yml` 所�
 
 ## 常见问题
 
-- **`/live.txt` 返回 `404 not ready`：** 正常启动会在开放 HTTP 服务前生成列表文件，因此此响应通常表示启动构建失败或输出目录挂载/权限异常。查看 `docker compose logs --tail=100 iptv-nas`。若列表返回 `200` 但为空，才表示当前没有可输出线路；配置自己有权使用的来源后重启服务立即触发首轮发现，或等待发现周期。
+- **`/live.m3u` 返回 `404 not ready`：** 正常启动会在开放 HTTP 服务前生成列表文件，因此此响应通常表示启动构建失败或输出目录挂载/权限异常。查看 `docker compose logs --tail=100 iptv-nas`。若列表返回 `200` 但为空，才表示当前没有可输出线路；配置自己有权使用的来源后重启服务立即触发首轮发现，或等待发现周期。
 - **局域网设备连接失败：** 检查 `IPTV_BIND_ADDRESS` 是否是 Docker 主机的局域网 IP、端口映射是否生效，以及主机防火墙是否允许该局域网端口。默认 `127.0.0.1` 只接受本机访问。
 - **来源日志出现 `blocked non-public address`：** 默认拒绝私网解析结果；NAS 媒体源需按 [内网授权](#显式授权内网来源) 配置固定 IP、协议和端口并重启。回环、链路本地、保留网段等禁用地址仍不可授权，域名也不能借用某个 IP 的授权。
 - **已发现来源但列表仍为空：** 先确认 `channels.json` 的目标清单不是空的，来源频道名能匹配目标或别名；发现候选不等于验证成功。再查看验证结果，只有符合输出条件的已激活线路才会进入列表。
 - **初始化提示目标已有配置：** 这是保护现有配置的行为。不要删除或覆盖未知数据；为公开部署选择新的空目录并相应设置 `IPTV_CONFIG_DIR`。
-- **`tvbox_lives_snippet.json` 中的地址在客户端不可用：** 按上文设置 `http.snippet_host`，并确认客户端能访问该主机名和内部端口 8420。
 - **`docker compose` 命令不可用：** 安装并启用 Docker Compose 插件，再从 `server/` 目录运行命令。
 
-## 本地配置检查
+## 本地配置检查与只读实例巡检
 
 从仓库根目录执行以下命令，只验证样例和 Compose 配置，不连接远端服务：
 
 ```sh
-python3 -m unittest discover -s server/tests -p test_public_config.py
+python3.12 -m unittest discover -s server/tests -p test_public_config.py
 cd server
 docker compose config --quiet
+```
+
+启动实例后，可用只读校验脚本 `server/deploy/verify_instance.py` 一次性核对 Compose 配置、`/healthz`、`/api/status`（含数据不变量）、播放列表输出以及 Hub 订阅（`hub_schema=2` 与 `ETag`/`304`），脚本不读取凭据、不做任何写操作：
+
+```sh
+# 仅检查本地 Compose 语法
+python3.12 server/deploy/verify_instance.py --compose-dir server
+
+# 检查本地 Compose 与已运行实例（示例地址替换为自己的实例）
+python3.12 server/deploy/verify_instance.py --compose-dir server --base-url http://127.0.0.1:8420
+
+# 仅对已运行实例做 HTTP 只读巡检（如已启用 Hub 可加 --expect-hub enabled）
+python3.12 server/deploy/verify_instance.py --skip-compose --base-url http://127.0.0.1:8420
 ```
 
 ## Docker 内网源自动验收
@@ -220,7 +229,7 @@ docker compose config --quiet
 在 macOS / Linux 的 Git 检出目录中，准备 Python 3.12 或更新版本、已启动的本机 Docker 和 Compose v2 或更新版本，然后从仓库根目录执行：
 
 ```sh
-python3 server/tests/run_docker_private_sources.py
+python3.12 server/tests/run_docker_private_sources.py
 ```
 
 这是一项联网构建、只使用合成媒体源的集成测试。首次运行需要 Docker daemon 能下载 `python:3.12-slim`。脚本只允许本机 Unix socket，拒绝 SSH/TCP 远端；请先选中自己的本机 Docker context，不要将 NAS 设置为本次测试目标。它不会部署到 NAS，也不构建或发布 APK。
@@ -230,7 +239,7 @@ python3 server/tests/run_docker_private_sources.py
 验收覆盖：
 
 - 默认空配置启动、真实 Docker 健康检查及回环绑定；配置测试频道和来源后，空授权仍拒绝抓取。
-- 精确授权协议、IP 和端口后，完成来源发现、HLS 主清单、相对子清单和分片验证，并检查 TXT/M3U 输出。
+- 精确授权协议、IP 和端口后，完成来源发现、HLS 主清单、相对子清单和分片验证，并检查 M3U 输出。
 - 拒绝错误 IP、端口、协议、域名借用授权及跨内网来源重定向；同来源重定向正常工作。
 - 按停止、删除授权、启动流程撤销，检查真实服务启动任务与新网络客户端都不再抓取；容器重建后，记录身份保留且撤销继续生效。
 - 非法授权拒绝启动，错误不回显配置值。撤销不会自动删除数据库、既有列表或客户端已持有的 URL。
@@ -238,7 +247,7 @@ python3 server/tests/run_docker_private_sources.py
 默认会创建唯一的临时证据目录，并在输出中打印其位置。也可以显式指定一个尚不存在的目录：
 
 ```sh
-python3 server/tests/run_docker_private_sources.py --output-dir .scratch/docker-private-acceptance
+python3.12 server/tests/run_docker_private_sources.py --output-dir .scratch/docker-private-acceptance
 ```
 
 重复执行时使用默认唯一目录，或为 `--output-dir` 换一个新目录；脚本拒绝覆盖已有目录。阶段结果、命令日志、退出状态和最终 `RESULT.json` 留在证据目录，只有全部检查和清理成功才写入 `COMPLETE` 并返回 0。失败时返回非零，控制台提供阶段和限量日志，便于在 CI 中定位。
@@ -248,7 +257,7 @@ python3 server/tests/run_docker_private_sources.py --output-dir .scratch/docker-
 Docker Hub 下载失败时，可显式选择前文的官方镜像备用路径，不会自动切换镜像来源：
 
 ```sh
-python3 server/tests/run_docker_private_sources.py --base-image public.ecr.aws/docker/library/python:3.12-slim
+python3.12 server/tests/run_docker_private_sources.py --base-image public.ecr.aws/docker/library/python:3.12-slim
 ```
 
 GitHub Actions 的 `server-docker` 任务在 Ubuntu 上执行相同脚本，使用只读仓库权限；日志属于合成验收，不上传 APK、创建 Release 或执行部署。这项测试验证本机 Docker 中的 IPv4/HTTP 合成流程，不代表家庭 NAS、IPv6/HTTPS 实网或真实电视播放验收。

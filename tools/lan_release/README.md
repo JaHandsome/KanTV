@@ -55,7 +55,23 @@ python3 tools/lan_release/publish_dual.py \
   --activate
 ```
 
-不加 `--activate` 则只准备候选。清单仍严格使用现有 8 个字段，不增加凭据、地址或发布控制字段。
+不加 `--activate` 则只准备候选。清单仍严格使用现有 8 个字段，不增加凭据、地址或发布控制字段。远端引导模块随 SSH stdin tar 流发送，远端命令行参数保持在 1 KB 以内。
+
+## 按快照回滚已激活版本
+
+若需回退到某次发布前保存的 `candidates/<candidate-dir>/rollback-*.json` 快照，在 `.release.lock` 锁保护下执行：
+
+```sh
+python3 tools/lan_release/publish_dual.py \
+  --rollback '<候选目录名，例如 v54-xxxxxx>' \
+  --ssh-host '<已核实的 NAS SSH 目标>' \
+  --release-dir '<既有 NAS 发布目录>' \
+  --expect-nas-hostname '<已核实的 hostname>' \
+  --expect-application-id '<既有 applicationId>' \
+  --expect-signing-cert-sha256 '<既有正式证书 SHA-256>'
+```
+
+回滚前会重新核对回滚快照与目标 APK 的包名、证书、大小、SHA-256 和 ABI，并保留全部历史 APK 与候选目录。
 
 ## 写入边界与失败处理
 

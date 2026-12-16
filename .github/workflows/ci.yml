@@ -36,16 +36,9 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
       - name: Android unit tests, build and lint
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug --console=plain
-      - name: Gecko resource regression checks
-        run: |
-          node tools/test_gecko_audio_observer.cjs
-          node tools/test_gecko_frame_observer.cjs
-          node tools/test_gecko_startup_resource.cjs
-      - name: Release build and exact runtime notice check (no signing or upload)
-        run: |
-          ./gradlew -I tools/apk_distribution/runtime_inventory.gradle :app:apkRuntimeInventory :app:assembleRelease :app:lintRelease -Dkantv.inventory.output="${RUNNER_TEMP}/kantv-release-runtime.json" --console=plain
-          python3 tools/apk_distribution/prepare_notices.py --inventory "${RUNNER_TEMP}/kantv-release-runtime.json" --verify-inventory
+        run: python3.12 tools/verify.py --android
+      - name: Release build, contracts and exact runtime notice check (no signing or upload)
+        run: python3.12 tools/verify.py --release-check --inventory-output "${RUNNER_TEMP}/kantv-release-runtime.json"
 
   server-offline:
     runs-on: ubuntu-24.04
@@ -56,14 +49,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Public source privacy check
-        run: |
-          python3 tools/check_public_tree.py
-          python3 tools/check_public_history.py
-          python3 -m unittest discover -s tools -p 'test_public*.py'
-          python3 -m unittest discover -s tools/apk_release -p 'test_*.py'
-          python3 -m unittest discover -s tools/apk_distribution -p 'test_*.py'
-          python3 -m unittest discover -s tools/lan_release -p 'test_*.py'
+      - name: Fast checks (privacy, tools, release script syntax, Gecko)
+        run: python3.12 tools/verify.py --fast --skip-server-offline --skip-diagnostics
       - name: Server offline tests (Python 3.12, no pip dependencies)
         run: python3.12 server/tests/run_offline.py
       - name: Diagnostic receiver tests
@@ -79,4 +66,4 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Docker private-source acceptance
-        run: python3.12 server/tests/run_docker_private_sources.py --output-dir "${RUNNER_TEMP}/kantv-docker-private-sources"
+        run: python3.12 tools/verify.py --docker --docker-output-dir "${RUNNER_TEMP}/kantv-docker-private-sources"

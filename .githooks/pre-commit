@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Opt-in pre-commit guard (enable via: git config core.hooksPath .githooks)
+# 1. Enforces GitHub noreply author/committer email without echoing private addresses.
+# 2. Runs tools/check_public_tree.py to block private files, paths, and secrets.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+check_ident_email() {
+  local role="$1"
+  local var_name="$2"
+  local ident
+  if ! ident="$(git var "$var_name" 2>/dev/null)"; then
+    echo "pre-commit blocked: unable to resolve git ${role} identity." >&2
+    return 1
+  fi
+  local email
+  email="$(printf '%s' "$ident" | sed -n 's/^.*<\([^>]*\)>.*$/\1/p')"
+  if [ -z "$email" ]; then
+    echo "pre-commit blocked: empty git ${role} email." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$email" | LC_ALL=C grep -Eiq '^(noreply@github\.com|[^@[:space:]]+@users\.noreply\.github\.com)$'; then
+    echo "pre-commit blocked: git ${role} email must be a GitHub noreply address (value suppressed)." >&2
+    echo "Fix with: git config user.email \"<id>+<user>@users.noreply.github.com\"" >&2
+    return 1
+  fi
+}
+
+check_ident_email "author" "GIT_AUTHOR_IDENT"
+check_ident_email "committer" "GIT_COMMITTER_IDENT"
+
+PYTHON_BIN="python3"
+if command -v python3.12 >/dev/null 2>&1; then
+  PYTHON_BIN="python3.12"
+fi
+
+"$PYTHON_BIN" "$ROOT/tools/check_public_tree.py" --root "$ROOT"

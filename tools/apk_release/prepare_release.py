@@ -10,6 +10,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+if sys.version_info < (3, 12):
+    raise SystemExit(
+        f"Error: Python 3.12+ is required for prepare_release.py (current: {sys.version.split()[0]}). "
+        "Re-run with `python3.12 tools/apk_release/prepare_release.py`."
+    )
+
 import tarfile
 import time
 import zipfile

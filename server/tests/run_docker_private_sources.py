@@ -15,6 +15,13 @@ import socket
 import stat
 import subprocess
 import sys
+
+if sys.version_info < (3, 12):
+    raise SystemExit(
+        'Error: Python 3.12+ is required for Docker private-source acceptance (current: %s). '
+        'Re-run with `python3.12 server/tests/run_docker_private_sources.py`.' % sys.version.split()[0]
+    )
+
 import tempfile
 import threading
 import time
@@ -246,7 +253,7 @@ class Acceptance:
 
     def http_outputs(self, label):
         content = {}
-        for path in ('healthz', 'live.txt', 'live.m3u'):
+        for path in ('healthz', 'live.m3u'):
             with self.opener.open('http://127.0.0.1:%d/%s' % (self.port, path), timeout=3) as response:
                 require(response.status == 200, 'Host HTTP check failed')
                 body = response.read()
@@ -357,7 +364,8 @@ else:
         require(settings['network']['private_source_origins'] == []
                 and settings['hub'] == {'enabled': False, 'feedback_token': ''}, 'Unsafe initial defaults')
         content = self.http_outputs('default')
-        require(not content['live.txt'].strip() and '#EXTINF' not in content['live.m3u'], 'Default output not empty')
+        require(content['live.m3u'].lstrip().startswith('#EXTM3U') and '#EXTINF' not in content['live.m3u'],
+                'Default output not empty')
         require(self.database()['sources'] == 0 and self.stats('fixture-a') == {}
                 and self.stats('fixture-b') == {}, 'Default sources not empty')
         self.record(1, {'name': 'default empty and Docker healthy', 'fixture_addresses': addresses})
@@ -374,7 +382,7 @@ else:
         state = self.database()
         content = self.http_outputs('denied')
         require(state['sources'] == state['active'] == 0 and self.stats('fixture-a') == {}
-                and self.stats('fixture-b') == {} and not content['live.txt'].strip()
+                and self.stats('fixture-b') == {} and content['live.m3u'].lstrip().startswith('#EXTM3U')
                 and '#EXTINF' not in content['live.m3u'], 'Default LAN denial failed')
         self.record(2, {'name': 'configured private source denied by default', 'database': state})
 
@@ -385,8 +393,7 @@ else:
                 and state['rows'][0]['channel_key'] == 'CCTV1', 'Pipeline activation failed')
         original_identity = self.identity(state)
         content = self.http_outputs('allowed')
-        require(all(origin_a + '/master.m3u8' in content[path] for path in ('live.txt', 'live.m3u')),
-                'HLS missing from output')
+        require(origin_a + '/master.m3u8' in content['live.m3u'], 'HLS missing from output')
         counts = self.stats('fixture-a')
         require(all(counts.get('8080 ' + path, 0) > 0 for path in
                     ('/playlist.m3u', '/master.m3u8', '/media.m3u8', '/segment.ts')), 'Full HLS pipeline not exercised')

@@ -4,9 +4,9 @@
 
 KanTV is a single-module Android TV application. Production Kotlin code lives in `app/src/main/java/com/kantv/app`, grouped by concerns such as `catalog/`, `epg/`, `playback/`, and `diagnostics/`. Android resources are under `app/src/main/res`; distributable, non-sensitive assets belong in `app/src/main/assets`.
 
-`server/` is the iptv-nas list & hub service (Python 3 standard library only, zero pip deps) that runs in a Docker container on the home NAS (port 8420) and feeds this app subscriptions/lineups and receives playback feedback. It moved into this repo on 2026-09-25; its code of record is the NAS production deployment. Server tests run offline with `python3 server/tests/run_offline.py`. The frozen two-side contract v1.1 lives at `server/docs/HUB_CONTRACT_V1.md` (single canonical copy since 2026-09-25; `docs/HUB_CONTRACT_V1.md` is now just a pointer). Register changes per `server/docs/HUB_CONTRACT_CHANGELOG.md`. Server runtime data and credentials (`server/data/`, `server/config/settings.json`, `server/config/hub_client_token.txt`, signed-URL artifacts) never enter the repo; see the ignore rules and `server/AGENTS.md`.
+`server/` is the iptv-nas list & hub service (Python 3.12 standard library only, zero pip deps, guarded by `server/tests/test_stdlib_only.py`) that runs in a Docker container on the home NAS (port 8420) and feeds this app subscriptions/lineups and receives playback feedback. It moved into this repo on 2026-09-25; its code of record is the NAS production deployment. Server tests run offline with `python3.12 server/tests/run_offline.py` (or via the unified entrypoint `python3.12 tools/verify.py --fast`). The frozen two-side contract v1.1 lives at `server/docs/HUB_CONTRACT_V1.md` (single canonical copy since 2026-09-25; `docs/HUB_CONTRACT_V1.md` is now just a pointer). Register changes per `server/docs/HUB_CONTRACT_CHANGELOG.md`. Server runtime data and credentials (`server/data/`, `server/config/settings.json`, `server/config/hub_client_token.txt`, signed-URL artifacts) never enter the repo; see the ignore rules and `server/AGENTS.md`.
 
-Local unit tests mirror the production packages in `app/src/test/java`. Variant-specific code is isolated in `app/src/debug`, `app/src/diagnostic`, `app/src/release`, `app/src/tvAcceptance`, and `app/src/tvbGeckoProbe`. Keep product decisions and validation records in `docs/`, browser-only interaction samples in `prototype/`, and repeatable analysis utilities in `tools/`. `reference/` and `.tools/` contain local research material and are intentionally ignored.
+Local unit tests mirror the production packages in `app/src/test/java`. Variant-specific code is isolated in `app/src/debug` (only `debug` and `release` build types exist). Keep product decisions and validation records in `docs/` (index in `docs/README.md`), browser-only interaction samples in `prototype/`, and repeatable analysis utilities in `tools/`. `reference/` and `.tools/` contain local research material and are intentionally ignored.
 
 ## 工程原则
 
@@ -23,19 +23,21 @@ Local unit tests mirror the production packages in `app/src/test/java`. Variant-
 
 ## Build, Test, and Development Commands
 
-- `./gradlew :app:testDebugUnitTest` runs the JUnit 4 unit-test suite.
-- `./gradlew :app:assembleDebug` builds `app/build/outputs/apk/debug/app-debug.apk`.
-- `./gradlew :app:lintDebug` runs Android Lint against the debug variant.
-- `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` is the standard pre-PR check.
+- `python3.12 tools/verify.py --fast` is the unified fast offline check (public tree/history privacy gates, tools tests, `bash -n tools/lan_release/release_local.sh`, Gecko Node.js checks, `server/tests/run_offline.py` incl. stdlib-only and `url_key` parity guards, and diagnostics receiver tests).
+- `python3.12 tools/verify.py --android` runs `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` (standard Android pre-PR check).
+- `python3.12 tools/verify.py --release-check` runs ABI and release-diagnostics contract tests plus release runtime inventory, release build/lint, and exact runtime notice verification.
+- `python3.12 tools/verify.py --docker` runs `server/tests/run_docker_private_sources.py` (isolated local Docker acceptance); `--all` runs every profile (`--all --skip-docker` omits Docker).
+- Privacy & history gates (also included in `--fast`): `python3.12 tools/check_public_tree.py` and `python3.12 tools/check_public_history.py` (add `--all` on isolated public mirrors).
+- Individual Gradle tasks: `./gradlew :app:testDebugUnitTest`, `./gradlew :app:assembleDebug` (`app/build/outputs/apk/debug/app-debug.apk`), `./gradlew :app:lintDebug`.
 - Hub contract gate (required whenever `server/docs/HUB_CONTRACT_V1.md` §2 or `catalog/UrlKey.kt` changes):
   fetch the server's authoritative vectors and the `signed_params` they were produced with, then run
   `./gradlew :app:testDebugUnitTest --tests '*UrlKeyTest*' -Dkantv.urlkey.vectors=/tmp/server_vectors.json -Dkantv.hub.payload=/tmp/hub_payload.json`.
-  0 failures is the acceptance condition; the vector files contain real URLs, so they stay in `/tmp`.
+  0 failures is the acceptance condition; the vector files contain real URLs, so they stay in `/tmp` (explicit `-Dkantv.hub.payload` fails closed if missing/invalid/lacking `signed_params`).
 - Hub live smoke (run before reporting hub work as done):
   `./gradlew :app:testDebugUnitTest --tests '*HubServerPayloadSmokeTest*' -Dkantv.hub.payload=/tmp/hub_payload.json`
   It does not replace the vector gate: live routes are currently all zero-hit shapes.
 
-Use JDK 17. The Gradle wrapper supplies the required Gradle version. Diagnostic builds may read `KANTV_DIAGNOSTIC_ENDPOINT` and `KANTV_DIAGNOSTIC_TOKEN`; never hard-code either value.
+Use JDK 17 (with Android SDK Platform 36 and Build-Tools 36.0.0, matching CI) and Python 3.12 for server/tooling scripts. The Gradle wrapper supplies the required Gradle version. Release builds always keep `KANTV_DIAGNOSTICS=false` and empty diagnostic defaults (guarded by `ReleaseDiagnosticsContractTest.kt`).
 
 ## Coding Style & Naming Conventions
 
@@ -68,9 +70,9 @@ History uses Conventional Commit-style prefixes such as `feat:` and `fix:`. Writ
 
 Do not commit playlists, stream URLs, request headers, credentials, diagnostic tokens, APKs, or `app/src/main/assets/bundled-default/`. Logs, screenshots, fixtures, and reports must remain redacted. Hub artifacts follow the same rule: authoritative `url_key` vectors and live subscription payloads contain real URLs, so they stay outside the repo and are injected through `-Dkantv.urlkey.vectors` / `-Dkantv.hub.payload`; only redacted fixtures may be committed.
 
-**Credentials stay with the tools.** Whenever a task needs a credential (Keychain items, NAS tokens, `.env*`, registry logins, API keys), let the tool perform the authenticated action itself instead of extracting the secret into the agent's own view. The test is one question: "does this put the secret in my hands?" If yes, it is out of bounds. Text an agent can see enters the session context and is sent with model requests, and a leaked credential cannot be un-leaked. The standing Home LAN authorization below is the only existing exception; any further exception needs explicit, per-incident approval, must read once, passes the value only through the process environment, and never prints, logs, or writes it anywhere.
+**Credentials stay with the tools.** Whenever a task needs a credential (Keychain items, NAS tokens, `.env*`, registry logins, API keys), let the tool perform the authenticated action itself instead of extracting the secret into the agent's own view. The test is one question: "does this put the secret in my hands?" If yes, it is out of bounds. Text an agent can see enters the session context and is sent with model requests, and a leaked credential cannot be un-leaked. Any exception needs explicit, per-incident approval, must read once, passes the value only through the process environment, and never prints, logs, or writes it anywhere.
 
-GitHub 仓库为 `JaHandsome/KanTV`。拟公开历史从经过隐私核对的通用快照开始，旧家庭历史、准备阶段旧二进制与稳定标签仅在私有归档保留，禁止重新推送旧引用，不使用 `push --all` 或 `--mirror`。本机可保留私有历史引用；只推送明确审核的目标分支。历史 v53 文件哈希见 `docs/PLAYBACK_STABLE_SOURCE_V53.json`；它描述历史基线，不表示当前开发树相同。发布前运行 `python3 tools/check_public_tree.py` 和 `python3 tools/check_public_history.py`；历史检查必须使用完整历史，不能通过浅克隆、ignore 或替换引用隐藏旧内容。独立拟公开镜像另外运行历史检查的 `--all`。默认 FFmpeg 制品及配套源码由 `app/libs/media3-ffmpeg-provenance.properties` 绑定，禁止回退到私有旧库或把其重新加入公开历史。
+GitHub 仓库为 `JaHandsome/KanTV`。拟公开历史从经过隐私核对的通用快照开始，旧家庭历史、准备阶段旧二进制与稳定标签仅在私有归档保留，禁止重新推送旧引用，不使用 `push --all` 或 `--mirror`。本机可保留私有历史引用；只推送明确审核的目标分支。历史 v53 文件哈希见 `docs/PLAYBACK_STABLE_SOURCE_V53.json`；它描述历史基线，不表示当前开发树相同。发布前运行 `python3.12 tools/check_public_tree.py` 和 `python3.12 tools/check_public_history.py`（或 `python3.12 tools/verify.py --fast`）；历史检查必须使用完整历史，不能通过浅克隆、ignore 或替换引用隐藏旧内容。独立拟公开镜像另外运行历史检查的 `--all`。默认 FFmpeg 制品及配套源码由 `app/libs/media3-ffmpeg-provenance.properties` 绑定，禁止回退到私有旧库或把其重新加入公开历史。
 
 公开历史的 author 和 committer 使用 GitHub noreply 邮箱（`@users.noreply.github.com` 或 GitHub 的 `noreply@github.com`）。本项目自动提交显式使用 `JaHandsome <JaHandsome@users.noreply.github.com>`，不得继承全局个人邮箱；历史门禁同时核对全部祖先的两类邮箱，拒绝时只输出提交 hash，不打印地址。未来有意保留其他公开贡献者邮箱时，须先明确其公开意图并调整此策略，不能通过跳过门禁发布。
 

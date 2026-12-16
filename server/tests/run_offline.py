@@ -13,6 +13,12 @@ import os
 import sys
 import unittest
 
+if sys.version_info < (3, 12):
+    raise SystemExit(
+        'Error: Python 3.12+ is required for server offline tests (current: %s). '
+        'Re-run with `python3.12 server/tests/run_offline.py`.' % sys.version.split()[0]
+    )
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)

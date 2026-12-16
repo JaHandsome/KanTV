@@ -1,91 +1,90 @@
-#!/usr/bin/env python3
-"""按 HUB CONTRACT v1.1 §2 生成 url_key 测试向量（独立语言参考实现）。
+#!/usr/bin/env python3.12
+"""按 HUB CONTRACT v1.1 §2 生成脱敏 url_key 回归向量。
 
-用途
-----
-v1.1 §2.5 要求服务端提供 `GET /api/hub/v1/urlkey-vectors`（≥40 组）供客户端逐条断言。
-在该端点上线前，本脚本以**独立语言、逐条对照 §2.1–2.3 条文**的方式生成同构向量，
-用于锁定 v1 曾经写错、且线上数据尚未覆盖的那一类边界（签名参数路径）。
+直接复用服务端唯一事实来源 `server/app/urlkey.py`，避免维护第三份独立实现。
 
-    python3 tools/generate_urlkey_vectors.py > app/src/test/resources/urlkey_vectors.json
-    python3 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resources/urlkey_signed_params.json
+    python3.12 tools/generate_urlkey_vectors.py > app/src/test/resources/urlkey_vectors.json
+    python3.12 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resources/urlkey_signed_params.json
 
 重要
 ----
 - 生成的向量**必须脱敏**：只使用契约正文示例主机与 RFC 2606 保留域名，不得写入真实流地址。
-- 它不是权威向量。权威向量到位后应改走 `-Dkantv.urlkey.vectors=<file>` 注入（见
-  docs/HUB_CLIENT.md §3），仓库内文件仅作回归基线。
-- 签名名单取自契约 §2.2 记录的服务端配置；真实运行时应从订阅 payload 的
-  `signed_params` 读取（测试两者都支持）。
+- 它不是权威向量。权威向量应通过 `-Dkantv.urlkey.vectors=<file>` 与 `-Dkantv.hub.payload=<file>`
+  注入（见 docs/HUB_CLIENT.md §3），仓库内文件仅作离线回归基线，由
+  `server/tests/test_urlkey_parity.py` 与 Android `UrlKeyTest` 跨语言互检。
+- 签名名单取自契约 §2.2 记录的服务端配置；真实运行时应从订阅 payload 的 `signed_params` 读取。
 """
+from __future__ import annotations
 
-import hashlib
 import json
-import re
+from pathlib import Path
 import sys
 from typing import Dict, List, Optional
 
-# 契约 §2.2 记录的服务端配置（真实运行时应以 payload 的 signed_params 为准）。
-SIGNED_PARAMS = {'global': ['expires', 'expire', 'expires_at', 'token', 'securitykey', 'sign', 'signature', 'msisdn'], 'by_host': {'scope-1.example.invalid': ['sig', 'ts', 'c', 'ext_start_limit', 'int_start_limit'], 'edgeware.tvb.com': ['sig', 'ts', 'c', 'ext_start_limit', 'int_start_limit']}}
+ROOT = Path(__file__).resolve().parents[1]
+SERVER_ROOT = ROOT / "server"
+if str(SERVER_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVER_ROOT))
 
-HTTP_URL = re.compile(r"^(https?)://([^/]+)(.*)$", re.IGNORECASE)
-ORIGINAL_HOST = re.compile(r"https?://([^/]+)")  # 区分大小写，作用于原始 url
+from app import urlkey as _server_urlkey  # noqa: E402
+
+# 契约 §2.2 记录的服务端配置（真实运行时应以 payload 的 signed_params 为准）。
+SIGNED_PARAMS: Dict = {
+    "global": [
+        "expires",
+        "expire",
+        "expires_at",
+        "token",
+        "securitykey",
+        "sign",
+        "signature",
+        "msisdn",
+    ],
+    "by_host": {
+        "scope-1.example.invalid": [
+            "sig",
+            "ts",
+            "c",
+            "ext_start_limit",
+            "int_start_limit",
+        ],
+        "edgeware.tvb.com": [
+            "sig",
+            "ts",
+            "c",
+            "ext_start_limit",
+            "int_start_limit",
+        ],
+    },
+}
+
+
+def _to_server_settings(signed_params: Optional[Dict]) -> Dict:
+    if not signed_params:
+        return {"signed_url_params": [], "signed_url_params_by_host": {}}
+    return {
+        "signed_url_params": signed_params.get("global", []),
+        "signed_url_params_by_host": signed_params.get("by_host") or {},
+    }
 
 
 def normalize_url(url: str) -> str:
-    """§2.1：strip → 空则空串 → 截断到首个 '#' → 命中 http(s) 则 scheme 与 authority 整体小写。"""
-    stripped = url.strip()
-    if not stripped:
-        return ""
-    without_fragment = stripped.split("#", 1)[0]
-    match = HTTP_URL.match(without_fragment)
-    if not match:
-        return without_fragment
-    return match.group(1).lower() + "://" + match.group(2).lower() + match.group(3)
+    return _server_urlkey.normalize_url(url)
 
 
 def resolve_signed_params(url: str, signed_params: Optional[Dict]) -> set:
-    """§2.2：全局 ∪ host 作用域，结果去重后的小写参数名集合。"""
-    if not signed_params:
-        return set()
-    match = ORIGINAL_HOST.search(url)  # 区分大小写；匹配失败取 url[:30]
-    host = match.group(1).lower().split(":", 1)[0] if match else url[:30]
-    names = {name.lower() for name in signed_params.get("global", [])}
-    for scope, values in (signed_params.get("by_host") or {}).items():
-        if host == scope or host.endswith("." + scope):
-            names |= {name.lower() for name in values}
-    return names
+    return set(_server_urlkey.resolve_signed_params(url, _to_server_settings(signed_params)))
 
 
 def strip_signed_params(url: str, signed_params: Optional[Dict]) -> str:
-    """§2.3：零命中逐字节原样返回；命中且 kept 为空则去 '?'。"""
-    normalized = normalize_url(url)
-    if not normalized or "?" not in normalized:
-        return normalized
-    base, query = normalized.split("?", 1)
-    if not (base.lower().startswith("http://") or base.lower().startswith("https://")):
-        return normalized
-    names = resolve_signed_params(url, signed_params)
-    if not names:
-        return normalized
-    hit = False
-    kept: List[str] = []
-    for segment in query.split("&"):
-        if segment == "":
-            continue
-        name = segment.split("=", 1)[0]
-        if name.lower() in names:
-            hit = True
-            continue
-        kept.append(segment)
-    if not hit:
-        return normalized
-    return base if not kept else base + "?" + "&".join(kept)
+    names = _server_urlkey.resolve_signed_params(url, _to_server_settings(signed_params))
+    return _server_urlkey.strip_signed_params(url, names)
 
 
 def url_key(url: str, signed_params: Optional[Dict] = None) -> str:
     params = SIGNED_PARAMS if signed_params is None else signed_params
-    return hashlib.sha1(strip_signed_params(url, params).encode("utf-8")).hexdigest()
+    names = _server_urlkey.resolve_signed_params(url, _to_server_settings(params))
+    return _server_urlkey.url_key(url, names)
 
 
 # 全部为脱敏样例：主机取自契约正文示例或 RFC 2606 保留域名。
