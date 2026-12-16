@@ -22,9 +22,9 @@ internal object ChannelSourceLabels {
                 request.uri in OfficialWebChannelCatalog.retiredOfficialUrls -> "央视官网"
                 request.routeSourceKind == RouteSourceKind.HUB -> {
                     val quality = request.mediaLabel?.takeIf(badge::matches)
-                    "频道枢纽 ${++hub}" + (quality?.let { " · $it" } ?: "")
+                    "线路 ${++hub}" + (quality?.let { " · $it" } ?: "")
                 }
-                else -> "自添来源 ${++imported}"
+                else -> "自定义线路 ${++imported}"
             }
             if (request.uri == activeUri || (activePage != null && page?.url == activePage)) "✓ $label" else label
         }

@@ -1934,15 +1934,10 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
         if (browseDecision(keyCode) == ChannelBrowseNav.Decision.MOVE_FOCUS) {
             if (browsePanel.moveVerticalFocus(if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)) return true
         }
-        // 频道列表里右键 = 直接看（短按播放）；长按右键展开操作面板。须先于方向键闸门。
+        // 频道列表里短按右键 = 展开操作面板（观看 / 节目单 / 切换线路），与搜索页口径一致。
         if (browseScreen == ChannelBrowseNav.Page.CHANNELS && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            val decision = browseDecision(keyCode, event.repeatCount)
-            (currentFocus?.tag as? ChannelEntity)?.let { channel ->
-                when (decision) {
-                    ChannelBrowseNav.Decision.PLAY -> browsePlay(channel, null)
-                    ChannelBrowseNav.Decision.SHOW_ACTIONS -> showChannelActions(channel)
-                    else -> Unit
-                }
+            if (browseDecision(keyCode, event.repeatCount) == ChannelBrowseNav.Decision.SHOW_ACTIONS) {
+                (currentFocus?.tag as? ChannelEntity)?.let(::showChannelActions)
             }
             return true
         }
@@ -2033,12 +2028,11 @@ open class GeckoMirrorLiveActivity : AppCompatActivity() {
     }
 
     private fun showControls() {
-        val quality = if (probeValues.height > 0) "${probeValues.height}p" else "正在读取"
+        val quality = if (probeValues.height > 0) "正在观看 · ${probeValues.height}p" else "正在观看"
         menu?.show(
             page.name,
-            "官网直播 · 与媒体播放器使用相同的底部控制浮窗",
+            quality,
             listOf(
-                PlaybackMenuAction("画质 · $quality") {},
                 PlaybackMenuAction("重新连接", action = ::reload),
                 PlaybackMenuAction("频道与节目表", action = ::showChannelBrowser),
                 PlaybackMenuAction("设置") {

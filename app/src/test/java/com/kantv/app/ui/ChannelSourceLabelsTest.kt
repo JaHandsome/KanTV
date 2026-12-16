@@ -15,7 +15,7 @@ class ChannelSourceLabelsTest {
         val canonical = requireNotNull(SupportedWebLivePage.from(page.uri)).url
         assertTrue(page.uri != canonical)
         val requests = listOf(PlaybackRequest("c", "local"), page)
-        assertEquals(listOf("自添来源 1", "✓ 央视频"), ChannelSourceLabels.labelsForRequests(requests, canonical))
+        assertEquals(listOf("自定义线路 1", "✓ 央视频"), ChannelSourceLabels.labelsForRequests(requests, canonical))
     }
 
     @Test
@@ -40,8 +40,8 @@ class ChannelSourceLabelsTest {
         val labels = ChannelSourceLabels.labelsForRequests(uris.map { PlaybackRequest("channel", it) })
 
         assertEquals(3, labels.size)
-        assertEquals("自添来源 1", labels[0])
-        assertEquals("自添来源 2", labels[2])
+        assertEquals("自定义线路 1", labels[0])
+        assertEquals("自定义线路 2", labels[2])
         // 安全口径：任何标签都不得回显原始地址（含内网地址与 token 参数）。
         labels.forEachIndexed { index, label ->
             assertFalse("label $index leaks uri", label.contains(uris[index]))
@@ -62,13 +62,16 @@ class ChannelSourceLabelsTest {
             PlaybackRequest("c", "another"),
         )
         val expected = listOf(
-            "央视频", "频道枢纽 1 · 4K · 50fps", "自添来源 1", "✓ 频道枢纽 2 · 1080p", "频道枢纽 3",
-            "广东荔枝网", "TVB 官网", "央视官网", "第一财经官网（可能需要登录）", "自添来源 2",
+            "央视频", "线路 1 · 4K · 50fps", "自定义线路 1", "✓ 线路 2 · 1080p", "线路 3",
+            "广东荔枝网", "TVB 官网", "央视官网", "第一财经官网（可能需要登录）", "自定义线路 2",
         )
         assertEquals(expected, ChannelSourceLabels.labelsForRequests(requests, "b"))
         assertEquals("✓ 央视频", ChannelSourceLabels.labelsForRequests(requests, requests.first().uri).first())
-        assertEquals("✓ 自添来源 2", ChannelSourceLabels.labelsForRequests(requests, "another").last())
+        assertEquals("✓ 自定义线路 2", ChannelSourceLabels.labelsForRequests(requests, "another").last())
         assertEquals(emptyList<String>(), ChannelSourceLabels.labelsForRequests(emptyList()))
+        expected.forEach { label ->
+            assertFalse("jargon leaked in $label", label.contains("频道枢纽") || label.contains("自添来源"))
+        }
     }
 
     @Test fun noTransportDetailsCanBeSmuggledThroughTheBadgeOrHeaders() {
@@ -82,6 +85,6 @@ class ChannelSourceLabelsTest {
                 mediaLabel = it,
             )
         }
-        assertEquals((1..4).map { "频道枢纽 $it" }, ChannelSourceLabels.labelsForRequests(requests, "different"))
+        assertEquals((1..4).map { "线路 $it" }, ChannelSourceLabels.labelsForRequests(requests, "different"))
     }
 }

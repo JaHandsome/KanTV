@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,9 +30,9 @@ import com.kantv.app.catalog.OfficialWebsiteCatalog
 import com.kantv.app.catalog.ChannelEntity
 import com.kantv.app.catalog.ChannelAliasStore
 import com.kantv.app.catalog.FeedbackFailReason
+import com.kantv.app.catalog.HubRefreshOutcome
+import com.kantv.app.catalog.HubRefreshPolicy
 import com.kantv.app.catalog.HubRouteRegistry
-import com.kantv.app.catalog.HubSubscriptionClient
-import com.kantv.app.catalog.HubSubscriptionCoordinator
 import com.kantv.app.catalog.HubWiring
 import com.kantv.app.catalog.PlaylistLoader
 import com.kantv.app.ui.ChannelBrowseNav
@@ -39,13 +40,15 @@ import com.kantv.app.ui.ChannelBrowsePanel
 import com.kantv.app.ui.ChannelSearchPanel
 import com.kantv.app.ui.hubBadgeLabel
 import com.kantv.app.ui.ChannelSourceLabels
-import com.kantv.app.util.Hashing
+import com.kantv.app.ui.ChannelZapDebouncer
 import com.kantv.app.ui.PlaybackControlsPanel
 import com.kantv.app.ui.PlaybackMenuAction
 import com.kantv.app.ui.PlaybackMenuOverlay
+import com.kantv.app.ui.PlaybackUxPolicy
 import com.kantv.app.ui.ScreenUi
 import com.kantv.app.ui.SettingsOverlayPanel
 import com.kantv.app.ui.TvDirectionalKeyGate
+import com.kantv.app.ui.channelListRefreshResultText
 import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.diagnostics.NativeDiagnosticsSampler
 import com.kantv.app.diagnostics.HubFeedbackQueues
@@ -54,7 +57,6 @@ import com.kantv.app.playback.PlaybackActivityFlag
 import com.kantv.app.playback.MainThreadRetryScheduler
 import com.kantv.app.playback.Media3PlaybackEngine
 import com.kantv.app.playback.AdaptivePlaybackEngine
-import com.kantv.app.playback.OpeningStage
 import com.kantv.app.playback.PictureMode
 import com.kantv.app.playback.PlaybackEngineFactory
 import com.kantv.app.playback.PlaybackKernel
@@ -62,6 +64,7 @@ import com.kantv.app.playback.PlaybackCoordinator
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackRoute
 import com.kantv.app.playback.PlaybackRouteIntent
+import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.RouteSelectionToken
 import com.kantv.app.playback.RouteSession
 import com.kantv.app.playback.PlaybackDiagnostics
@@ -72,8 +75,10 @@ import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.SupportedWebLivePage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -113,12 +118,18 @@ class MainActivity : AppCompatActivity() {
     )
 
     private var activityStarted = false
+    private var lifecycleEpoch = 0L
     private var pendingPlayOnStart: PendingPlay? = null
     private val nativePlaybackOwner = "native_playback_" + System.identityHashCode(this)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var root: FrameLayout
     private lateinit var playerView: PlayerView
     private lateinit var status: TextView
+    private lateinit var statusContainer: FrameLayout
+    private lateinit var statusView: PlaybackStatusView
+    private lateinit var channelOsdCard: LinearLayout
+    private lateinit var channelOsdTitle: TextView
+    private lateinit var channelOsdSubtitle: TextView
     private lateinit var repository: CatalogRepository
     private lateinit var preferences: AppPreferences
     private lateinit var coordinator: PlaybackCoordinator
@@ -155,18 +166,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var channels: List<ChannelEntity> = emptyList()
+    private var recentChannelIds: List<String> = emptyList()
+    private var favoriteChannelIds: List<String> = emptyList()
+    private var latestEpgGuide: EpgGuide? = null
     private var activeChannelId: String? = null
     private var activeChannel: ChannelEntity? = null
+    private var playAttemptId = 0L
+    private var osdShownForPlayAttemptId = -1L
+    private var hadRecoveryThisSession = false
+    private var failureHubSyncAttemptedForSession = false
+    private var syncingHubAfterFailure = false
+    private var foregroundHubSyncJob: Job? = null
     private val openingHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var openingChannelId: String? = null
     private var openingStartedMs = 0L
     private val openingTick = object : Runnable {
         override fun run() {
-            val loading = currentPlaybackState as? PlaybackUiState.Loading ?: return
-            if (screen == Screen.FULLSCREEN) showOpeningStatus(loading)
+            val state = currentPlaybackState
+            if (state !is PlaybackUiState.Loading && state !is PlaybackUiState.Recovering) return
+            if (screen == Screen.FULLSCREEN) renderNativeStatus(state)
             openingHandler.postDelayed(this, 1_000)
         }
     }
+    private val osdHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val hideChannelOsdRunnable = Runnable { hideChannelOsd() }
+    private val zapDebouncer = ChannelZapDebouncer()
+    private val commitZapRunnable = Runnable { commitPendingZap() }
+    private var warmOfficialRunnable: Runnable? = null
+    private var postFirstFrameWarmupRunnable: Runnable? = null
     private var currentPlaybackState: PlaybackUiState = PlaybackUiState.Idle
     /**
      * 上一个正在看的频道（换台时记录）。播放宿主自动恢复全部失败时回退到它，
@@ -179,9 +206,11 @@ class MainActivity : AppCompatActivity() {
     private var catalogPrepared = false
     /**
      * 启动期列表渲染冻结（无感启动，2026-09-20）：onCreate 起冻结，用户第一次按键时解冻。
-     * 冻结期间频道数据照常更新（供播放候选），但列表屏幕不跟着重排。
+     * 冻结期间频道数据照常更新（供播放候选），但列表屏幕不跟着重排；仅当冻结期间确实有目录更新
+     * 且处于浏览列表页时，首键才触发解冻重绘。
      */
     private var listRenderFrozen = true
+    private var listRenderDirty = false
     /** 官网页 Gecko 预热只在首帧后调度一次。 */
     private var prewarmScheduled = false
     private val openedChannels by lazy { getSharedPreferences("opened_channels", MODE_PRIVATE) }
@@ -226,6 +255,7 @@ class MainActivity : AppCompatActivity() {
         // 网页播放期间拉到的订阅在这里补应用：原来只有"回主页且原生播放进入 Idle/Failed"
         // 才补，用户一直用网页播放时服务端线路变更会一直不生效。
         applyDeferredHubSubscription()
+        scope.launch { refreshRecentsAndFavoritesCache() }
         val offset = result.data?.getIntExtra("channelOffset", 0) ?: 0
         webPlayerClosed = true
         val chosenId = result.data?.getStringExtra("selectedChannelId")
@@ -234,8 +264,7 @@ class MainActivity : AppCompatActivity() {
             // 只回退到"确实存在"的那个频道；找不到就回列表，避免盲选一个又失败造成来回切。
             val restored = channels.firstOrNull { it.id == chosenId }
             if (restored != null) {
-                showStatus("这个频道暂时不可用\n已自动回到 ${restored.name}")
-                play(restored)
+                play(restored, recordPreviousForFallback = false)
             } else {
                 showChannelGroups()
             }
@@ -276,12 +305,13 @@ class MainActivity : AppCompatActivity() {
         // 无感启动（2026-09-20）：本地频道目录在 Room 里，直接监听渲染即可；
         // 不再先显示"正在读取本地频道…"再等目录准备——两个流程并行，谁先好谁先上屏。
 
-        // 枢纽：端点/token 走构建期注入；别名表与订阅状态只读本地缓存。
+        // 枢纽：端点/token 走构建期注入；别名表与订阅状态复用进程级单例。
         repository = HubWiring.repository(this)
         hubStore = HubWiring.store(this)
-        hubRoutes = HubRouteRegistry(hubStore)
+        hubRoutes = HubWiring.routeRegistry(this)
         hubAliasCache = ChannelAliasStore.of(this)
         preferences = AppPreferences(this)
+        scope.launch { refreshRecentsAndFavoritesCache() }
         // 无感启动（预热）：Gecko 预热要编译 WASM、抢 CPU/IO,若与首开通道同跑会拖慢首帧。
         // 延迟到首帧渲染后 500ms 再做(见 onFirstFrame);上次看的不是官网页则不预热。
         // 若上次看的是官网频道,稍后自动恢复/手动打开时直接接管热会话。
@@ -318,11 +348,21 @@ class MainActivity : AppCompatActivity() {
             onFirstFrame = { channelId ->
                 openedChannels.edit { putBoolean(channelId, true) }
                 feedbackCollector.onFirstFrame()
-                scope.launch { preferences.saveLastChannelId(channelId) }
+                val played = activeChannel?.takeIf { it.id == channelId } ?: channels.firstOrNull { it.id == channelId }
+                scope.launch {
+                    if (played != null) preferences.saveLastChannel(played) else preferences.saveLastChannelId(channelId)
+                    recentChannelIds = preferences.recordRecentChannel(channelId)
+                }
                 if (!prewarmScheduled) {
                     prewarmScheduled = true
                     // 预热让位首帧:出画 500ms 后再起后台 Gecko 预热。
-                    playerView.postDelayed({ warmLastOfficialWebChannel() }, 500L)
+                    warmOfficialRunnable = Runnable {
+                        if (!isFinishing && !isDestroyed) warmLastOfficialWebChannel()
+                    }.also { playerView.postDelayed(it, 500L) }
+                    // 出画约 2 秒后在 IO 预热 EPG，并做一次轻量更新检查（不打断播放）。
+                    postFirstFrameWarmupRunnable = Runnable {
+                        if (!isFinishing && !isDestroyed) prewarmEpgAndCheckUpdate()
+                    }.also { playerView.postDelayed(it, PlaybackUxPolicy.EPG_PREWARM_DELAY_MS) }
                 }
             },
             onOfficialWeb = ::launchOfficialWeb,
@@ -345,8 +385,10 @@ class MainActivity : AppCompatActivity() {
                 PlaybackActivityFlag.release(nativePlaybackOwner)
                 stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
                 playerView.visibility = View.GONE
-                val name = activeChannel?.name ?: route.channelId
-                showStatus("$name\n${route.message}\n\n按确认键返回频道列表")
+                handleTerminalPlaybackFailure(
+                    failedChannelId = route.channelId,
+                    reasonMessage = PlaybackUxPolicy.sanitizeBlockedMessage(route.message),
+                )
             },
             // 画面每推进一帧都会回调：回流据此统计推进事件数与冻结段（段长按"画面恢复推进"计）。
             onPictureProgress = { feedbackCollector.onPictureProgress() },
@@ -394,25 +436,35 @@ class MainActivity : AppCompatActivity() {
         }
         scope.launch {
             repository.observeChannels().collectLatest { newChannels ->
-                channels = com.kantv.app.catalog.ChannelDirectory.ordered(newChannels)
+                channels = withContext(Dispatchers.Default) {
+                    com.kantv.app.catalog.ChannelDirectory.ordered(newChannels)
+                }
+                settingsPanel.refreshChannelListSummary()
                 if (!bootstrapped) {
                     bootstrapped = true
                     when {
                         channels.isNotEmpty() -> restoreLastChannel()
                         BuildConfig.DEV_PLAYLIST_URL.isNotBlank() -> importFromUrl(BuildConfig.DEV_PLAYLIST_URL)
                         // 首拍空列表不代表"没有频道"：目录可能还在后台准备。只有目录
-                        // 准备完成后仍为空，才提示导入（避免首次安装闪现错误指引）。
-                        catalogPrepared -> settingsPanel.showSettings("还没有频道，请先导入 M3U 播放源")
+                        // 准备完成后仍为空，才提示设置（避免首次安装闪现错误指引）。
+                        catalogPrepared -> settingsPanel.showSettings("还没有频道，可刷新频道列表或在高级管理中添加")
                         else -> Unit
                     }
                 } else if (activeChannelId == null && channels.isNotEmpty() && !importing) {
                     restoreLastChannel()
                 } else if (screen == Screen.GROUPS) {
-                    // 启动期列表冻结（2026-09-20 无感启动）：订阅/目录后台更新时不让屏幕上的
-                    // 列表跟着重排；数据照常进内存（播放候选是新的），渲染等用户按键后再刷。
-                    if (!listRenderFrozen) showChannelGroups()
+                    // 启动期列表冻结（2026-09-20 无感启动）：冻结期间只记脏标记；解冻后原位更新不夺焦点。
+                    if (listRenderFrozen) {
+                        listRenderDirty = true
+                    } else if (!browsePanel.updateGroupsInPlace()) {
+                        showChannelGroups()
+                    }
                 } else if (screen == Screen.CHANNELS) {
-                    if (!listRenderFrozen) showGroupChannels(browsePanel.currentGroupTitle)
+                    if (listRenderFrozen) {
+                        listRenderDirty = true
+                    } else if (!browsePanel.updateChannelsInPlace()) {
+                        showGroupChannels(browsePanel.currentGroupTitle)
+                    }
                 }
             }
         }
@@ -420,7 +472,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         pendingPlayOnStart = null
+        cancelPendingZap()
+        foregroundHubSyncJob?.cancel()
+        foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
+        osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        if (::playerView.isInitialized) {
+            warmOfficialRunnable?.let(playerView::removeCallbacks)
+            postFirstFrameWarmupRunnable?.let(playerView::removeCallbacks)
+        }
+        warmOfficialRunnable = null
+        postFirstFrameWarmupRunnable = null
+        if (::statusView.isInitialized) statusView.hide()
         if (::browsePanel.isInitialized) browsePanel.release()
         if (::searchPanel.isInitialized) searchPanel.release()
         com.kantv.app.diagnostics.WebPlaybackNotifier.removeListener(webPlaybackFirstFrameListener)
@@ -445,9 +508,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         activityStarted = false
+        lifecycleEpoch++
+        cancelPendingZap()
+        foregroundHubSyncJob?.cancel()
+        foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
+        osdHandler.removeCallbacks(hideChannelOsdRunnable)
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppBackgrounded()
         if (::coordinator.isInitialized) coordinator.pause()
+        // 切后台/熄屏时释放播放占用标志，避免后台或下次前台恢复时被旧占用锁死。
+        PlaybackActivityFlag.release(nativePlaybackOwner)
         // 熄屏/切后台：冻结累计到此为止（暂停时长绝不算成冻结）。
         feedbackCollector.onWatchingStopped()
         super.onStop()
@@ -456,20 +526,45 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        val epoch = ++lifecycleEpoch
         com.kantv.app.update.LanUpdateManager.scheduleForegroundAutoUpdate(this)
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppForegrounded()
         scope.launch { com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity) }
-        val pending = pendingPlayOnStart
-        pendingPlayOnStart = null
-        if (pending != null && coordinator.isSelectionPending(pending.selection)) {
-            play(pending.channel, pending.sourceIndex)
-        } else if (::coordinator.isInitialized) {
-            coordinator.resume()
+        val resumeToken = if (::coordinator.isInitialized) coordinator.currentSelectionToken() else null
+        scope.launch {
+            runCatching {
+                HubWiring.applyDeferredIfAny(
+                    context = this@MainActivity,
+                    repository = repository,
+                    playbackActive = PlaybackActivityFlag::isActive,
+                )
+            }
+            if (!activityStarted || isFinishing || isDestroyed || epoch != lifecycleEpoch) return@launch
+            val pending = pendingPlayOnStart
+            pendingPlayOnStart = null
+            if (pending != null && coordinator.isSelectionPending(pending.selection)) {
+                play(pending.channel, pending.sourceIndex)
+            } else if (::coordinator.isInitialized &&
+                resumeToken != null &&
+                coordinator.currentSelectionToken().sameSelection(resumeToken)
+            ) {
+                if (PlaybackUxPolicy.shouldReacquireNativePlaybackOnResume(
+                        state = currentPlaybackState,
+                        hasActiveNativeRequest = coordinator.activeRequest() != null,
+                    )
+                ) {
+                    PlaybackActivityFlag.acquire(nativePlaybackOwner)
+                }
+                coordinator.resume()
+            }
+            // 回到前台继续累计"用户在看"的墙钟（无活跃附着时收集器内部直接忽略）。
+            feedbackCollector.onWatchingStarted()
+            openingHandler.removeCallbacks(openingTick)
+            if (currentPlaybackState is PlaybackUiState.Loading || currentPlaybackState is PlaybackUiState.Recovering) {
+                openingHandler.post(openingTick)
+            }
+            startForegroundHubHeartbeat()
         }
-        // 回到前台继续累计"用户在看"的墙钟（无活跃附着时收集器内部直接忽略）。
-        feedbackCollector.onWatchingStarted()
-        openingHandler.removeCallbacks(openingTick)
-        if (currentPlaybackState is PlaybackUiState.Loading) openingHandler.post(openingTick)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -499,27 +594,31 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
-        // 启动期列表冻结：用户第一次按键即解冻，并立刻把列表刷新到最新数据。
+        // 启动期列表冻结：用户第一次按键即解冻；绝不吞掉全屏首键或无待刷新目录变化时的按键。
         if (listRenderFrozen) {
             listRenderFrozen = false
-            // 整表构建不压在按键路径上:解冻只记标记,列表刷新推迟到下一帧。
-            // 浏览页的解冻键只解冻不移动，避免旧列表移动后重建又拉回锚点。
-            // 菜单、设置等页面没有这次列表重建，继续处理原按键。
+            val hadPendingUpdate = listRenderDirty
+            listRenderDirty = false
             val thawScreen = screen
-            window.decorView.post {
-                if (screen != thawScreen) return@post
-                when (thawScreen) {
-                    Screen.GROUPS -> showChannelGroups()
-                    Screen.CHANNELS -> showGroupChannels(browsePanel.currentGroupTitle)
-                    else -> Unit
+            val isBrowseList = thawScreen == Screen.GROUPS || thawScreen == Screen.CHANNELS
+            if (isBrowseList && hadPendingUpdate) {
+                window.decorView.post {
+                    if (screen != thawScreen) return@post
+                    when (thawScreen) {
+                        Screen.GROUPS -> if (!browsePanel.updateGroupsInPlace()) showChannelGroups()
+                        Screen.CHANNELS -> if (!browsePanel.updateChannelsInPlace()) {
+                            showGroupChannels(browsePanel.currentGroupTitle)
+                        }
+                        else -> Unit
+                    }
                 }
             }
-            if (thawScreen !in setOf(Screen.MENU, Screen.SETTINGS, Screen.OFFICIAL_SITES, Screen.OFFICIAL_CHANNELS) && event.keyCode in setOf(
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
-                )
-            ) {
+            val isNavKey = event.keyCode in setOf(
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+            )
+            if (PlaybackUxPolicy.shouldConsumeStartupThawKey(isBrowseList, hadPendingUpdate, isNavKey)) {
                 return true
             }
         }
@@ -527,22 +626,13 @@ class MainActivity : AppCompatActivity() {
         if (browseDecision(event.keyCode) == ChannelBrowseNav.Decision.MOVE_FOCUS) {
             if (browsePanel.moveVerticalFocus(if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)) return true
         }
-
-        // 频道列表里右键 = 直接看（无感：不再要求"再按一次确认"）；长按右键才展开信息面板。
-        // 必须放在 guardedDirectional 之前：长按产生的 repeat 事件会被那道闸门吞掉。
-        if (screen == Screen.CHANNELS && event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            val decision = browseDecision(event.keyCode, event.repeatCount)
-            (currentFocus?.tag as? ChannelEntity)?.let { channel ->
-                when (decision) {
-                    ChannelBrowseNav.Decision.PLAY -> play(channel)
-                    ChannelBrowseNav.Decision.SHOW_ACTIONS -> showChannelActions(channel)
-                    else -> Unit
-                }
-            }
-            return true
-        }
         if (guardedDirectional && !directionalKeyGate.shouldHandleDown(event.keyCode, event.repeatCount)) return true
-        when (browseDecision(event.keyCode, event.repeatCount)) {
+        val effectiveRepeat = if (guardedDirectional) 0 else event.repeatCount
+        when (browseDecision(event.keyCode, effectiveRepeat)) {
+            ChannelBrowseNav.Decision.SHOW_ACTIONS -> {
+                (currentFocus?.tag as? ChannelEntity)?.let(::showChannelActions)
+                return true
+            }
             ChannelBrowseNav.Decision.OPEN_FOCUSED_GROUP -> {
                 currentFocus?.takeIf { it.tag is ChannelBrowsePanel.GroupTarget }?.performClick()
                 return true
@@ -573,11 +663,11 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    switchRelativeChannel(-1)
+                    scheduleRelativeChannelZap(-1)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    switchRelativeChannel(1)
+                    scheduleRelativeChannelZap(1)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
@@ -619,7 +709,9 @@ class MainActivity : AppCompatActivity() {
             Screen.CONTROLS -> resumeTelevision()
             Screen.SETTINGS -> if (activeChannelId == null) settingsPanel.showMenu() else resumeTelevision()
             Screen.SUBSCRIPTIONS -> settingsPanel.showSettings()
-            Screen.OFFICIAL_SITES -> settingsPanel.showSettings()
+            Screen.UPDATE -> settingsPanel.showSettings()
+            Screen.ADVANCED -> settingsPanel.showSettings()
+            Screen.OFFICIAL_SITES -> settingsPanel.showAdvanced()
             Screen.OFFICIAL_CHANNELS -> if (importing) showStatus("正在添加，请稍候…") else settingsPanel.showOfficialSites()
             Screen.MENU -> resumeTelevision()
             Screen.FULLSCREEN -> settingsPanel.showMenu()
@@ -650,8 +742,52 @@ class MainActivity : AppCompatActivity() {
             setPadding(ui.dp(28))
             background = ui.rounded(0xCC101216.toInt(), 18)
             visibility = View.GONE
+            isFocusable = false
+        }
+        statusContainer = FrameLayout(this).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        statusView = PlaybackStatusView(this).also { it.attachTo(statusContainer) }
+        channelOsdTitle = TextView(this).apply {
+            setTextColor(WHITE)
+            textSize = 24f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        channelOsdSubtitle = TextView(this).apply {
+            setTextColor(0xFFB9C2CC.toInt())
+            textSize = 17f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, ui.dp(4), 0, 0)
+            visibility = View.GONE
+        }
+        channelOsdCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isFocusable = false
+            isFocusableInTouchMode = false
+            visibility = View.GONE
+            setPadding(ui.dp(24), ui.dp(14), ui.dp(24), ui.dp(14))
+            background = ui.rounded(0xCC101216.toInt(), 14)
+            addView(channelOsdTitle)
+            addView(channelOsdSubtitle)
         }
         root.addView(playerView, match())
+        root.addView(statusContainer, match())
+        root.addView(
+            channelOsdCard,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START,
+            ).apply {
+                leftMargin = ui.dp(36)
+                bottomMargin = ui.dp(32)
+                rightMargin = ui.dp(36)
+            },
+        )
         root.addView(
             status,
             FrameLayout.LayoutParams(ui.dp(560), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
@@ -666,25 +802,26 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 播放状态变化的统一入口：
-     * 1. 维护跨线程的「正在播放」标志（契约 §6：播放中不得应用新订阅）；
+     * 1. 维护跨线程的「正在播放」标志；
      * 2. 驱动枢纽回流采集（首帧 / 停帧 / 失败）；
-     * 3. 播放停止后补应用播放期间拉取到的订阅。
+     * 3. 失败后触发一次进程内枢纽快速同步，有新订阅时自动重试一次，彻底失败时优雅回退。
      */
     private fun handlePlaybackStateChanged(state: PlaybackUiState) {
         when (state) {
             is PlaybackUiState.Loading -> {
+                syncingHubAfterFailure = false
                 PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 feedbackCollector.onStallEnded()
                 feedbackCollector.onWatchingStarted()
             }
             is PlaybackUiState.Recovering -> {
+                hadRecoveryThisSession = true
+                syncingHubAfterFailure = false
                 PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 // 既有帧进度门 / 停帧检测驱动的恢复动作，等价于一次停帧。
                 feedbackCollector.onStallStarted()
                 feedbackCollector.onWatchingStarted()
-                // 自愈期间刷新后备候选：不打断当前播放，让下一次切线/重载用上最新阵容
-                // （枢纽中途修好或换线时，整场沿用开播阵容会一直停在坏线上）。
-                // 自愈成功的短缓冲到不了这里，那条节奏由 onRebufferCounted 走同一入口。
+                // 自愈期间刷新后备候选（B1）：不打断当前播放，让下一次切线/重载用上最新阵容。
                 refreshPlaybackCandidates()
             }
             is PlaybackUiState.Failed -> {
@@ -692,14 +829,46 @@ class MainActivity : AppCompatActivity() {
                 feedbackCollector.recordNativeFailure(state.kind)
                 finishHubFeedback()
                 applyDeferredHubSubscription()
+                when (
+                    PlaybackUxPolicy.decideFailureAction(
+                        state = state,
+                        hubConfigured = HubWiring.isHubConfigured(this),
+                        alreadyTriedHubSyncRetry = failureHubSyncAttemptedForSession,
+                    )
+                ) {
+                    PlaybackUxPolicy.FailureAction.SYNC_HUB_FIRST -> {
+                        failureHubSyncAttemptedForSession = true
+                        syncingHubAfterFailure = true
+                        renderPlaybackState(state)
+                        triggerFailureHubSyncAndRetryOrFallback(state)
+                        return
+                    }
+                    PlaybackUxPolicy.FailureAction.TERMINAL_FALLBACK -> {
+                        syncingHubAfterFailure = false
+                        renderPlaybackState(state)
+                        handleTerminalPlaybackFailure(state.channelId)
+                        return
+                    }
+                    PlaybackUxPolicy.FailureAction.WAIT_FOR_AUTO_RETRY -> {
+                        syncingHubAfterFailure = false
+                    }
+                }
             }
             is PlaybackUiState.Idle -> {
+                syncingHubAfterFailure = false
                 PlaybackActivityFlag.release(nativePlaybackOwner)
                 feedbackCollector.onWatchingStopped()
                 finishHubFeedback()
                 applyDeferredHubSubscription()
             }
-            else -> {
+            is PlaybackUiState.Ready -> {
+                syncingHubAfterFailure = false
+                PlaybackActivityFlag.acquire(nativePlaybackOwner)
+                feedbackCollector.onStallEnded()
+                feedbackCollector.onWatchingStarted()
+            }
+            is PlaybackUiState.Buffering -> {
+                syncingHubAfterFailure = false
                 PlaybackActivityFlag.acquire(nativePlaybackOwner)
                 feedbackCollector.onStallEnded()
                 feedbackCollector.onWatchingStarted()
@@ -708,45 +877,176 @@ class MainActivity : AppCompatActivity() {
         renderPlaybackState(state)
     }
 
-    /** 播放期间拉取到的订阅在停止后补应用（不打断播放，也不丢弃结果）。 */
+    /** 补应用旧版残留或后台拉取到的待应用订阅（复用 HubWiring 唯一装配点）。 */
     private fun applyDeferredHubSubscription() {
         scope.launch {
             runCatching {
-                HubSubscriptionCoordinator(
-                    store = hubStore,
-                    client = HubSubscriptionClient(
-                        endpoint = com.kantv.app.catalog.HubConfig.read(this@MainActivity).endpoint,
-                        identity = com.kantv.app.diagnostics.HubFeedbackIdentity.of(this@MainActivity),
-                    ),
-                    sink = repository,
-                    aliasCache = hubAliasCache,
-                    onProtocolNote = { notice ->
-                        com.kantv.app.catalog.HubProtocolNotices.record(this@MainActivity, notice)
-                    },
-                    // P0-2 方案 C：服务端名单指纹变化 = url_key 语义切换（陈旧 key 已全表重算后投递）。
-                    // 只留痕不动作：枢纽链路 url_key 全部来自服务端 payload，指纹在 signed_params 内，
-                    // ETag 随之变化，下一次刷新必拉取新 payload 自愈。
-                    onSignedParamsFingerprintChange = { previous, current ->
-                        android.util.Log.i(
-                            "KanTvHub",
-                            "signed_params fingerprint changed: $previous -> $current; " +
-                                "server url_key semantics switched, next refresh re-fetches payload",
+                HubWiring.applyDeferredIfAny(
+                    context = this@MainActivity,
+                    repository = repository,
+                    playbackActive = PlaybackActivityFlag::isActive,
+                )
+            }
+        }
+    }
+
+    /** 前台周期轻量同步：onStart 20s 防抖触发一次，之后每 5 分钟条件拉取（304 零重建）。 */
+    private fun startForegroundHubHeartbeat() {
+        foregroundHubSyncJob?.cancel()
+        if (!HubWiring.isHubConfigured(this)) return
+        foregroundHubSyncJob = scope.launch {
+            runCatching {
+                HubWiring.syncIfDue(
+                    context = this@MainActivity,
+                    minIntervalMs = HubRefreshPolicy.FOREGROUND_RESUME_MIN_INTERVAL_MS,
+                    repository = repository,
+                    playbackActive = PlaybackActivityFlag::isActive,
+                )
+            }
+            while (activityStarted && !isFinishing && !isDestroyed) {
+                delay(HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS)
+                if (!activityStarted || isFinishing || isDestroyed) break
+                runCatching {
+                    HubWiring.syncIfDue(
+                        context = this@MainActivity,
+                        minIntervalMs = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
+                        repository = repository,
+                        playbackActive = PlaybackActivityFlag::isActive,
+                    )
+                }
+            }
+        }
+    }
+
+    /** 打开浏览或搜索页时按 60s 防抖触发一次轻量同步。 */
+    private fun triggerBrowseHubSync() {
+        if (!HubWiring.isHubConfigured(this)) return
+        scope.launch {
+            runCatching {
+                HubWiring.syncIfDue(
+                    context = this@MainActivity,
+                    minIntervalMs = HubRefreshPolicy.BROWSE_SYNC_MIN_INTERVAL_MS,
+                    repository = repository,
+                    playbackActive = PlaybackActivityFlag::isActive,
+                )
+            }
+        }
+    }
+
+    /** 播放失败后立刻向枢纽做一次条件同步；命中新订阅则自动重试一次，否则按终态回退或等待冷却。 */
+    private fun triggerFailureHubSyncAndRetryOrFallback(state: PlaybackUiState.Failed) {
+        val attempt = playAttemptId
+        val failedChannelId = state.channelId
+        scope.launch {
+            val appliedNewerPayload = withContext(Dispatchers.IO) {
+                runCatching {
+                    val before = hubStore.state()
+                    val outcome = HubWiring.syncOnPlaybackFailed(
+                        context = this@MainActivity,
+                        repository = repository,
+                        playbackActive = PlaybackActivityFlag::isActive,
+                    )
+                    val after = hubStore.state()
+                    outcome is HubRefreshOutcome.Applied && (
+                        after.appliedPayload != before.appliedPayload ||
+                            (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
+                            after.lastAppliedSeq != before.lastAppliedSeq
                         )
-                    },
-                ).applyDeferredIfAny(playbackActive = PlaybackActivityFlag::isActive)
+                }.getOrDefault(false)
+            }
+            if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
+                activeChannelId != failedChannelId || currentPlaybackState !is PlaybackUiState.Failed
+            ) {
+                return@launch
+            }
+            syncingHubAfterFailure = false
+            when (PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload, state.autoRetryInMs)) {
+                PlaybackUxPolicy.PostFailureHubSyncAction.RETRY_ONCE -> {
+                    val target = activeChannel?.takeIf { it.id == failedChannelId }
+                        ?: channels.firstOrNull { it.id == failedChannelId }
+                    if (target != null) {
+                        play(
+                            channel = target,
+                            sourceIndex = null,
+                            forceRestart = true,
+                            recordPreviousForFallback = false,
+                            preserveFailureRetryUsed = true,
+                        )
+                    } else {
+                        handleTerminalPlaybackFailure(failedChannelId)
+                    }
+                }
+                PlaybackUxPolicy.PostFailureHubSyncAction.TERMINAL_FALLBACK -> {
+                    handleTerminalPlaybackFailure(failedChannelId)
+                }
+                PlaybackUxPolicy.PostFailureHubSyncAction.WAIT_FOR_AUTO_RETRY -> {
+                    renderPlaybackState(state)
+                }
+            }
+        }
+    }
+
+    /** 终态失败或 Blocked：优先平滑回到上一个能看的频道，无上一频道则打开频道列表，绝不留在黑屏上。 */
+    private fun handleTerminalPlaybackFailure(
+        failedChannelId: String,
+        reasonMessage: String? = null,
+    ) {
+        val attempt = playAttemptId
+        val channelName = activeChannel?.takeIf { it.id == failedChannelId }?.name
+            ?: channels.firstOrNull { it.id == failedChannelId }?.name
+            ?: "这个频道"
+        val fallback = PlaybackUxPolicy.decideTerminalFallback(
+            failedChannelId = failedChannelId,
+            previousChannelId = previousChannelIdForFallback,
+            availableChannelIds = channels.mapTo(mutableSetOf()) { it.id },
+        )
+        when (fallback) {
+            is PlaybackUxPolicy.TerminalFallback.PreviousChannel -> {
+                val previous = channels.firstOrNull { it.id == fallback.channelId }
+                previousChannelIdForFallback = null
+                if (previous != null) {
+                    val line = PlaybackStatusCopy.fallingBack(previous.name)
+                    if (screen == Screen.FULLSCREEN) showPlaybackLoadingCard(line)
+                    scope.launch {
+                        delay(PlaybackUxPolicy.TERMINAL_FALLBACK_DELAY_MS)
+                        if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
+                            screen != Screen.FULLSCREEN
+                        ) return@launch
+                        play(previous, sourceIndex = null, forceRestart = true, recordPreviousForFallback = false)
+                    }
+                    return
+                }
+                if (screen == Screen.FULLSCREEN) showChannelGroups()
+            }
+            PlaybackUxPolicy.TerminalFallback.OpenBrowse -> {
+                if (screen == Screen.FULLSCREEN) {
+                    showPlaybackLoadingCard(
+                        PlaybackStatusCopy.Line(
+                            headline = reasonMessage ?: "$channelName 暂时无法播放",
+                            detail = "正在打开频道列表…",
+                        ),
+                    )
+                }
+                scope.launch {
+                    delay(PlaybackUxPolicy.TERMINAL_FALLBACK_DELAY_MS)
+                    if (isFinishing || isDestroyed || !activityStarted || playAttemptId != attempt ||
+                        screen != Screen.FULLSCREEN
+                    ) return@launch
+                    showCurrentChannelList()
+                }
+            }
+            PlaybackUxPolicy.TerminalFallback.OpenSettings -> {
+                if (screen == Screen.FULLSCREEN) {
+                    settingsPanel.showSettings(reasonMessage ?: "还没有可播放的频道，请刷新频道列表或在高级管理中添加")
+                }
             }
         }
     }
 
     /**
-     * 用最新阵容刷新后备候选。
-     *
-     * 只更新候选集合，不动正在播放的那条线路：契约要求播放中不得打断；
-     * 而"枢纽修好/换线后能跟上"是本机体验问题，属于播放侧职责。
-     *
-     * 两个调用点共用这一个入口：恢复状态（既有）与每次计入的缓冲区间（自愈成功的短缓冲
-     * 不进恢复状态，只有这个入口能看见）。读取要重新解密线路并重建候选列表，所以
-     * 先过 [candidateRefreshThrottle] 再进协程，窗口内的缓冲事件不读库。
+     * 用最新阵容刷新后备候选（B1）：
+     * 1. 先在 Dispatchers.IO 经 [HubWiring.syncForPlaybackRecovery] 做节流条件同步（不打断当前播放流与浏览焦点）；
+     * 2. 若枢纽命中新阵容（或本地已有更新路线），推送给 [PlaybackCoordinator.updateCandidates] 供下次自愈切线使用。
      */
     private fun refreshPlaybackCandidates() {
         val channelId = activeChannelId?.takeIf { it.isNotEmpty() } ?: return
@@ -754,8 +1054,21 @@ class MainActivity : AppCompatActivity() {
         val selection = coordinator.currentSelectionToken()?.takeIf { it.channelId == channelId } ?: return
         if (!candidateRefreshThrottle.shouldRefresh(SystemClock.elapsedRealtime())) return
         scope.launch {
-            val channel = channels.firstOrNull { it.id == channelId } ?: return@launch
-            val fresh = runCatching { repository.playbackRequests(channel.id) }.getOrNull() ?: return@launch
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    HubWiring.syncForPlaybackRecovery(
+                        context = this@MainActivity,
+                        repository = repository,
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed || activeChannelId != channelId) return@launch
+            val channel = activeChannel?.takeIf { it.id == channelId }
+                ?: channels.firstOrNull { it.id == channelId }
+                ?: return@launch
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { repository.playbackRequests(channel.id) }.getOrNull()
+            } ?: return@launch
             if (fresh.isNotEmpty()) coordinator.updateCandidates(selection, fresh)
         }
     }
@@ -786,15 +1099,45 @@ class MainActivity : AppCompatActivity() {
         com.kantv.app.diagnostics.HubFeedbackUploadWorker.schedule(this)
     }
 
-    private suspend fun restoreLastChannel() = restoreChannel(preferences.lastChannelId())
-
-    private fun restoreChannel(last: String?) {
-        val channel = channels.firstOrNull { it.id == last }
+    private suspend fun restoreLastChannel() {
+        refreshRecentsAndFavoritesCache()
+        val channel = preferences.resolveLastChannel(channels)
         if (channel == null) {
             showChannelGroups()
             return
         }
         play(channel)
+    }
+
+    private suspend fun refreshRecentsAndFavoritesCache() {
+        val (recents, favorites) = withContext(Dispatchers.IO) {
+            preferences.recentChannelIds() to preferences.favoriteChannelIds()
+        }
+        recentChannelIds = recents
+        favoriteChannelIds = favorites
+    }
+
+    private fun toggleFavoriteChannel(channel: ChannelEntity): Boolean {
+        val nowFavorite = channel.id !in favoriteChannelIds
+        favoriteChannelIds = if (nowFavorite) {
+            favoriteChannelIds + channel.id
+        } else {
+            favoriteChannelIds.filterNot { it == channel.id }
+        }
+        scope.launch {
+            favoriteChannelIds = preferences.setFavoriteChannel(channel.id, nowFavorite)
+            if (screen == Screen.GROUPS && !listRenderFrozen) {
+                browsePanel.updateGroupsInPlace()
+            } else if (screen == Screen.CHANNELS && !listRenderFrozen) {
+                if (!browsePanel.updateChannelsInPlace(restoreFocusIfLost = sourceMenu?.isShowing != true)) {
+                    showGroupChannels(browsePanel.currentGroupTitle)
+                }
+            } else if (screen == Screen.SEARCH && sourceMenu?.isShowing != true) {
+                searchPanel.focusResult(channel.id)
+            }
+        }
+        Toast.makeText(this, if (nowFavorite) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+        return nowFavorite
     }
 
     /**
@@ -832,16 +1175,15 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 },
+                ensureDeduped = { repository.dedupeNameVariants() },
             )
-            // A reused catalogue may still contain old duplicates. Official installation
-            // already ran the same merge in its transaction.
-            if (!bootstrapResult.updatedOfficial) repository.dedupeNameVariants()
             if (BuildConfig.DEBUG) runCatching {
                 java.io.File(filesDir, "catalog-startup-state.json").writeText(org.json.JSONObject()
                     .put("catalogPreparationMs", SystemClock.elapsedRealtime() - catalogStartedAt)
                     .put("reusedLocal", bootstrapResult.reusedLocal)
                     .put("updatedOfficial", bootstrapResult.updatedOfficial)
-                    .put("checkedBundled", bootstrapResult.checkedBundled).toString())
+                    .put("checkedBundled", bootstrapResult.checkedBundled)
+                    .put("ranDedupe", bootstrapResult.ranDedupe).toString())
             }
             defaultPlaylistMode = repository.defaultPlaylistMode()
             true
@@ -877,21 +1219,73 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun play(channel: ChannelEntity, sourceIndex: Int? = null) {
+    private fun play(
+        channel: ChannelEntity,
+        sourceIndex: Int? = null,
+        forceRestart: Boolean = false,
+        recordPreviousForFallback: Boolean = true,
+        preserveFailureRetryUsed: Boolean = false,
+    ) {
+        val hasActiveSession = ::coordinator.isInitialized &&
+            coordinator.currentSelectionToken()?.channelId == channel.id
+        if (!forceRestart && PlaybackUxPolicy.shouldDismissInsteadOfRestart(
+                requestedChannelId = channel.id,
+                sourceIndex = sourceIndex,
+                activeChannelId = activeChannelId,
+                playbackState = currentPlaybackState,
+                webPlayerClosed = webPlayerClosed,
+                hasActiveSession = hasActiveSession,
+            )
+        ) {
+            cancelPendingZap()
+            showFullscreen()
+            return
+        }
+        cancelPendingZap()
+        playAttemptId++
         pendingPlayOnStart = null
         stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         val selection = coordinator.beginSelection(channel.id)
+        // beginSelection 使用 notifyIdle=false 软停旧流；此处复位状态并显式释放播放占用标志，
+        // 既避免 showFullscreen() 误渲染旧频道的 Ready 状态，也让挂起订阅在读取新线路前落地。
+        currentPlaybackState = PlaybackUiState.Idle
+        openingChannelId = channel.id
+        openingStartedMs = SystemClock.elapsedRealtime()
+        PlaybackActivityFlag.release(nativePlaybackOwner)
         finishHubFeedback()
+        hadRecoveryThisSession = false
+        syncingHubAfterFailure = false
+        if (!preserveFailureRetryUsed) failureHubSyncAttemptedForSession = false
         // 记住"上一个正在看的频道"，供播放宿主自愈失败时自动回退（无感：不把用户丢在黑屏上）。
-        // 前台恢复时会为同一频道重新读库，保留第一次选择时记下的回退频道。
-        if (activeChannelId != channel.id) previousChannelIdForFallback = activeChannelId
+        if (recordPreviousForFallback && activeChannelId != channel.id) {
+            previousChannelIdForFallback = activeChannelId
+        }
         activeChannelId = channel.id
         activeChannel = channel
+        recentChannelIds = (listOf(channel.id) + recentChannelIds.filterNot { it == channel.id })
+            .take(AppPreferences.MAX_RECENT_CHANNELS)
+        scope.launch { recentChannelIds = preferences.recordRecentChannel(channel.id) }
         firstChannelOpening = !openedChannels.getBoolean(channel.id, false)
         webPlayerClosed = false
         showFullscreen()
-        showStatus(if (firstChannelOpening) "${channel.name}\n首次打开，正在读取频道并选择播放方式…" else "${channel.name}\n正在连接频道…")
+        showPlaybackLoadingCard(
+            PlaybackStatusCopy.loading(
+                channelName = channel.name,
+                elapsedSeconds = 0L,
+                recoveryAttempt = 0,
+                recoveryBudget = 1,
+            ),
+        )
         scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    HubWiring.applyDeferredIfAny(
+                        context = this@MainActivity,
+                        repository = repository,
+                        playbackActive = PlaybackActivityFlag::isActive,
+                    )
+                }
+            }
             val requests = withContext(Dispatchers.IO) { repository.playbackRequests(channel.id) }
             if (isFinishing || isDestroyed || !coordinator.isSelectionPending(selection)) return@launch
             if (!activityStarted) {
@@ -958,9 +1352,64 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchRelativeChannel(offset: Int) {
         if (channels.isEmpty()) return
+        cancelPendingZap()
         val currentIndex = channels.indexOfFirst { it.id == activeChannelId }.takeIf { it >= 0 } ?: 0
         val targetIndex = (currentIndex + offset).mod(channels.size)
         play(channels[targetIndex])
+    }
+
+    /** 全屏上下键 250ms 防抖换台：连续按键先即时更新底部频道条，停手后再发起一次连接。 */
+    private fun scheduleRelativeChannelZap(offset: Int) {
+        val target = zapDebouncer.step(channels, activeChannelId, offset) { it.id } ?: return
+        showChannelOsd(target, autoHide = false)
+        osdHandler.removeCallbacks(commitZapRunnable)
+        osdHandler.postDelayed(commitZapRunnable, PlaybackUxPolicy.ZAP_DEBOUNCE_MS)
+    }
+
+    private fun commitPendingZap() {
+        val target = zapDebouncer.consumePending(channels) { it.id } ?: return
+        if (!activityStarted || isFinishing || isDestroyed || screen != Screen.FULLSCREEN) return
+        if (target.id == activeChannelId &&
+            currentPlaybackState !is PlaybackUiState.Idle &&
+            currentPlaybackState !is PlaybackUiState.Failed
+        ) {
+            showChannelOsd(target, autoHide = true)
+            return
+        }
+        play(target)
+    }
+
+    private fun cancelPendingZap() {
+        osdHandler.removeCallbacks(commitZapRunnable)
+        zapDebouncer.clear()
+    }
+
+    private fun showChannelOsd(channel: ChannelEntity, autoHide: Boolean) {
+        if (!::channelOsdCard.isInitialized || screen != Screen.FULLSCREEN) return
+        val content = PlaybackUxPolicy.channelOsdContent(
+            channelName = channel.name,
+            isFavorite = channel.id in favoriteChannelIds,
+            schedule = latestEpgGuide?.schedules?.get(channel.id),
+            nowMs = System.currentTimeMillis(),
+        )
+        channelOsdTitle.text = content.title
+        if (content.subtitle.isNullOrBlank()) {
+            channelOsdSubtitle.visibility = View.GONE
+        } else {
+            channelOsdSubtitle.text = content.subtitle
+            channelOsdSubtitle.visibility = View.VISIBLE
+        }
+        channelOsdCard.visibility = View.VISIBLE
+        channelOsdCard.bringToFront()
+        osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        if (autoHide) {
+            osdHandler.postDelayed(hideChannelOsdRunnable, PlaybackUxPolicy.CHANNEL_OSD_DURATION_MS)
+        }
+    }
+
+    private fun hideChannelOsd() {
+        osdHandler.removeCallbacks(hideChannelOsdRunnable)
+        if (::channelOsdCard.isInitialized) channelOsdCard.visibility = View.GONE
     }
 
     private fun renderPlaybackState(state: PlaybackUiState) {
@@ -968,54 +1417,90 @@ class MainActivity : AppCompatActivity() {
         currentPlaybackState = state
         if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onPlaybackUiStateChanged(state, previousState)
         openingHandler.removeCallbacks(openingTick)
-        if (state !is PlaybackUiState.Loading && state !is PlaybackUiState.Recovering) openingChannelId = null
+        if (state !is PlaybackUiState.Loading && state !is PlaybackUiState.Recovering) {
+            openingChannelId = null
+        }
         if (screen != Screen.FULLSCREEN) {
             status.visibility = View.GONE
+            if (::statusView.isInitialized) statusView.hide()
             return
         }
-        when (state) {
-            PlaybackUiState.Idle -> showStatus("请选择频道")
-            is PlaybackUiState.Loading -> {
-                if (openingChannelId != state.channelId) {
-                    openingChannelId = state.channelId
-                    openingStartedMs = SystemClock.elapsedRealtime()
-                }
-                if (screen == Screen.FULLSCREEN) showOpeningStatus(state)
-                openingHandler.postDelayed(openingTick, 1_000)
+        if (state is PlaybackUiState.Loading || state is PlaybackUiState.Recovering) {
+            val channelId = when (state) {
+                is PlaybackUiState.Loading -> state.channelId
+                is PlaybackUiState.Recovering -> state.channelId
+                else -> null
             }
-            is PlaybackUiState.Buffering -> showStatus("正在缓冲，请稍候…\n可按上下键换台，菜单键打开主菜单。")
-            is PlaybackUiState.Ready -> status.visibility = View.GONE
-            is PlaybackUiState.Recovering -> showStatus("信号波动，正在自动恢复 ${state.attempt}/2…")
-            is PlaybackUiState.Failed -> showStatus(
-                if (state.autoRetryInMs != null) "${if (state.kind == PlaybackErrorKind.OFFLINE) "网络已断开" else "频道信号暂不可用"}，约 ${state.autoRetryInMs / 1000} 秒后自动再试\n也可按确认键选择其他频道"
-                else failureMessage(state.kind),
+            if (openingChannelId != channelId) {
+                openingChannelId = channelId
+                openingStartedMs = SystemClock.elapsedRealtime()
+            }
+            renderNativeStatus(state)
+            openingHandler.postDelayed(openingTick, 1_000)
+            return
+        }
+        renderNativeStatus(state)
+        if (state is PlaybackUiState.Ready &&
+            state.channelId == activeChannelId &&
+            osdShownForPlayAttemptId != playAttemptId
+        ) {
+            osdShownForPlayAttemptId = playAttemptId
+            val target = activeChannel?.takeIf { it.id == state.channelId }
+                ?: channels.firstOrNull { it.id == state.channelId }
+            target?.let { showChannelOsd(it, autoHide = true) }
+        }
+    }
+
+    private fun renderNativeStatus(state: PlaybackUiState) {
+        val channelId = when (state) {
+            is PlaybackUiState.Loading -> state.channelId
+            is PlaybackUiState.Buffering -> state.channelId
+            is PlaybackUiState.Ready -> state.channelId
+            is PlaybackUiState.Recovering -> state.channelId
+            is PlaybackUiState.Failed -> state.channelId
+            PlaybackUiState.Idle -> activeChannelId
+        }
+        val name = activeChannel?.takeIf { it.id == channelId }?.name
+            ?: channels.firstOrNull { it.id == channelId }?.name
+            ?: "当前频道"
+        val elapsedSeconds = if (openingStartedMs > 0L) {
+            ((SystemClock.elapsedRealtime() - openingStartedMs) / 1_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        when (
+            val display = PlaybackUxPolicy.nativeStatusDisplay(
+                state = state,
+                channelName = name,
+                elapsedSeconds = elapsedSeconds,
+                hadRecovery = hadRecoveryThisSession,
+                syncingHubAfterFailure = syncingHubAfterFailure,
             )
+        ) {
+            PlaybackUxPolicy.NativeStatusDisplay.Hidden -> {
+                status.visibility = View.GONE
+                if (::statusView.isInitialized) statusView.hide()
+            }
+            is PlaybackUxPolicy.NativeStatusDisplay.Spinner -> {
+                showPlaybackLoadingCard(display.line)
+            }
+            is PlaybackUxPolicy.NativeStatusDisplay.Recovered -> {
+                hadRecoveryThisSession = false
+                status.visibility = View.GONE
+                if (::statusView.isInitialized) {
+                    statusContainer.bringToFront()
+                    statusView.showRecovered(display.line.headline, display.line.detail)
+                }
+            }
         }
     }
 
-    private fun showOpeningStatus(state: PlaybackUiState.Loading) {
-        val seconds = ((SystemClock.elapsedRealtime() - openingStartedMs) / 1000).coerceAtLeast(0)
-        val name = channels.firstOrNull { it.id == state.channelId }?.name ?: "当前频道"
-        val stage = when (state.stage) {
-            OpeningStage.CONNECTING -> "正在连接频道…"
-            OpeningStage.PREPARING -> "正在准备画面…"
-            OpeningStage.TRYING_ALTERNATIVE -> "正在尝试其他播放方式…"
+    private fun showPlaybackLoadingCard(line: PlaybackStatusCopy.Line) {
+        status.visibility = View.GONE
+        if (::statusView.isInitialized) {
+            statusContainer.bringToFront()
+            statusView.showLoading(line.headline, line.detail)
         }
-        val hint = when {
-            seconds >= 25 -> "信号准备较慢，播放器会自动尝试恢复。\n也可按上下键换台。"
-            seconds >= 8 -> "这个频道打开较慢，请再等一会儿。\n无需重复按键。"
-            else -> "画面出来后会自动播放，请稍候。"
-        }
-        val firstHint = if (firstChannelOpening) "首次打开，正在自动选择播放配置。\n" else ""
-        showStatus("$name\n$firstHint$stage\n已等候 $seconds 秒\n$hint")
-    }
-
-    private fun failureMessage(kind: PlaybackErrorKind): String = when (kind) {
-        PlaybackErrorKind.OFFLINE -> "网络暂不可用，请检查网络连接"
-        PlaybackErrorKind.AUTHORIZATION -> "频道暂时无法授权播放"
-        PlaybackErrorKind.UNSUPPORTED_FORMAT -> "此频道格式暂不支持"
-        PlaybackErrorKind.DECODER -> "画面无法持续播放，已尝试切换播放方式"
-        else -> "频道暂时无法播放 · 确认键可选择其他频道"
     }
 
     private fun showCurrentChannelList() {
@@ -1084,9 +1569,13 @@ class MainActivity : AppCompatActivity() {
         override fun notifyProgrammeUnavailable(message: String) {
             Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
         }
-        override suspend fun loadEpg(refs: List<EpgChannelRef>) = epgRepository.load(refs)
+        override suspend fun loadEpg(refs: List<EpgChannelRef>) =
+            epgRepository.load(refs).also { latestEpgGuide = it }
         override fun dismissBrowse() = resumeTelevision()
         override fun showSearch() = this@MainActivity.showSearch(Screen.GROUPS)
+        override fun recentChannelIds(): List<String> = this@MainActivity.recentChannelIds
+        override fun favoriteChannelIds(): List<String> = this@MainActivity.favoriteChannelIds
+        override fun showChannelGroups() = this@MainActivity.showChannelGroups()
     }
 
     /** 搜索面板宿主：播放、换源、节目单与别名/画质来源全部复用既有实现。 */
@@ -1098,7 +1587,8 @@ class MainActivity : AppCompatActivity() {
         override fun showChannelActions(channel: ChannelEntity) =
             this@MainActivity.showChannelActions(channel)
         override fun dismissSearch() = leaveSearch()
-        override suspend fun loadEpg(refs: List<EpgChannelRef>) = epgRepository.load(refs)
+        override suspend fun loadEpg(refs: List<EpgChannelRef>) =
+            epgRepository.load(refs).also { latestEpgGuide = it }
         override fun qualityBadge(channelId: String): String? =
             hubRoutes.hubBadgeLabel(channelId)
         override fun aliasTable() = hubAliasCache.current()
@@ -1111,6 +1601,7 @@ class MainActivity : AppCompatActivity() {
         searchOrigin = origin
         screen = Screen.SEARCH
         searchPanel.show(restoreChannelId)
+        triggerBrowseHubSync()
     }
 
     /** 返回键：从搜索回到来源页（GROUPS 进则回 GROUPS，菜单/全屏进则回全屏）。 */
@@ -1119,6 +1610,7 @@ class MainActivity : AppCompatActivity() {
         searchPanel.hide()
         if (origin == Screen.GROUPS) {
             clearOverlay()
+            listRenderDirty = false
             screen = Screen.GROUPS
             browsePanel.showGroups(resetGroupMemory = false)
         } else {
@@ -1130,14 +1622,18 @@ class MainActivity : AppCompatActivity() {
         pendingPlayOnStart = null
         val fromBrowseDepth = screen in setOf(Screen.CHANNELS, Screen.GUIDE)
         clearOverlay()
+        listRenderDirty = false
         screen = Screen.GROUPS
         browsePanel.showGroups(resetGroupMemory = !fromBrowseDepth)
+        triggerBrowseHubSync()
     }
 
     private fun showGroupChannels(groupTitle: String?) {
         clearOverlay()
+        listRenderDirty = false
         screen = Screen.CHANNELS
         browsePanel.showChannels(groupTitle)
+        triggerBrowseHubSync()
     }
 
     private fun showChannelSources(channel: ChannelEntity) {
@@ -1155,8 +1651,8 @@ class MainActivity : AppCompatActivity() {
             val labels = ChannelSourceLabels.labelsForRequests(requests, activeUri)
             val overlay = sourceMenu ?: PlaybackMenuOverlay(this@MainActivity, root).also { sourceMenu = it }
             overlay.show(
-                "${channel.name} · 选择播放来源",
-                "确认立即切换 · 当前使用的来源已标 ✓",
+                "${channel.name} · 切换线路",
+                "确认立即切换 · 当前使用的线路已标 ✓",
                 labels.mapIndexed { index, label -> PlaybackMenuAction(label) { play(channel, index) } },
             )
         }
@@ -1164,13 +1660,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun showChannelActions(channel: ChannelEntity) {
         val overlay = sourceMenu ?: PlaybackMenuOverlay(this, root).also { sourceMenu = it }
+        val isFav = channel.id in favoriteChannelIds
         overlay.show(
             channel.name,
-            "确定看这个频道吗？也可以查看节目单或选择播放来源。",
+            "按确认选择操作",
             listOf(
                 PlaybackMenuAction("看这个频道") { play(channel) },
+                PlaybackMenuAction(if (isFav) "取消收藏" else "加入收藏") { toggleFavoriteChannel(channel) },
                 PlaybackMenuAction("查看节目单") { showChannelGuide(channel) },
-                PlaybackMenuAction("选择播放来源", opensSubmenu = true) { showChannelSources(channel) },
+                PlaybackMenuAction("切换线路", opensSubmenu = true) { showChannelSources(channel) },
             ),
         )
     }
@@ -1189,6 +1687,12 @@ class MainActivity : AppCompatActivity() {
         override fun activeChannelName() = channels.firstOrNull { it.id == activeChannelId }?.name
         override fun currentChannel() = this@MainActivity.currentChannel()
         override fun showChannelSources(channel: ChannelEntity) = this@MainActivity.showChannelSources(channel)
+        override fun isFavorite(channelId: String): Boolean = channelId in favoriteChannelIds
+        override fun toggleFavorite(channel: ChannelEntity): Boolean = toggleFavoriteChannel(channel)
+        override fun activeSourceLabel(): String? {
+            val active = coordinator.activeRequest() ?: return null
+            return ChannelSourceLabels.labelsForRequests(listOf(active), active.uri).firstOrNull()
+        }
         override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?) =
             coordinator.selectTrack(sessionId, kind, id)
         override fun onAudioTrackSelected(sessionId: Long) = nativeDiagnostics.onAudioTrackSelected(sessionId)
@@ -1200,15 +1704,21 @@ class MainActivity : AppCompatActivity() {
         override val hasActiveChannel get() = activeChannelId != null
         override val importing get() = this@MainActivity.importing
         override val defaultPlaylistMode get() = this@MainActivity.defaultPlaylistMode
+        override val channelCount get() = channels.size
+        override val isHubConfigured get() = HubWiring.isHubConfigured(this@MainActivity)
+        override val hubLastSuccessAtMs get() = if (::hubStore.isInitialized) hubStore.state().lastSuccessAtMs else 0L
+        override val hubStatus get() = if (::hubStore.isInitialized) hubStore.state().status else com.kantv.app.catalog.HubSubscriptionStatus.NEVER_FETCHED
 
         override fun open(page: SettingsOverlayPanel.Page) {
             clearOverlay()
             screen = when (page) {
                 SettingsOverlayPanel.Page.MENU -> Screen.MENU
                 SettingsOverlayPanel.Page.SETTINGS -> Screen.SETTINGS
+                SettingsOverlayPanel.Page.SUBSCRIPTIONS -> Screen.SUBSCRIPTIONS
+                SettingsOverlayPanel.Page.UPDATE -> Screen.UPDATE
+                SettingsOverlayPanel.Page.ADVANCED -> Screen.ADVANCED
                 SettingsOverlayPanel.Page.OFFICIAL_SITES -> Screen.OFFICIAL_SITES
                 SettingsOverlayPanel.Page.OFFICIAL_CHANNELS -> Screen.OFFICIAL_CHANNELS
-                SettingsOverlayPanel.Page.SUBSCRIPTIONS -> Screen.SUBSCRIPTIONS
             }
         }
 
@@ -1223,15 +1733,54 @@ class MainActivity : AppCompatActivity() {
 
         override fun addOfficialChannels(pages: List<SupportedWebLivePage>) = this@MainActivity.addOfficialChannels(pages)
         override fun installUpdate(onProgress: (String) -> Unit) {
+            val origin = screen
             com.kantv.app.update.LanUpdateManager.downloadAndInstall(
                 this@MainActivity,
-                callback = { status -> showSettingsResult(status) },
+                callback = { status -> showSettingsResult(status, origin) },
                 onProgress = onProgress,
             )
         }
 
-        override fun requestRefresh() {
-            com.kantv.app.catalog.PlaylistRefreshScheduler.requestRefresh(this@MainActivity, force = true)
+        override fun checkForUpdate(onChecked: () -> Unit) {
+            com.kantv.app.update.LanUpdateManager.checkForUpdate(this@MainActivity) {
+                if (!isFinishing && !isDestroyed) onChecked()
+            }
+        }
+
+        override fun refreshChannelList(onStatus: (String) -> Unit) {
+            scope.launch {
+                val hubConfigured = HubWiring.isHubConfigured(this@MainActivity)
+                val hubOutcome = if (hubConfigured) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            HubWiring.forceSync(
+                                context = this@MainActivity,
+                                repository = repository,
+                                playbackActive = PlaybackActivityFlag::isActive,
+                            )
+                        }.getOrElse { HubRefreshOutcome.Failed(com.kantv.app.catalog.HubSubscriptionStatus.NETWORK_IO) }
+                    }
+                } else {
+                    null
+                }
+                val hasCustomSubs = withContext(Dispatchers.IO) {
+                    runCatching { repository.subscriptions().isNotEmpty() }.getOrDefault(false)
+                }
+                if (hasCustomSubs) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            com.kantv.app.catalog.PlaylistRefreshRunner.refresh(
+                                repository = repository,
+                                force = true,
+                                playbackActive = false,
+                            )
+                        }
+                    }
+                }
+                com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
+                if (isFinishing || isDestroyed) return@launch
+                onStatus(channelListRefreshResultText(hubOutcome, hasCustomSubs, channels.size))
+            }
         }
     }
 
@@ -1245,7 +1794,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSettingsResult(message: String, origin: Screen = Screen.SETTINGS) {
-        if (screen == origin && (origin == Screen.SETTINGS || origin == Screen.OFFICIAL_CHANNELS)) {
+        if (screen == origin && origin == Screen.UPDATE) {
+            settingsPanel.showUpdate(message)
+        } else if (screen == origin && (origin == Screen.ADVANCED || origin == Screen.OFFICIAL_CHANNELS)) {
+            settingsPanel.showAdvanced(message)
+        } else if (screen == origin && origin == Screen.SETTINGS) {
             settingsPanel.showSettings(message)
         } else {
             if (screen == Screen.FULLSCREEN) renderPlaybackState(currentPlaybackState)
@@ -1280,23 +1833,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 已配置枢纽时首次导入通用订阅；未配对的通用构建不发起请求。 */
+    /** 首帧后约 2 秒在后台预热节目单并做一次轻量更新检查（不打断播放）。 */
+    private fun prewarmEpgAndCheckUpdate() {
+        val snapshot = channels
+        if (snapshot.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { epgRepository.load(snapshot.map { it.toEpgChannelRef() }) }
+                    .onSuccess { guide -> latestEpgGuide = guide }
+            }
+        }
+        com.kantv.app.update.LanUpdateManager.checkForUpdate(this)
+    }
+
+    /**
+     * 已配置枢纽时频道由枢纽自动同步，不再额外自动导入 /live.m3u 造成重复订阅。
+     */
     private suspend fun ensureDefaultNasSubscription() {
-        val endpoint = com.kantv.app.catalog.HubConfig.read(this).endpoint
-        if (!com.kantv.app.catalog.HubEndpointPolicy.validEndpoint(endpoint)) return
-        val prefs = getSharedPreferences("kantv_catalog_defaults", MODE_PRIVATE)
-        if (prefs.getBoolean("default_m3u_applied", false)) return
-        val url = endpoint.trimEnd('/') + "/live.m3u"
-        runCatching {
-            val refreshStartedAtMs = System.currentTimeMillis()
-            val text = withContext(Dispatchers.IO) { PlaylistLoader().fromUrl(url) }
-            repository.import(text, url, refreshStartedAtMs)
-        }
-        val expectedId = Hashing.sha256Hex(url.toByteArray(Charsets.UTF_8))
-        val saved = repository.subscriptions().firstOrNull { it.id == expectedId }
-        if (saved?.lastSuccessAtMs != null) {
-            prefs.edit { putBoolean("default_m3u_applied", true) }
-        }
+        if (!PlaybackUxPolicy.shouldAutoImportDefaultNasM3u(HubWiring.isHubConfigured(this))) return
     }
 
     private fun importFromUrl(url: String) {
@@ -1356,7 +1909,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             importing = false
-            result.onSuccess { finishImport(it, origin) }.onFailure { showSettingsResult("文件无法读取或不是有效的 M3U", origin) }
+            result.onSuccess { finishImport(it, origin) }.onFailure { showSettingsResult("文件无法读取或格式不受支持", origin) }
         }
     }
 
@@ -1368,25 +1921,27 @@ class MainActivity : AppCompatActivity() {
                     com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
                 }
                 val sourceNote = if (result.sourceCount > result.channelCount) {
-                    "，包含 ${result.sourceCount} 个播放源"
+                    "，包含 ${result.sourceCount} 条线路"
                 } else {
                     ""
                 }
-                Toast.makeText(this, "已使用自定义清单，现有 ${result.channelCount} 个频道$sourceNote；官网频道已保留", Toast.LENGTH_LONG).show()
-                // Only the settings import or an empty-catalogue startup may navigate.
-                if (screen != origin || (origin != Screen.SETTINGS && activeChannelId != null)) return
+                Toast.makeText(this, "已导入自定义列表，现有 ${result.channelCount} 个频道$sourceNote；官网频道已保留", Toast.LENGTH_LONG).show()
+                // Only the settings/advanced import or an empty-catalogue startup may navigate.
+                if (screen != origin || (origin !in setOf(Screen.SETTINGS, Screen.ADVANCED) && activeChannelId != null)) return
                 val previousChannel = activeChannelId
                 scope.launch {
                     val imported = repository.observeChannels().first { it.isNotEmpty() }
-                    val last = preferences.lastChannelId()
+                    val ordered = withContext(Dispatchers.Default) {
+                        com.kantv.app.catalog.ChannelDirectory.ordered(imported)
+                    }
                     if (screen != origin || activeChannelId != previousChannel) return@launch
-                    channels = com.kantv.app.catalog.ChannelDirectory.ordered(imported)
+                    channels = ordered
                     activeChannelId = null
-                    restoreChannel(last)
+                    restoreLastChannel()
                 }
             }
             is CatalogImportResult.Rejected -> showSettingsResult("没有找到可用频道，原频道列表已保留", origin)
-            is CatalogImportResult.Preserved -> showSettingsResult("新播放源内容疑似不完整，已保留原频道列表", origin)
+            is CatalogImportResult.Preserved -> showSettingsResult("新列表内容疑似不完整，已保留原频道列表", origin)
         }
     }
 
@@ -1424,24 +1979,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showStatus(text: String) {
+        if (::statusView.isInitialized) statusView.hide()
         status.text = text
         status.visibility = View.VISIBLE
         status.bringToFront()
     }
 
     private fun clearOverlay() {
+        cancelPendingZap()
         sourceMenu?.dismiss()
         status.visibility = View.GONE
+        if (::statusView.isInitialized) statusView.hide()
+        hideChannelOsd()
         if (::searchPanel.isInitialized) searchPanel.hide()
         if (::browsePanel.isInitialized) browsePanel.onHidden()
         if (::controlsPanel.isInitialized) controlsPanel.onHidden()
         if (::settingsPanel.isInitialized) settingsPanel.onHidden()
         for (index in root.childCount - 1 downTo 0) {
             val child = root.getChildAt(index)
-            if (child !== playerView && child !== status) root.removeViewAt(index)
+            if (child !== playerView && child !== status && child !== statusContainer && child !== channelOsdCard) {
+                root.removeViewAt(index)
+            }
         }
         status.bringToFront()
     }
+
+    private fun RouteSelectionToken?.sameSelection(other: RouteSelectionToken?): Boolean =
+        this != null && other != null &&
+            selectionGeneration == other.selectionGeneration &&
+            channelId == other.channelId
 
     private fun isEmulator(): Boolean =
         Build.FINGERPRINT.startsWith("generic") ||
@@ -1467,7 +2033,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun match() = FrameLayout.LayoutParams(matchSize, matchSize)
 
-    private enum class Screen { FULLSCREEN, GROUPS, CHANNELS, CONTROLS, TRACKS, STREAM_INFO, GUIDE, MENU, SETTINGS, SUBSCRIPTIONS, OFFICIAL_SITES, OFFICIAL_CHANNELS, SEARCH }
+    private enum class Screen {
+        FULLSCREEN,
+        GROUPS,
+        CHANNELS,
+        CONTROLS,
+        TRACKS,
+        STREAM_INFO,
+        GUIDE,
+        MENU,
+        SETTINGS,
+        SUBSCRIPTIONS,
+        UPDATE,
+        ADVANCED,
+        OFFICIAL_SITES,
+        OFFICIAL_CHANNELS,
+        SEARCH,
+    }
 
     private companion object {
         const val matchSize = ViewGroup.LayoutParams.MATCH_PARENT

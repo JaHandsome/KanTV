@@ -81,6 +81,25 @@ internal fun searchResultRightOpensActions(repeatCount: Int): Boolean = repeatCo
 /** 返回键口径：系统输入可见时第一次返回只退出系统输入，不关面板。 */
 internal fun searchBackExitsSystemInput(systemInputVisible: Boolean): Boolean = systemInputVisible
 
+/** 搜索初始焦点目标：恢复节目单返回的结果优先，否则直接落到屏上键盘首键（避免停在已选中的"全部"胶囊）。 */
+internal enum class SearchInitialFocusTarget { RESTORED_RESULT, KEYBOARD_FIRST, PRESET_FIRST }
+
+internal fun searchInitialFocusTarget(
+    hasRestoredResult: Boolean,
+    hasKeyboardKeys: Boolean,
+): SearchInitialFocusTarget = when {
+    hasRestoredResult -> SearchInitialFocusTarget.RESTORED_RESULT
+    hasKeyboardKeys -> SearchInitialFocusTarget.KEYBOARD_FIRST
+    else -> SearchInitialFocusTarget.PRESET_FIRST
+}
+
+/** 快捷筛选胶囊向上焦点目标：系统输入框可见时可按上键返回输入框，隐藏时停在自身避免逃逸。 */
+internal fun presetNextFocusUpId(
+    presetButtonId: Int,
+    systemInputId: Int?,
+    systemInputVisible: Boolean,
+): Int = if (systemInputVisible && systemInputId != null) systemInputId else presetButtonId
+
 /** 结果行两行文案：第一行粗体主信息，第二行 80% 次要信息；badge 段单独上色。 */
 internal data class SearchRowText(
     val firstLine: String,
@@ -219,7 +238,12 @@ class ChannelSearchPanel(
         container?.post {
             if (opened != generation) return@post
             val result = restoreChannelId?.let { id -> resultButtonFor(id) }
-            (result ?: presetButtons.firstOrNull())?.requestFocus()
+            val target = when (searchInitialFocusTarget(result != null, keyButtons.isNotEmpty())) {
+                SearchInitialFocusTarget.RESTORED_RESULT -> result
+                SearchInitialFocusTarget.KEYBOARD_FIRST -> keyButtons.firstOrNull().also { lastKeyboardKey = it }
+                SearchInitialFocusTarget.PRESET_FIRST -> presetButtons.firstOrNull()
+            }
+            target?.requestFocus()
         }
         loadMetadataAndEpg(opened)
     }
@@ -442,7 +466,7 @@ class ChannelSearchPanel(
         presets.forEachIndexed { index, button ->
             button.nextFocusRightId = presets[(index + 1) % presets.size].id
             button.nextFocusLeftId = presets[(index - 1 + presets.size) % presets.size].id
-            button.nextFocusUpId = button.id
+            button.nextFocusUpId = presetNextFocusUpId(button.id, systemInput?.id, systemInputVisible())
             button.nextFocusDownId = keys.getOrNull(index)?.id ?: keys.first().id
         }
         systemInput?.let { input ->
@@ -547,10 +571,18 @@ class ChannelSearchPanel(
         if (systemInputVisible()) hideSystemInput() else showSystemInput()
     }
 
+    private fun updatePresetUpFocus(visible: Boolean) {
+        val inputId = systemInput?.id
+        presetButtons.forEach { button ->
+            button.nextFocusUpId = presetNextFocusUpId(button.id, inputId, visible)
+        }
+    }
+
     private fun showSystemInput() {
         val input = systemInput ?: return
         previewText?.visibility = View.GONE
         input.visibility = View.VISIBLE
+        updatePresetUpFocus(visible = true)
         if (input.text.toString() != query) input.setText(query)
         input.setSelection(input.text?.length ?: 0)
         input.requestFocus()
@@ -564,6 +596,7 @@ class ChannelSearchPanel(
         if (input.visibility != View.VISIBLE) return
         input.clearFocus()
         input.visibility = View.GONE
+        updatePresetUpFocus(visible = false)
         previewText?.visibility = View.VISIBLE
         hideSystemKeyboard()
         (lastKeyboardKey ?: keyButtons.firstOrNull())?.requestFocus()
@@ -628,7 +661,12 @@ class ChannelSearchPanel(
         }
         presetButtons.lastOrNull()?.let { it.nextFocusRightId = firstResult?.id ?: presetButtons.first().id }
         actionButtons.lastOrNull()?.let { it.nextFocusRightId = firstResult?.id ?: it.id }
+        systemInput?.let { it.nextFocusRightId = firstResult?.id ?: it.id }
         focusedChannelId?.let { resultButtonFor(it)?.requestFocus() }
+    }
+
+    fun focusResult(channelId: String) {
+        resultButtonFor(channelId)?.requestFocus()
     }
 
     private fun resultButtonFor(channelId: String): Button? =

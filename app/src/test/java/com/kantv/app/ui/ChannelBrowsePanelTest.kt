@@ -5,7 +5,9 @@ import com.kantv.app.epg.EpgChannelRef
 import com.kantv.app.epg.EpgChannelSchedule
 import com.kantv.app.epg.EpgProgramme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChannelBrowsePanelTest {
@@ -58,5 +60,70 @@ class ChannelBrowsePanelTest {
         assertEquals("接下来：天气", programmeLabel(guide, 200))
         assertEquals("正在播：天气", programmeLabel(guide, 399))
         assertEquals("查看节目单", programmeLabel(guide, 400))
+    }
+
+    @Test fun browseGroupsShowRecentsAndFavoritesAtTopWhenPresentAndHideWhenEmpty() {
+        val sample = listOf(
+            ChannelEntity("c1", 0, null, "CCTV-1 综合", null, null, ""),
+            ChannelEntity("c2", 1, null, "湖南卫视", null, null, ""),
+            ChannelEntity("c3", 2, null, "翡翠台", null, null, ""),
+        )
+        val withoutSpecial = buildBrowseGroupEntries(sample, emptyList(), emptyList())
+        assertEquals(listOf(null, "央视", "卫视", "港澳台"), withoutSpecial.map { it.title })
+
+        val withSpecial = buildBrowseGroupEntries(
+            sample,
+            recentIds = listOf("c3", "missing", "c1"),
+            favoriteIds = listOf("c2", "c3"),
+        )
+        assertEquals(
+            listOf(ChannelBrowsePanel.GROUP_RECENTS, ChannelBrowsePanel.GROUP_FAVORITES, null, "央视", "卫视", "港澳台"),
+            withSpecial.map { it.title },
+        )
+        assertEquals(2, withSpecial[0].count)
+        assertEquals(2, withSpecial[1].count)
+        assertEquals("最近观看    2", groupRowLabel(withSpecial[0]))
+        assertEquals("我的收藏    2", groupRowLabel(withSpecial[1]))
+    }
+
+    @Test fun resolveBrowseGroupChannelsPreservesLruAndFavoriteOrderAndSkipsMissingIds() {
+        val sample = listOf(
+            ChannelEntity("c1", 0, null, "CCTV-1 综合", null, null, ""),
+            ChannelEntity("c2", 1, null, "湖南卫视", null, null, ""),
+            ChannelEntity("c3", 2, null, "翡翠台", null, null, ""),
+        )
+        assertEquals(
+            listOf("c3", "c1"),
+            resolveBrowseGroupChannels(
+                sample,
+                ChannelBrowsePanel.GROUP_RECENTS,
+                recentIds = listOf("c3", "deleted", "c1", "c3"),
+                favoriteIds = listOf("c2"),
+            ).map { it.id },
+        )
+        assertEquals(
+            listOf("c2", "c3"),
+            resolveBrowseGroupChannels(
+                sample,
+                ChannelBrowsePanel.GROUP_FAVORITES,
+                recentIds = listOf("c1"),
+                favoriteIds = listOf("c2", "missing", "c3"),
+            ).map { it.id },
+        )
+        assertEquals(
+            listOf("c1"),
+            resolveBrowseGroupChannels(sample, "央视", emptyList(), emptyList()).map { it.id },
+        )
+        assertEquals(
+            listOf("c1", "c2", "c3"),
+            resolveBrowseGroupChannels(sample, null, emptyList(), emptyList()).map { it.id },
+        )
+    }
+
+    @Test fun emptyBrowseListHidesSearchAndRowTextShowsFavoriteMarker() {
+        assertFalse(showEmptyBrowseShowsSearch())
+        assertEquals("★ 翡翠台", channelRowText("翡翠台", programme = null, active = false, favorite = true).toString())
+        assertEquals("正在观看  ★ 翡翠台", channelRowText("翡翠台", programme = null, active = true, favorite = true).toString())
+        assertEquals("翡翠台", channelRowText("翡翠台", programme = null, active = false, favorite = false).toString())
     }
 }

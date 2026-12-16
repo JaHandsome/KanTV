@@ -71,39 +71,40 @@ class ChannelBrowseNavTest {
     }
 
     @Test
-    fun rightShortPressPlaysFocusedChannel() {
+    fun rightShortPressOpensChannelActions() {
         val decision = ChannelBrowseNav.decideKey(
             ChannelBrowseNav.Page.CHANNELS,
             ChannelBrowseNav.Key.RIGHT,
-            repeatCount = ChannelBrowseNav.LONG_PRESS_REPEAT_COUNT - 1,
-            focusIsChannel = true,
-        )
-        assertEquals(ChannelBrowseNav.Decision.PLAY, decision)
-    }
-
-    @Test
-    fun rightLongPressOpensChannelActionsAtThreshold() {
-        val threshold = ChannelBrowseNav.LONG_PRESS_REPEAT_COUNT
-        val decision = ChannelBrowseNav.decideKey(
-            ChannelBrowseNav.Page.CHANNELS,
-            ChannelBrowseNav.Key.RIGHT,
-            repeatCount = threshold,
+            repeatCount = 0,
             focusIsChannel = true,
         )
         assertEquals(ChannelBrowseNav.Decision.SHOW_ACTIONS, decision)
     }
 
     @Test
+    fun rightHeldRepeatsOnChannelAreConsumedWithoutReopeningActions() {
+        for (repeatCount in listOf(1, 2, 4, 8)) {
+            val decision = ChannelBrowseNav.decideKey(
+                ChannelBrowseNav.Page.CHANNELS,
+                ChannelBrowseNav.Key.RIGHT,
+                repeatCount = repeatCount,
+                focusIsChannel = true,
+            )
+            assertEquals(ChannelBrowseNav.Decision.CONSUME, decision)
+        }
+    }
+
+    @Test
     fun rightPressWithoutChannelFocusIsConsumedWithoutAction() {
         val short = ChannelBrowseNav.decideKey(ChannelBrowseNav.Page.CHANNELS, ChannelBrowseNav.Key.RIGHT, repeatCount = 0, focusIsChannel = false)
-        val long = ChannelBrowseNav.decideKey(
+        val repeated = ChannelBrowseNav.decideKey(
             ChannelBrowseNav.Page.CHANNELS,
             ChannelBrowseNav.Key.RIGHT,
-            repeatCount = ChannelBrowseNav.LONG_PRESS_REPEAT_COUNT,
+            repeatCount = 4,
             focusIsChannel = false,
         )
         assertEquals(ChannelBrowseNav.Decision.CONSUME, short)
-        assertEquals(ChannelBrowseNav.Decision.CONSUME, long)
+        assertEquals(ChannelBrowseNav.Decision.CONSUME, repeated)
     }
 
     @Test

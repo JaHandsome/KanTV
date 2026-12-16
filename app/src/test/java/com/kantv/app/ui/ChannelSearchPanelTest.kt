@@ -153,7 +153,30 @@ class ChannelSearchPanelTest {
     fun onlyShortRightPressOpensActionsMenu() {
         assertTrue(searchResultRightOpensActions(repeatCount = 0))
         assertFalse(searchResultRightOpensActions(repeatCount = 1))
-        assertFalse(searchResultRightOpensActions(repeatCount = ChannelBrowseNav.LONG_PRESS_REPEAT_COUNT))
+        assertFalse(searchResultRightOpensActions(repeatCount = 4))
+    }
+
+    @Test
+    fun initialFocusLandsOnKeyboardInsteadOfAlreadySelectedAllPreset() {
+        assertEquals(
+            SearchInitialFocusTarget.KEYBOARD_FIRST,
+            searchInitialFocusTarget(hasRestoredResult = false, hasKeyboardKeys = true),
+        )
+        assertEquals(
+            SearchInitialFocusTarget.RESTORED_RESULT,
+            searchInitialFocusTarget(hasRestoredResult = true, hasKeyboardKeys = true),
+        )
+        assertEquals(
+            SearchInitialFocusTarget.PRESET_FIRST,
+            searchInitialFocusTarget(hasRestoredResult = false, hasKeyboardKeys = false),
+        )
+    }
+
+    @Test
+    fun presetUpFocusReachesVisibleSystemInputAndStaysPutWhenHidden() {
+        assertEquals(99, presetNextFocusUpId(presetButtonId = 10, systemInputId = 99, systemInputVisible = true))
+        assertEquals(10, presetNextFocusUpId(presetButtonId = 10, systemInputId = 99, systemInputVisible = false))
+        assertEquals(10, presetNextFocusUpId(presetButtonId = 10, systemInputId = null, systemInputVisible = true))
     }
 
     @Test

@@ -34,6 +34,9 @@ class PlaybackControlsPanel(
         fun activeChannelName(): String?
         fun currentChannel(): ChannelEntity?
         fun showChannelSources(channel: ChannelEntity)
+        fun isFavorite(channelId: String): Boolean = false
+        fun toggleFavorite(channel: ChannelEntity): Boolean = false
+        fun activeSourceLabel(): String? = null
         fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean
         fun onAudioTrackSelected(sessionId: Long)
         fun reportBadSource()
@@ -57,20 +60,26 @@ class PlaybackControlsPanel(
         val snapshot = host.snapshot()
         val channelName = host.activeChannelName() ?: "当前频道"
         val tracks = snapshot?.tracks.orEmpty()
-        val audio = tracks.firstOrNull { it.kind == PlaybackTrackKind.AUDIO && it.selected }
+        val audioTracks = tracks.filter { it.kind == PlaybackTrackKind.AUDIO }
+        val audio = audioTracks.firstOrNull { it.selected }
+        val audioLabel = audio?.let { trackChoiceLabel(it, audioTracks.indexOf(it) + 1) }
         val panel = bottomPlaybackControlsPanel(channelName)
-        controlsSummary = ui.body("媒体播放 · ${audio?.let { trackChoiceLabel(it, tracks.filter { track -> track.kind == PlaybackTrackKind.AUDIO }.indexOf(it) + 1) } ?: "正在识别音轨"}")
+        controlsSummary = ui.body(controlsSummaryText(channelName, audioLabel))
         panel.addView(controlsSummary)
         val actions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val first = ui.tvButton("音轨") { showTrackChoices(PlaybackTrackKind.AUDIO) }
-        val entries = mutableListOf(
-            first,
-            ui.tvButton("字幕") { showTrackChoices(PlaybackTrackKind.SUBTITLE) },
-            ui.tvButton("播放信息") { showStreamInfo() },
-        )
-        // 换源入口：观看中按右键就能到达。此前唯一入口是"频道列表里长按右键"，
-        // 而按下的第一帧就已经开始播放并跳到全屏，长按分支永远走不到——等于没有入口。
-        host.currentChannel()?.let { channel -> entries += ui.tvButton("来源") { host.showChannelSources(channel) } }
+        val entries = mutableListOf<Button>()
+        host.currentChannel()?.let { channel ->
+            lateinit var favoriteButton: Button
+            favoriteButton = ui.tvButton(favoriteToggleLabel(host.isFavorite(channel.id))) {
+                val nowFavorite = host.toggleFavorite(channel)
+                favoriteButton.text = favoriteToggleLabel(nowFavorite)
+            }
+            entries += favoriteButton
+            entries += ui.tvButton("切换线路") { host.showChannelSources(channel) }
+        }
+        entries += ui.tvButton("音轨") { showTrackChoices(PlaybackTrackKind.AUDIO) }
+        entries += ui.tvButton("字幕") { showTrackChoices(PlaybackTrackKind.SUBTITLE) }
+        entries += ui.tvButton("播放信息") { showStreamInfo() }
         // 质量判断交回给用户：一次点击把这一刻钉住，不需要描述、不需要知道自己在哪条线路上。
         if (BuildConfig.KANTV_DIAGNOSTICS) {
             entries += ui.tvButton("报错") { host.reportBadSource() }
@@ -82,7 +91,8 @@ class PlaybackControlsPanel(
             actions.addView(button)
         }
         panel.addView(actions)
-        panel.post { first.requestFocus() }
+        val first = entries.firstOrNull()
+        panel.post { first?.requestFocus() }
     }
 
     private fun bottomPlaybackControlsPanel(heading: String): LinearLayout {
@@ -148,7 +158,8 @@ class PlaybackControlsPanel(
             val tracks = snapshot?.tracks.orEmpty().filter { it.kind == PlaybackTrackKind.AUDIO }
             val audio = tracks.firstOrNull { it.selected }
             val name = host.activeChannelName() ?: "当前频道"
-            controlsSummary?.text = "$name  ·  ${audio?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) } ?: "正在识别音轨"}"
+            val audioLabel = audio?.let { trackChoiceLabel(it, tracks.indexOf(it) + 1) }
+            controlsSummary?.text = controlsSummaryText(name, audioLabel)
         }
         if (trackMessage == null) return
         val snapshot = host.snapshot() ?: return
@@ -174,10 +185,22 @@ class PlaybackControlsPanel(
         val panel = ui.playbackPanel("播放信息", root)
         val snapshot = host.snapshot()
         val channelName = host.activeChannelName() ?: "当前频道"
-        @Suppress("DEPRECATION")
-        val displayMode = activity.windowManager.defaultDisplay.mode
-        panel.addView(ui.body("屏幕输出：${displayMode.physicalWidth}×${displayMode.physicalHeight} · ${"%.1f".format(displayMode.refreshRate)} Hz\n画面：铺满屏幕\n屏幕输出与频道分辨率可能不同。"))
-        panel.addView(ui.body(snapshot?.let { formatDiagnosticSnapshot(channelName, it) } ?: "尚未读取到播放信息"))
+        val showDiagnosticDetail = BuildConfig.DEBUG || BuildConfig.KANTV_DIAGNOSTICS
+        if (showDiagnosticDetail) {
+            @Suppress("DEPRECATION")
+            val displayMode = activity.windowManager.defaultDisplay.mode
+            panel.addView(ui.body("屏幕输出：${displayMode.physicalWidth}×${displayMode.physicalHeight} · ${"%.1f".format(displayMode.refreshRate)} Hz\n画面：铺满屏幕\n屏幕输出与频道分辨率可能不同。"))
+        }
+        panel.addView(
+            ui.body(
+                formatPlaybackInfoText(
+                    channelName = channelName,
+                    snapshot = snapshot,
+                    diagnosticDetail = showDiagnosticDetail,
+                    activeSourceLabel = host.activeSourceLabel(),
+                ),
+            ),
+        )
         val refresh = ui.tvButton("刷新信息") { showStreamInfo() }
         panel.addView(refresh)
         panel.addView(ui.tvButton("继续看电视") { host.showFullscreen() })
@@ -186,6 +209,59 @@ class PlaybackControlsPanel(
             (panel.parent as? ScrollView)?.scrollTo(0, 0)
         }
     }
+}
+
+internal fun favoriteToggleLabel(favorite: Boolean): String = if (favorite) "已收藏" else "收藏"
+
+internal fun controlsSummaryText(channelName: String, audioLabel: String?): String =
+    "$channelName · ${audioLabel ?: "正在识别音轨"}"
+
+internal fun formatPlaybackInfoText(
+    channelName: String,
+    snapshot: PlaybackDiagnosticSnapshot?,
+    diagnosticDetail: Boolean,
+    activeSourceLabel: String? = null,
+): String = if (diagnosticDetail) {
+    snapshot?.let { formatDiagnosticSnapshot(channelName, it) } ?: "尚未读取到播放信息"
+} else {
+    formatViewerPlaybackInfo(snapshot, activeSourceLabel)
+}
+
+/**
+ * 正式版面向家庭观众的 3 行简明播放信息（画质 / 声音 / 线路），
+ * 不输出 Media3 / AudioSink / TS 等开发诊断术语。
+ */
+internal fun formatViewerPlaybackInfo(
+    snapshot: PlaybackDiagnosticSnapshot?,
+    activeSourceLabel: String? = null,
+): String {
+    val tracks = snapshot?.tracks.orEmpty()
+    val video = tracks.firstOrNull { it.kind == PlaybackTrackKind.VIDEO && it.selected }
+        ?: tracks.firstOrNull { it.kind == PlaybackTrackKind.VIDEO }
+    val audioTracks = tracks.filter { it.kind == PlaybackTrackKind.AUDIO }
+    val audio = audioTracks.firstOrNull { it.selected } ?: audioTracks.firstOrNull()
+
+    val quality = when {
+        video?.height != null && video.height > 0 -> {
+            val res = when {
+                video.height >= 2160 -> "4K"
+                else -> "${video.height}p"
+            }
+            val fps = video.frameRate?.takeIf { it >= 20f }?.let { " · ${it.toInt()}fps" }.orEmpty()
+            res + fps
+        }
+        else -> "正在识别"
+    }
+    val sound = audio?.let { trackChoiceLabel(it, audioTracks.indexOf(it) + 1) } ?: "正在识别"
+    val cleanRoute = activeSourceLabel?.removePrefix("✓ ")?.takeIf { it.isNotBlank() }
+        ?: snapshot?.takeIf { it.sourceCount > 0 }?.let { "线路 ${it.sourceIndex} / ${it.sourceCount}" }
+        ?: "默认线路"
+
+    return listOf(
+        "画质：$quality",
+        "声音：$sound",
+        "线路：$cleanRoute",
+    ).joinToString("\n")
 }
 
 internal fun formatDiagnosticSnapshot(

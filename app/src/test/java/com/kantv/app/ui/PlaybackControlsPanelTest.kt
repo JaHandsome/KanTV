@@ -57,4 +57,40 @@ class PlaybackControlsPanelTest {
         assertTrue(text.contains("容器（播放器识别）：video/mp2t\n视频解码路径：等待 Media3 解码器初始化\n首次出画：205 毫秒"))
         assertTrue(text.endsWith("轨道：\n  ${formatTrack(audio)}"))
     }
+
+    @Test fun releasePlaybackInfoShowsThreePlainViewerLinesWithoutDiagnosticJargon() {
+        val video = PlaybackTrackInfo(
+            PlaybackTrackKind.VIDEO, "avc", "video/avc", null,
+            width = 1920, height = 1080, frameRate = 50f, selected = true,
+        )
+        val snapshot = empty.copy(
+            kernel = PlaybackKernel.MEDIA3,
+            tracks = listOf(video, audio),
+        )
+        val releaseInfo = formatPlaybackInfoText(
+            channelName = "CCTV-1 综合",
+            snapshot = snapshot,
+            diagnosticDetail = false,
+            activeSourceLabel = "✓ 线路 1 · 1080p",
+        )
+        val lines = releaseInfo.lines()
+        assertEquals(3, lines.size)
+        assertEquals("画质：1080p · 50fps", lines[0])
+        assertTrue(lines[1].startsWith("声音："))
+        assertEquals("线路：线路 1 · 1080p", lines[2])
+        for (jargon in listOf("Media3", "AudioSink", "channelConfig", "tunneling", "offload", "TS", "AudioTrack")) {
+            assertFalse("release info leaked jargon: $jargon", releaseInfo.contains(jargon))
+        }
+
+        val debugInfo = formatPlaybackInfoText("CCTV-1 综合", snapshot, diagnosticDetail = true)
+        assertTrue(debugInfo.contains("AudioSink"))
+    }
+
+    @Test fun controlsSummaryAndFavoriteToggleLabelsAreConsistentAndPlain() {
+        assertEquals("收藏", favoriteToggleLabel(false))
+        assertEquals("已收藏", favoriteToggleLabel(true))
+        assertEquals("CCTV-1 · 中文", controlsSummaryText("CCTV-1", "中文"))
+        assertEquals("CCTV-1 · 正在识别音轨", controlsSummaryText("CCTV-1", null))
+        assertFalse(controlsSummaryText("CCTV-1", "中文").contains("媒体播放"))
+    }
 }

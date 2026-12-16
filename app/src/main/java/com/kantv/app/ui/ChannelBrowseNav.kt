@@ -11,13 +11,6 @@ import com.kantv.app.catalog.ChannelIdentity
  */
 object ChannelBrowseNav {
 
-    /**
-     * 判定"长按右键"的 repeatCount 阈值（约 0.5 秒）。
-     * 取 4 而不是 1：部分电视遥控器首个方向键事件就带 repeatCount=1。
-     * （客户端重构 2-4 起由本状态机持有单一事实来源。）
-     */
-    const val LONG_PRESS_REPEAT_COUNT = 4
-
     /** 浏览相关页（与 MainActivity.Screen 中的浏览页一一对应）。 */
     enum class Page { GROUPS, CHANNELS, GUIDE, SEARCH }
 
@@ -31,7 +24,6 @@ object ChannelBrowseNav {
      */
     enum class Decision {
         MOVE_FOCUS,
-        PLAY,
         SHOW_ACTIONS,
         OPEN_FOCUSED_GROUP,
         OPEN_SEARCH,
@@ -54,13 +46,10 @@ object ChannelBrowseNav {
     /** 已解析出的当前频道信息，目前只承载打开落点所需的组名。 */
     class CurrentChannel(val group: String)
 
-    /** 与原路由同口径：repeatCount 达到长按阈值即为长按。 */
-    fun isLongPress(repeatCount: Int): Boolean =
-        repeatCount >= LONG_PRESS_REPEAT_COUNT
-
     /**
      * 键位判定。焦点标记只在对应页参与决策：
-     * - CHANNELS 右键：焦点是频道行时短按=播放、长按=操作面板，否则仅吞掉按键
+     * - CHANNELS 右键：焦点是频道行时短按（repeatCount == 0）= 操作面板（观看 / 收藏 / 节目单 / 切换线路），
+     *   长按重复与其他情况仅吞掉按键（与搜索结果页保持一致）
      * - GROUPS 右键：焦点是分组行时进入该组，否则仅吞掉按键
      * - 左键/返回：按页回退链后退；GROUPS 再退 = 离开浏览
      * - GUIDE 只响应返回键；方向键交回系统焦点遍历
@@ -78,8 +67,8 @@ object ChannelBrowseNav {
         Key.RIGHT -> when (page) {
             Page.CHANNELS -> when {
                 !focusIsChannel -> Decision.CONSUME
-                isLongPress(repeatCount) -> Decision.SHOW_ACTIONS
-                else -> Decision.PLAY
+                repeatCount == 0 -> Decision.SHOW_ACTIONS
+                else -> Decision.CONSUME
             }
             Page.GROUPS -> when {
                 focusIsSearch -> Decision.OPEN_SEARCH
