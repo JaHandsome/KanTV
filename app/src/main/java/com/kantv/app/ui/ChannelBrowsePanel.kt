@@ -50,6 +50,8 @@ class ChannelBrowsePanel(
     private var pendingChannelPosition: Int? = null
     private var focusLayoutListenerArmed = false
 
+    val isShowingEmptyWelcome: Boolean get() = panel != null && groups.isEmpty()
+
     fun showChannels() {
         val card = ui.cardPanel(paddingHDp = 16, paddingVDp = 18)
         panel = card

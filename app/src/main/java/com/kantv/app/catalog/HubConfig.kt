@@ -152,8 +152,18 @@ class HubConfig internal constructor(
             return HubConfiguration("", HubConfigSource.NONE) { "" }
         }
         return HubConfiguration(bundledEndpoint, HubConfigSource.BUNDLED) {
-            bundledToken.takeIf(HubEndpointPolicy::validToken).orEmpty()
+            if (values[CLEARED_BUNDLED_TOKEN] == true) "" else bundledToken.takeIf(HubEndpointPolicy::validToken).orEmpty()
         }
+    }
+
+    fun clearFeedbackToken() {
+        val editor = prefs.edit()
+        when (read().source) {
+            HubConfigSource.USER -> editor.remove(USER_TOKEN)
+            HubConfigSource.BUNDLED -> editor.putBoolean(CLEARED_BUNDLED_TOKEN, true)
+            HubConfigSource.NONE -> return
+        }
+        check(editor.commit())
     }
 
     internal fun saveUserConfiguration(
@@ -163,6 +173,7 @@ class HubConfig internal constructor(
     ) {
         require(HubEndpointPolicy.validRuntimeEndpoint(endpoint))
         val editor = prefs.edit().putString(USER_ENDPOINT, endpoint).putBoolean(DISCONNECTED, false)
+            .remove(CLEARED_BUNDLED_TOKEN)
         when (tokenUpdate) {
             HubTokenUpdate.Clear -> editor.remove(USER_TOKEN)
             is HubTokenUpdate.Set -> {
@@ -187,12 +198,14 @@ class HubConfig internal constructor(
     }
 
     fun disconnect() {
-        check(prefs.edit().remove(USER_ENDPOINT).remove(USER_TOKEN).putBoolean(DISCONNECTED, true).commit())
+        check(prefs.edit().remove(USER_ENDPOINT).remove(USER_TOKEN)
+            .remove(CLEARED_BUNDLED_TOKEN).putBoolean(DISCONNECTED, true).commit())
     }
 
     companion object {
         private const val USER_ENDPOINT = "user_endpoint"
         private const val USER_TOKEN = "user_feedback_token_enc"
+        private const val CLEARED_BUNDLED_TOKEN = "user_cleared_bundled_token"
         private const val DISCONNECTED = "user_disconnected_bundled"
         private const val PREFS = "hub_config"
         private const val DEFAULTS_APPLIED = "build_defaults_applied"

@@ -125,7 +125,7 @@ class ReviewInstrumentation : Instrumentation() {
                     "Expected focus on $focus"
                 }
             }
-            expectScreen("CHANNELS", "前往管理")
+            expectScreen("CHANNELS", "连接家庭服务")
             runBlocking {
                 repository.import(
                     "#EXTM3U\n#EXTINF:-1 group-title=\"Local\",Manual review\nhttps://example.invalid/manual.m3u8\n#EXTINF:-1 group-title=\"Test\",Other\nhttps://example.invalid/other.m3u8\n",

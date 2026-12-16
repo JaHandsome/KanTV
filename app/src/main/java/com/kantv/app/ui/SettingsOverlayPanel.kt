@@ -47,6 +47,7 @@ class SettingsOverlayPanel(
         val hubHasStoredToken: Boolean
         val hubConfigSource: HubConfigSource
         fun connectHub(rawEndpoint: String, tokenUpdate: HubTokenUpdate, onStatus: (String) -> Unit)
+        fun clearHubToken(onStatus: (String) -> Unit)
         fun disconnectHub(onStatus: (String) -> Unit)
         val hubLastSuccessAtMs: Long
         val hubStatus: String
@@ -81,7 +82,10 @@ class SettingsOverlayPanel(
         )
     }
 
+    private var hubAddressField: EditText? = null
+
     fun onHidden() {
+        hubAddressField = null
         subscriptionSummary = null
         settingsUpdateButton = null
         updateStatusView = null
@@ -147,7 +151,11 @@ class SettingsOverlayPanel(
         panel.post { update.requestFocus() }
     }
 
-    fun showHub(message: String? = null) {
+    fun showHubAfterTokenClear() {
+        showHub("已清除反馈密钥", hubAddressField?.text?.toString())
+    }
+
+    fun showHub(message: String? = null, draftAddress: String? = null) {
         host.open(Page.HUB)
         val panel = ui.pagePanel()
         panel.addView(ui.pageTitle("家庭服务"))
@@ -156,7 +164,8 @@ class SettingsOverlayPanel(
         panel.addView(ui.body("填写服务地址即可同步频道；公网地址请使用 HTTPS。"))
         panel.addView(fieldLabel("服务地址"))
         val endpoint = hubField(HUB_ADDRESS_HINT, InputType.TYPE_TEXT_VARIATION_URI)
-        endpoint.setText(host.hubEndpoint)
+        hubAddressField = endpoint
+        endpoint.setText(draftAddress ?: host.hubEndpoint)
         panel.addView(endpoint)
         panel.addView(fieldLabel("反馈密钥 · 选填"))
         val token = hubField(
@@ -184,7 +193,7 @@ class SettingsOverlayPanel(
         val clearToken = if (hasToken) {
             ui.tvButton("清除反馈密钥") {
                 token.text.clear()
-                host.connectHub(host.hubEndpoint, HubTokenUpdate.Clear, report)
+                host.clearHubToken(report)
             }.also { panel.addView(it) }
         } else {
             null
@@ -405,7 +414,7 @@ internal fun familyServiceDetailText(source: HubConfigSource, endpoint: String, 
     return "$address · " + if (hasToken) "播放反馈已开启" else "播放反馈未开启"
 }
 
-internal fun hubPairingResultText(result: HubPairingResult): String = when (result) {
+internal fun hubPairingResultText(result: HubPairingResult, hasChannels: Boolean = true): String = when (result) {
     is HubPairingResult.InvalidEndpoint -> when (result.reason) {
         HubEndpointError.EMPTY -> "请输入家庭服务地址"
         HubEndpointError.INVALID_FORMAT -> "地址格式有误，请检查主机名和端口，去掉账号、路径和参数"
@@ -417,7 +426,7 @@ internal fun hubPairingResultText(result: HubPairingResult): String = when (resu
     HubPairingResult.NotHub -> "此地址没有返回有效的 KanTV 家庭服务订阅"
     is HubPairingResult.SchemaUnsupported -> "家庭服务的协议版本较新，请先更新应用"
     HubPairingResult.Superseded -> "家庭服务配置已变化，请重新连接"
-    is HubPairingResult.Connected -> "家庭服务已连接，频道已同步"
+    is HubPairingResult.Connected -> if (hasChannels) "家庭服务已连接，频道已同步" else "家庭服务已连接，当前暂无可播频道"
 }
 
 internal fun channelListButtonLabel(channelCount: Int): String =

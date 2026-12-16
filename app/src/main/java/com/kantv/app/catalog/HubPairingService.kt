@@ -15,7 +15,11 @@ sealed interface HubPairingResult {
     data object NotHub : HubPairingResult
     data class SchemaUnsupported(val serverSchema: Int) : HubPairingResult
     data object Superseded : HubPairingResult
-    data class Connected(val endpointChanged: Boolean, val hasStoredToken: Boolean) : HubPairingResult
+    data class Connected(
+        val endpointChanged: Boolean,
+        val hasStoredToken: Boolean,
+        val removedIds: Set<String> = emptySet(),
+    ) : HubPairingResult
 }
 
 /** 首次验证不带旧 ETag、密钥或其他 Hub 的任何状态。只接受完整的新正文。 */
@@ -61,14 +65,15 @@ internal class HubPairingService(
                         if (changed) resetSubscription()
                     }
                     val now = System.currentTimeMillis()
-                    sink.applyHubSubscription(subscription, now)
+                    val imported = sink.applyHubSubscription(subscription, now)
                     aliases.replace(subscription.aliasTable())
                     store.recordAttempt(now)
                     store.recordSuccess(
                         fetched.payload, fetched.etag, subscription.seq, now, applied = true,
                         signedParamsFingerprint = subscription.signedParams?.fingerprint,
                     )
-                    HubPairingResult.Connected(changed, config.read().hasStoredToken)
+                    val removed = if (changed && imported is CatalogImportResult.Imported) imported.removedIds else emptySet()
+                    HubPairingResult.Connected(changed, config.read().hasStoredToken, removed)
                 }
             }
         }

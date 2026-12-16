@@ -56,6 +56,44 @@ class HubConfigTest {
         assertEquals(old, prefs.getString("endpoint", null))
     }
 
+    @Test fun offlineClearRemovesUserCiphertextWithoutChangingEndpointOrFallingBack() {
+        val prefs = FakeSharedPreferences()
+        val config = HubConfig(prefs, pairingTestBox(), default, "B".repeat(32))
+        config.saveUserConfiguration("http://box.local", HubTokenUpdate.Set("U".repeat(32)))
+        config.clearFeedbackToken()
+        assertFalse(prefs.contains("user_feedback_token_enc"))
+        assertEquals(HubConfigSource.USER, config.read().source)
+        assertEquals("http://box.local", config.read().endpoint)
+        assertFalse(config.read().hasStoredToken)
+    }
+
+    @Test fun offlineClearSuppressesBundledTokenEvenForNonPairableAddressAcrossRestarts() {
+        val prefs = FakeSharedPreferences()
+        val endpoint = "http://example.invalid"
+        val box = pairingTestBox()
+        fun reopen() = HubConfig(prefs, box, endpoint, "B".repeat(32))
+        assertFalse(HubEndpointPolicy.validRuntimeEndpoint(endpoint))
+        assertTrue(reopen().read().hasStoredToken)
+        reopen().clearFeedbackToken()
+        val cleared = reopen().read()
+        assertEquals(HubConfigSource.BUNDLED, cleared.source)
+        assertEquals(endpoint, cleared.endpoint)
+        assertFalse(cleared.hasStoredToken)
+        reopen().saveUserConfiguration(default, HubTokenUpdate.Set("U".repeat(32)))
+        assertEquals("U".repeat(32), reopen().read().feedbackToken)
+        assertFalse(prefs.contains("user_cleared_bundled_token"))
+    }
+
+    @Test fun disconnectDropsBundledClearFlagAndKeepsServiceDisabled() {
+        val prefs = FakeSharedPreferences()
+        val config = HubConfig(prefs, pairingTestBox(), default, "B".repeat(32))
+        config.clearFeedbackToken()
+        config.disconnect()
+        assertFalse(prefs.contains("user_cleared_bundled_token"))
+        assertEquals(HubConfigSource.NONE, config.read().source)
+        assertFalse(config.read().hasStoredToken)
+    }
+
     @Test fun explicitPairingEncryptsAndKeepsOnlyTheSameEndpointsToken() {
         val prefs = FakeSharedPreferences()
         val box = pairingTestBox()

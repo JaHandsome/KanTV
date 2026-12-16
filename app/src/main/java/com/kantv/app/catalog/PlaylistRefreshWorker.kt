@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.core.content.edit
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.kantv.app.diagnostics.HubFeedbackQueues
 import com.kantv.app.diagnostics.HubFeedbackUploadWorker
 import com.kantv.app.playback.LocalRouteHealthStore
 import com.kantv.app.playback.PlaybackActivityFlag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -120,6 +123,26 @@ internal object HubWiring {
             if (result.hasStoredToken) HubFeedbackUploadWorker.schedule(context)
         }
         return result
+    }
+
+    suspend fun clearFeedbackToken(context: Context) = withContext(Dispatchers.IO) {
+        store(context).mutate {
+            val config = HubConfig.of(context)
+            val endpoint = config.read().endpoint
+            if (endpoint.isEmpty()) return@mutate
+            val queues = HubFeedbackQueues.get(context, endpoint)
+            withContext(NonCancellable) {
+                config.clearFeedbackToken()
+                // 上传完成时会按批次移除队首，清空前须取得同一消费权。
+                while (!queues.results.uploading.compareAndSet(false, true)) delay(50)
+                try {
+                    queues.results.removeFirst(queues.results.size())
+                    queues.notices.removeFirst(queues.notices.size())
+                } finally {
+                    queues.results.uploading.set(false)
+                }
+            }
+        }
     }
 
     suspend fun disconnect(context: Context, repository: CatalogRepository): Set<String> {

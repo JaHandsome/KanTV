@@ -165,7 +165,8 @@ class CatalogRepository(
                 sourceCount += incoming.size
             }
             val current = cursor.populated()
-            save(snapshot.changes(current, subscription.aliasTable()))
+            val changes = snapshot.changes(current, subscription.aliasTable())
+            save(changes)
             val previousPlaylist = dao.playlist()
             dao.savePlaylist(
                 PlaylistEntity(
@@ -181,6 +182,7 @@ class CatalogRepository(
                 summary = ImportSummary(importable.size, 0, emptySet()),
                 channelCount = current.size,
                 sourceCount = sourceCount,
+                removedIds = changes.removedIds.toSet(),
             )
         }
         return outcome
@@ -494,6 +496,7 @@ sealed interface CatalogImportResult {
         val summary: ImportSummary,
         val channelCount: Int,
         val sourceCount: Int,
+        val removedIds: Set<String> = emptySet(),
     ) : CatalogImportResult
     data class Rejected(val summary: ImportSummary) : CatalogImportResult
     data class Preserved(val summary: ImportSummary) : CatalogImportResult

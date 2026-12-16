@@ -20,10 +20,11 @@ class HubPairingServiceTest {
     private val registry = HubRouteRegistry(store)
     private val aliases = ChannelAliasCache()
     private val applied = mutableListOf<Long>()
+    private var removedIds = emptySet<String>()
     private val sink = object : HubCatalogSink {
         override suspend fun applyHubSubscription(subscription: HubSubscription, startedAtMs: Long): CatalogImportResult {
             applied += subscription.seq
-            return CatalogImportResult.Imported(ImportSummary(1, 0, emptySet()), 1, 1)
+            return CatalogImportResult.Imported(ImportSummary(1, 0, emptySet()), 1, 1, removedIds)
         }
     }
 
@@ -101,6 +102,26 @@ class HubPairingServiceTest {
             service.connectAndSync("box.lan:8420", HubTokenUpdate.KeepExisting))
         assertEquals(generation, store.generation)
         assertEquals(2L, registry.subscription()?.seq)
+    }
+
+    @Test fun onlyEndpointSwitchReturnsDeletedChannelsForViewingStateCleanup() = runBlocking {
+        val prefs = FakeSharedPreferences().apply { edit().putBoolean("datastore_migrated", true).apply() }
+        val viewing = AppPreferences({ prefs }, { error("already migrated") })
+        config.saveUserConfiguration("http://old.lan", HubTokenUpdate.KeepExisting)
+        viewing.saveLastChannelId("old")
+        for (id in listOf("old", "shared")) {
+            viewing.recordRecentChannel(id)
+            viewing.setFavoriteChannel(id, true)
+        }
+        removedIds = setOf("old")
+        val switched = service.connectAndSync("new.lan", HubTokenUpdate.KeepExisting) as HubPairingResult.Connected
+        assertEquals(setOf("old"), switched.removedIds)
+        viewing.removeChannels(switched.removedIds)
+        assertNull(viewing.lastChannelId())
+        assertEquals(listOf("shared"), viewing.recentChannelIds())
+        assertEquals(listOf("shared"), viewing.favoriteChannelIds())
+        val same = service.connectAndSync("new.lan", HubTokenUpdate.KeepExisting) as HubPairingResult.Connected
+        assertTrue(same.removedIds.isEmpty())
     }
 
     @Test fun disconnectRemovesOnlyHubOwnersAndOrphanedViewingState() = runBlocking {

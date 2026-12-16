@@ -391,7 +391,15 @@ class MainActivity : AppCompatActivity() {
                     }
                     PlaybackUxPolicy.CatalogUpdateAction.SHOW_EMPTY_BROWSE -> showCurrentChannelList()
                     PlaybackUxPolicy.CatalogUpdateAction.UPDATE_CHANNELS -> {
-                        if (listRenderFrozen) listRenderDirty = true else browsePanel.updateChannelsInPlace()
+                        if (browsePanel.isShowingEmptyWelcome) {
+                            listRenderFrozen = false
+                            listRenderDirty = false
+                            browsePanel.updateChannelsInPlace()
+                        } else if (listRenderFrozen) {
+                            listRenderDirty = true
+                        } else {
+                            browsePanel.updateChannelsInPlace()
+                        }
                     }
                     PlaybackUxPolicy.CatalogUpdateAction.NONE -> Unit
                 }
@@ -550,7 +558,7 @@ class MainActivity : AppCompatActivity() {
             listRenderFrozen = false
             val hadPendingUpdate = listRenderDirty
             listRenderDirty = false
-            val isBrowseList = screen == Screen.CHANNELS
+            val isBrowseList = screen == Screen.CHANNELS && !browsePanel.isShowingEmptyWelcome
             if (isBrowseList && hadPendingUpdate) {
                 window.decorView.post {
                     if (screen == Screen.CHANNELS) browsePanel.updateChannelsInPlace()
@@ -1434,13 +1442,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun refreshAfterHubChange(endpointChanged: Boolean, message: String) {
+    private suspend fun refreshAfterHubChange(connection: HubPairingResult.Connected?) {
+        val endpointChanged = connection?.endpointChanged ?: true
         foregroundHubSyncJob?.cancel()
         if (activityStarted) startForegroundHubHeartbeat()
         val latest = withContext(Dispatchers.IO) {
             com.kantv.app.catalog.ChannelDirectory.ordered(repository.observeChannels().first())
         }
         channels = latest
+        val message = connection?.let { hubPairingResultText(it, latest.isNotEmpty()) } ?: "已断开家庭服务"
         val active = latest.firstOrNull { it.id == activeChannelId }
         val oldHubPlaying = endpointChanged && coordinator.activeRequest()?.routeSourceKind == RouteSourceKind.HUB
         if (activeChannelId != null && (active == null || oldHubPlaying)) {
@@ -1462,7 +1472,9 @@ class MainActivity : AppCompatActivity() {
         refreshRecentsAndFavoritesCache()
         settingsPanel.refreshChannelListSummary()
         when {
-            screen == Screen.HUB && activeChannelId != null -> settingsPanel.showHub(message)
+            screen == Screen.SETTINGS -> settingsPanel.showSettings()
+            screen == Screen.HUB && (activeChannelId != null || (connection != null && latest.isEmpty())) ->
+                settingsPanel.showHub(message)
             screen == Screen.HUB || (screen == Screen.FULLSCREEN && activeChannelId == null) ||
                 (screen == Screen.CONTROLS && activeChannelId == null) -> {
                 showCurrentChannelList()
@@ -1483,12 +1495,27 @@ class MainActivity : AppCompatActivity() {
         override fun connectHub(rawEndpoint: String, tokenUpdate: HubTokenUpdate, onStatus: (String) -> Unit) {
             changeHub("正在验证家庭服务…", onStatus) {
                 val result = HubWiring.connectAndSync(this@MainActivity, rawEndpoint, tokenUpdate, repository)
-                val message = hubPairingResultText(result)
                 if (result is HubPairingResult.Connected) {
-                    refreshAfterHubChange(result.endpointChanged, message)
+                    disconnectingHub = result.endpointChanged
+                    try {
+                        if (result.removedIds.isNotEmpty()) {
+                            viewingWrite?.join()
+                            preferences.removeChannels(result.removedIds)
+                        }
+                        refreshAfterHubChange(result)
+                    } finally {
+                        disconnectingHub = false
+                    }
                 } else {
-                    onStatus(message)
+                    onStatus(hubPairingResultText(result))
                 }
+            }
+        }
+
+        override fun clearHubToken(onStatus: (String) -> Unit) {
+            changeHub("正在清除反馈密钥…", onStatus) {
+                HubWiring.clearFeedbackToken(this@MainActivity)
+                if (screen == Screen.HUB) settingsPanel.showHubAfterTokenClear()
             }
         }
 
@@ -1498,7 +1525,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     viewingWrite?.join()
                     HubWiring.disconnect(this@MainActivity, repository)
-                    refreshAfterHubChange(endpointChanged = true, message = "已断开家庭服务")
+                    refreshAfterHubChange(connection = null)
                 } finally {
                     disconnectingHub = false
                 }

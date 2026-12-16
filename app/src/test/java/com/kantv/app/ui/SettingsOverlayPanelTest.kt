@@ -71,6 +71,14 @@ class SettingsOverlayPanelTest {
         }
     }
 
+    @Test fun connectedEmptyServiceExplainsWhyThereAreNoChannels() {
+        val connected = HubPairingResult.Connected(endpointChanged = true, hasStoredToken = false)
+        val empty = hubPairingResultText(connected, hasChannels = false)
+        assertEquals("家庭服务已连接，当前暂无可播频道", empty)
+        forbiddenPrimaryJargon.forEach { assertFalse(empty.contains(it)) }
+        assertEquals("家庭服务已连接，频道已同步", hubPairingResultText(connected, hasChannels = true))
+    }
+
     @Test fun pairingExplainsCleartextAndDistinguishesNetworkAndProtocolFailures() {
         val endpointError = HubPairingResult.InvalidEndpoint(HubEndpointError.CLEARTEXT_PUBLIC_HOST)
         assertTrue(hubPairingResultText(endpointError).contains("HTTPS"))
