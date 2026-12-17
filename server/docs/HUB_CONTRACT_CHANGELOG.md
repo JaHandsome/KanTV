@@ -298,12 +298,12 @@
 「不删任何 markdown 标记」。客户端侧副本与来源文本块**逐字节相等**（已断言），
 sha1 `79236cbbd59a1bd184312609bf5fb5f9b80c035c`，263 行 / 7364 字节。
 
-**客户端复算记录（全部可复现）**：
+**客户端复算记录（历史结果）**：
 
 | 项 | 命令 | 结果 |
 |---|---|---|
 | 契约逐字 | 程序化提取 + 逐字节比较 + sha1 | 相等；sha1 `79236cbb…`；263 行 |
-| 修前（v1 算法） | `python3 tools/legacy_urlkey_v1_reference.py app/src/test/resources/urlkey_vectors.json` | 脱敏基线 **29/54 不一致（53.7%）** |
+| 修前（v1 算法） | 当时的 v1 模拟器（已移除） | 脱敏基线 **29/54 不一致（53.7%）** |
 | 修后（v1.1 实现） | `./gradlew :app:testDebugUnitTest --tests '*UrlKeyTest*'` | **0 失败**（19 用例；脱敏基线 54 条逐条断言） |
 | **权威向量门禁** | `curl …/urlkey-vectors` → `-Dkantv.urlkey.vectors` | **已执行：59 组 / 0 失败**；修前 v1 算法在同一向量上错 **22/59（37.3%）** |
 | 真实 payload 复算 | `-Dkantv.hub.payload=/tmp/hub_payload.json` | 103 频道 / 205 线路；`signedParams=true`；**`locallyVerified=205 mismatched=0`** |

@@ -8,10 +8,8 @@
 | AndroidX / Media3 | Gradle 依赖与 `app/src/main/assets/licenses/AndroidX-Media3-Apache-2.0.txt` |
 | Media3 FFmpeg 集成与 FFmpeg | `app/src/main/assets/licenses/media3-ffmpeg-notice.txt` 与 `FFmpeg-LGPL-2.1.txt`；本地 AAR 为独立第三方构建产物 |
 | Kotlin、协程和其他 Android 库 | 精确解析版本与制品/POM hash 见 `third_party/apk-runtime/runtime-components.json`（67 Maven + 1 本地 AAR）；原始告知随 APK assets 保留，全部为 Apache-2.0（本地 FFmpeg AAR 为 Apache-2.0 / LGPL-2.1-or-later）。 |
-| Floating UI core 1.7.3 / DOM 1.7.4 | 原型页面外部运行时引用；MIT，完整文本见 `third_party/floating-ui/LICENSE`。不随 Android APK 打包。 |
-| Lucide 1.17.0 | 原型页面外部运行时引用；完整告知见 `third_party/lucide/LICENSE`，包含 Lucide 的 ISC、Feather 派生图标清单和 Cole Bemis 的 MIT 告知，不能只归为 ISC。不随 Android APK 打包。 |
 
-原型页面声明的第三方库未在仓库内复制其实现；精确下载地址、包 hash 与许可文件 hash 见 `third_party/prototype-components.json`。网络引用不会使项目 MIT 替代这些组件的许可。Gradle distribution 自带的许可与告知也应保留。
+Gradle distribution 自带的许可与告知也应保留。
 
 历史本地 AAR 的原始构建材料仍无法确认，不能仅凭文件名或二进制字符串断言其构建许可。它与 v53 私有保留，不把它冒称为新构建。
 

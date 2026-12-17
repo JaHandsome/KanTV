@@ -26,7 +26,6 @@
 *.pass
 *.apk
 *.aab
-/prototype/server.log
 # User-provided private snapshot: included only in local APKs, never committed.
 /app/src/main/assets/bundled-default/
 # 发布产物目录：内含 source-snapshot.tar.gz，那里面打包了真实流地址（已实测），一律不入库。

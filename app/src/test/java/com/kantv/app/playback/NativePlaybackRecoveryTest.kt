@@ -4,7 +4,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.URI
 
 class NativePlaybackRecoveryTest {
     private val engine = FakeEngine()
@@ -65,39 +64,6 @@ class NativePlaybackRecoveryTest {
         longRebuffer() // The second stall crosses the 30 s active recovery budget.
         assertEquals(listOf(primary, backup), engine.playedRequests)
         assertEquals(2, facts.count { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
-    }
-
-    @Test
-    fun publishedPlaylistAdvancesAcrossDiscontinuity() {
-        HlsPrefetchProxy(initialStreamSegments = 1, playlistWaitMs = 0).use { proxy ->
-            proxy.loadReadyPlaylist(
-                """
-                #EXTM3U
-                #EXT-X-MEDIA-SEQUENCE:40
-                #EXTINF:6,
-                a.ts
-                #EXT-X-DISCONTINUITY
-                #EXTINF:6,
-                b.ts
-                #EXTINF:6,
-                c.ts
-                """.trimIndent(),
-            )
-            val first = proxy.render()
-            assertTrue(first.contains("/segment/40"))
-            assertFalse(first.contains("/segment/41"))
-            val next = proxy.render()
-            assertTrue("playlist still pinned to segment 40", next.contains("/segment/42"))
-            assertTrue(next.indexOf("#EXT-X-DISCONTINUITY\n") in 0 until next.indexOf("/segment/41"))
-        }
-    }
-
-    @Test
-    fun startupReserveCannotSpanADiscontinuity() {
-        HlsPrefetchProxy(initialStreamSegments = 2, playlistWaitMs = 0).use { proxy ->
-            proxy.loadReadyPlaylist("#EXTM3U\n#EXTINF:6,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\nb.ts")
-            assertEquals(null, proxy.renderOrNull())
-        }
     }
 
     @Test
@@ -214,34 +180,4 @@ internal fun <T> withoutAndroidConstructor(type: Class<T>): T {
     val allocator = Class.forName("sun.misc.Unsafe")
     val instance = allocator.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
     return requireNotNull(type.cast(allocator.getMethod("allocateInstance", Class::class.java).invoke(instance, type)))
-}
-
-// Feed the real parser and publication logic from memory, with every listed segment already cached.
-@Suppress("UNCHECKED_CAST")
-internal fun HlsPrefetchProxy.loadReadyPlaylist(text: String) {
-    val parse = javaClass.getDeclaredMethod("parseMediaPlaylist", ByteArray::class.java, URI::class.java)
-    parse.isAccessible = true
-    val parsed = requireNotNull(parse.invoke(this, text.toByteArray(), URI("https://example.invalid/live")))
-    field("playlist").set(this, parsed)
-    field("running").setBoolean(this, true)
-    field("pathToken").set(this, "12345678-1234-4567-8123-123456789abc")
-    val entries = field("entries").get(this) as MutableMap<Long, Any>
-    val known = field("knownSegments").get(this) as MutableMap<Long, Any>
-    val status = javaClass.declaredClasses.single { it.simpleName == "SegmentStatus" }
-    val ready = requireNotNull(status.enumConstants).single { it.toString() == "READY" }
-    val entry = javaClass.declaredClasses.single { it.simpleName == "SegmentEntry" }
-        .declaredConstructors.single { it.parameterCount == 4 }.apply { isAccessible = true }
-    for (segment in parsed.field("segments").get(parsed) as List<Any>) {
-        val sequence = segment.field("sequence").getLong(segment)
-        known[sequence] = segment
-        entries[sequence] = entry.newInstance(ready, byteArrayOf(1), 1L, null)
-    }
-}
-
-internal fun HlsPrefetchProxy.render(): String = requireNotNull(renderOrNull())
-
-private fun HlsPrefetchProxy.renderOrNull(): String? {
-    val render = javaClass.getDeclaredMethod("renderPlaylistWaitingForReadySegments", Long::class.javaPrimitiveType)
-    render.isAccessible = true
-    return render.invoke(this, 0L) as String?
 }

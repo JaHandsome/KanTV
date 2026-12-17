@@ -57,11 +57,9 @@ curl -s 'http://example.invalid:8420/api/hub/v1/subscription?client=kantv&schema
 
 ### 3.2 修前 / 修后对照（v1 → v1.1）
 
-`QueryOrder` 与排序分支已按 §2.4 **删除**。对照可用独立的 v1 算法模拟器复现：
+`QueryOrder` 与排序分支已按 §2.4 **删除**。旧版 v1 算法在 63 条脱敏向量中有 23 条不一致（36.5%）。当前实现可用以下命令验证。
 
 ```bash
-python3.12 tools/legacy_urlkey_v1_reference.py app/src/test/resources/urlkey_vectors.json
-# vectors=63 v1_mismatched=23 (36.5%)   ← 修前
 ./gradlew :app:testDebugUnitTest --tests '*UrlKeyTest*'   # 修后：0 失败
 ```
 
