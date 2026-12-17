@@ -39,6 +39,36 @@
       "user_agent": null,
       "refresh_minutes": 360,
       "note": "2026-09-28 审计新增。NAS 实测：HTTP 200 / 32 台（TVB/ViuTV/HOY/RTHK/Now）。GitHub Actions 每日更新 + ffprobe 解码级检测 + 官方源 Geo-block 保护，质量高于普通聚合。注意 jsDelivr 缓存可能滞后上游 1 天。"
+    },
+    {
+      "id": "site-wangziduoqing",
+      "name": "wangziduoqing 三网/咪咕/港澳综合源",
+      "url": "http://wangziduoqing.com/yuan/zb.txt",
+      "enabled": true,
+      "format": "txt",
+      "user_agent": null,
+      "refresh_minutes": 360,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 43/59 台全对版 | 2026-12-17 实测[S级]; 命中 59/70 台(IPv4 59; 央19/卫15/粤2/港澳台23); 4K/8K:CCTV4K+4K标注9台; 抽样存活 12/15(80%), 中位 741ms; 独立上游(基线增量URL 253条/新Host 10个, 基线URL重合 22%); 体积 281.4KB; 上游更新:2026-12-13"
+    },
+    {
+      "id": "site-chuxinya-haiyan",
+      "name": "chuxinya 海燕直播 TXT",
+      "url": "https://chuxinya.top/f/AD5QHE/%E6%B5%B7%E7%87%95.txt",
+      "enabled": true,
+      "format": "txt",
+      "user_agent": null,
+      "refresh_minutes": 360,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 11/42 台全对版 | 2026-12-17 实测[S级]; 命中 42/70 台(IPv4 42; 央18/卫15/粤2/港澳台7); 4K/8K:4K标注7台; 抽样存活 11/15(73%), 中位 1205ms; 独立上游(基线增量URL 113条/新Host 3个, 基线URL重合 2%); 体积 307.3KB"
+    },
+    {
+      "id": "gitee-kent110-shdx",
+      "name": "Gitee kent110/tv 上海电信组播代理",
+      "url": "https://gitee.com/kent110/tv/raw/master/%E4%B8%8A%E6%B5%B7%E7%94%B5%E4%BF%A1.m3u",
+      "enabled": true,
+      "format": "m3u",
+      "user_agent": null,
+      "refresh_minutes": 360,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 33/33 台全对版 | 2026-12-17 实测[S级]; 命中 33/70 台(IPv4 33; 央18/卫15/粤0/港澳台0); 4K/8K:4K标注9台; 抽样存活 9/15(60%), 中位 142ms; 独立上游(基线增量URL 74条/新Host 1个, 基线URL重合 0%); 体积 18.6KB; 上游更新:2026-12-17"
     }
   ]
 }

@@ -491,11 +491,29 @@ class UrlListProvider(object):
             return None
 
     def _entries(self, item, text):
-        """清单文本 -> [entry dict]（list 条目 URL + KODIPROP 派生的 DRM 字段）。"""
+        """清单文本 -> [entry dict]（支持 m3u/txt/auto，并保留 M3U 的 KODIPROP DRM 字段）。"""
         origin = 'urllist:%s' % (item.get('id') or '')
-        props = ChannelParser.parse_kodiprop(text)
+        fmt = (item.get('format') or 'auto').strip().lower()
+        if fmt == 'txt':
+            parsed = self.parser.parse_txt(text)
+            props = {}
+        elif fmt == 'm3u':
+            parsed = ChannelParser.parse_m3u(text)
+            props = ChannelParser.parse_kodiprop(text)
+        else:
+            parsed = ChannelParser.parse_m3u(text)
+            is_m3u = (
+                bool(parsed)
+                or text.lstrip().startswith('#EXTM3U')
+                or urlsplit(item.get('url') or '').path.lower().endswith(('.m3u', '.m3u8'))
+            )
+            if is_m3u:
+                props = ChannelParser.parse_kodiprop(text)
+            else:
+                parsed = self.parser.parse_txt(text)
+                props = {}
         out = []
-        for e in ChannelParser.parse_m3u(text):
+        for e in parsed:
             url = (e.url or '').strip()
             if not url:
                 continue

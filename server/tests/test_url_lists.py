@@ -264,6 +264,42 @@ class TestUrlListProvider(UrlListCase):
         for k in ('drm', 'kid', 'drm_key', 'caps_required'):
             self.assertNotIn(k, bad)                         # 坏 JSON -> 不带 DRM 字段
 
+    def test_txt_and_auto_formats_parse_tvbox_txt_lists(self):
+        """UrlListProvider 支持 format='txt' 及 format='auto'（含非 .txt 扩展名）的 TXT 直播源。"""
+        txt_body = (
+            "央视,#genre#\n"
+            "CCTV1,http://example.com/cctv1.m3u8\n"
+            "港澳台,#genre#\n"
+            "翡翠台,http://example.com/jade.m3u8\n"
+        )
+        net = _StubNet(txt_body.encode('utf-8'))
+        self._lists([
+            {'id': 'txt-explicit', 'url': 'http://list/tv.png', 'format': 'txt', 'enabled': True},
+            {'id': 'txt-auto', 'url': 'http://list/zb', 'format': 'auto', 'enabled': True},
+        ])
+        out = UrlListProvider(self.cfg, net).collect()
+        self.assertEqual(len(out), 2)
+        for origin, entries in out:
+            self.assertIn(origin, ('urllist:txt-explicit', 'urllist:txt-auto'))
+            by_url = {e['url']: e for e in entries}
+            self.assertEqual(by_url['http://example.com/cctv1.m3u8']['channel_key'], 'CCTV1')
+            self.assertEqual(by_url['http://example.com/jade.m3u8']['channel_key'], 'TVB翡翠台')
+
+    def test_auto_format_keeps_headerless_m3u_and_kodiprop(self):
+        """format='auto' 时，缺少 #EXTM3U 文件头且无扩展名的 M3U 仍保留条目及 KODIPROP DRM 字段。"""
+        headerless_m3u = '\n'.join(
+            line for line in FAKE_M3U.splitlines() if not line.strip().startswith('#EXTM3U')
+        )
+        entries = UrlListProvider(self.cfg, None)._entries(
+            {'id': 'no-header', 'url': 'http://list/feed', 'format': 'auto'},
+            headerless_m3u,
+        )
+        by_url = {e['url']: e for e in entries}
+        self.assertIn(URL_J_1, by_url)
+        self.assertEqual(by_url[URL_J_1]['container'], 'dash')
+        self.assertEqual(by_url[URL_J_1]['drm'], 'clearkey')
+        self.assertEqual(by_url[URL_J_1]['kid'], GOOD_KID_HEX)
+
     def test_failed_fetch_does_not_start_refresh_window(self):
         """一次拉取失败走短退避（300s），不占掉 360m refresh_minutes，退避到期后即重试成功。"""
         net = _FlakyNet(FAKE_M3U.encode())

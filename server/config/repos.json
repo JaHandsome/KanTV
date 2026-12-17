@@ -459,6 +459,54 @@
       "path": "tv-ipv4-cmcc.m3u",
       "channel": "jsdelivr",
       "enabled": true
+    },
+    {
+      "repo": "liulei120/TVCrazy",
+      "branch": "main",
+      "path": "output/itvlist.m3u",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 31/31 台全对版 | 2026-12-17 实测[S级]; 命中 31/70 台(IPv4 31; 央18/卫13/粤0/港澳台0); 抽样存活 15/15(100%), 中位 132ms; 独立上游(基线增量URL 167条/新Host 9个, 基线URL重合 0%); 体积 29.7KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "jn950/live",
+      "branch": "main",
+      "path": "tv/holive.m3u",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 31/33 台全对版 | 2026-12-17 实测[S级]; 命中 33/70 台(IPv4 33; 央18/卫15/粤0/港澳台0); 抽样存活 14/15(93%), 中位 108ms; 独立上游(基线增量URL 89条/新Host 3个, 基线URL重合 0%); 体积 112.9KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "IHKHK/hk-iptv",
+      "branch": "main",
+      "path": "all_live.m3u",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 8/39 台全对版 | 2026-12-17 实测[S级]; 命中 39/70 台(IPv4 39; 央20/卫0/粤0/港澳台19); 4K/8K:CCTV4K+CCTV8K+4K标注3台; 抽样存活 11/15(73%), 中位 616ms; 独立上游(基线增量URL 62条/新Host 4个, 基线URL重合 39%); 体积 648.1KB; 同仓新路径; 上游更新:2026-12-16"
+    },
+    {
+      "repo": "kf129378/iptv-playlist",
+      "branch": "main",
+      "path": "Hami",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 2/5 台全对版 | 2026-12-17 实测[A级]; 命中 5/70 台(IPv4 5; 央0/卫0/粤0/港澳台5); 抽样存活 8/8(100%), 中位 828ms; 独立上游(基线增量URL 8条/新Host 1个, 基线URL重合 0%); 体积 40.6KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "kf129378/iptv-playlist",
+      "branch": "main",
+      "path": "4GTV",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 4/4 台全对版 | 2026-12-17 实测[A级]; 命中 5/70 台(IPv4 5; 央0/卫4/粤0/港澳台1); 4K/8K:4K标注4台; 抽样存活 5/5(100%), 中位 327ms; 独立上游(基线增量URL 3条/新Host 2个, 基线URL重合 40%); 体积 7.0KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "akiralereal/iptv",
+      "branch": "main",
+      "path": "from-the-web/from-the-web.m3u",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 3/13 台全对版 | 2026-12-17 实测[A级]; 命中 13/70 台(IPv4 13; 央0/卫0/粤0/港澳台13); 抽样存活 13/14(93%), 中位 557ms; 独立上游(基线增量URL 4条/新Host 3个, 基线URL重合 71%); 体积 21.3KB; 同仓新路径; 上游更新:2026-12-16"
     }
   ],
   "_note": "仅启用的清单参与发现。所有路线均需经过媒体验证。"
