@@ -252,6 +252,9 @@ class _DeadlineReader(io.RawIOBase):
     def readable(self):
         return True
 
+    def tighten_deadline(self, deadline):
+        self._deadline = min(self._deadline, deadline)
+
     def readinto(self, buffer):
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
@@ -645,7 +648,8 @@ class NetClient(object):
             return True
         return getattr(r, 'length', None) == 0
 
-    def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False, timing=None):
+    def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False, timing=None,
+                   stream_window_s=None):
         """响应体分块读取：每次阻塞读前把 socket 超时收紧到剩余预算内。"""
         expected_length = getattr(r, 'length', None)
         if require_complete and expected_length is not None and expected_length > limit:
@@ -658,13 +662,16 @@ class NetClient(object):
         chunks = []
         total = 0
         eof = False
+        window_end = None
         while total < limit:
             if stopping(self):
                 raise InterruptedError('scheduler stopped')
             if self._body_complete(r):
                 break
-            remaining = self._remaining(deadline)
+            remaining = self._remaining(window_end or deadline)
             if remaining <= 0:
+                if window_end is not None:
+                    break
                 raise TimeoutError('net body read exceeded budget')
             # 关键：在可能阻塞的 read 之前收紧底层 socket 超时，
             # 而不是只在 read 返回后再检查 deadline。
@@ -675,6 +682,8 @@ class NetClient(object):
             try:
                 chunk = read1(n)
             except _TIMEOUT_EXCS:
+                if window_end is not None and self._remaining(window_end) <= 0:
+                    break
                 raise TimeoutError('net body read exceeded budget')
             except Exception:
                 # SSL 等路径可能把过期读包成别的异常；预算已尽则归一为 TimeoutError
@@ -684,10 +693,25 @@ class NetClient(object):
             if not chunk:
                 eof = True
                 break
-            if timing is not None and not total:
-                timing['first_byte'] = time.monotonic()
+            if timing is not None and (not total or stream_window_s is not None):
+                received = time.monotonic()
+                if not total:
+                    timing['first_byte'] = received
+                if stream_window_s is not None:
+                    timing['last_byte'] = received
+            if not total and stream_window_s is not None:
+                first = timing['first_byte'] if timing is not None else time.monotonic()
+                # 只有完整采样窗口到期才正常收样。请求或整轮预算先耗尽仍然超时。
+                if first + stream_window_s < deadline:
+                    window_end = first + stream_window_s
+                    # chunked 响应的一次 read1 内可能多次 recv，底层也要同步收紧。
+                    raw = getattr(r.fp, 'raw', None)
+                    if isinstance(raw, _DeadlineReader):
+                        raw.tighten_deadline(window_end)
             chunks.append(chunk)
             total += len(chunk)
+        if stream_window_s is not None and timing is not None:
+            timing['eof'] = eof or self._body_complete(r)
         if require_complete:
             if expected_length is not None and total != expected_length:
                 raise NetBodyLimitError('response length does not match Content-Length')
@@ -696,7 +720,7 @@ class NetClient(object):
         return b''.join(chunks)
 
     def fetch_ex(self, url, ua=None, limit=None, timeout=None, budget_s=None,
-                 require_complete=False, timing=None, redirect_hops=None):
+                 require_complete=False, timing=None, redirect_hops=None, stream_window_s=None):
         """单次 GET，额外暴露重定向后的**最终 URL**：返回 (status, body, ct, final_url)。
 
         - final_url 取自 ``response.geturl()``；Python 3.9 urllib 默认跟随
@@ -704,6 +728,7 @@ class NetClient(object):
           final_url 即最终落点。DASH 媒体分片 base、HLS 签名/会话重定向，均须以 final_url
           为基准解析（否则分片 403 —— 见 HK_MPD_ROUTE_DESIGN §3 / H1 实测）。
         - redirect_hops 非 None 时逐跳追加重定向记录，仅供诊断工具使用。
+        - stream_window_s 仅用于连续流，从首字节起限时收样，提前结束记入 timing['eof']。
         - limit=None 时取 393216（保持 fetch 的历史默认）。
         - require_complete=True 时，已知长度须完全匹配，未知长度须读到 EOF；
           未知长度恰好触顶无法证明完整则保守拒绝，读取量不超过 limit。
@@ -763,7 +788,8 @@ class NetClient(object):
                 status = r.status
                 ct = r.headers.get('Content-Type', '')
                 final_url = r.geturl()
-                body = self._read_body(r, limit, deadline, timeout, require_complete, timing)
+                body = self._read_body(r, limit, deadline, timeout, require_complete, timing,
+                                       stream_window_s)
                 return (status, body, ct, final_url)
         except urllib.error.HTTPError as exc:
             exc.close()

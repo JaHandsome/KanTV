@@ -27,7 +27,7 @@ from app.net import NetPolicyError, NetResolveError
 from app.scheduler import Scheduler, TASK_ORDER
 from app.status import StatusProvider
 from app.throughput import (
-    effective_window_ratio, is_slow_window, is_transport_reason, throughput_window_factor,
+    FLV_REALTIME_RATIO, effective_window_ratio, is_slow_window, is_transport_reason, throughput_window_factor,
 )
 from app.verifier import Verifier
 from offline_fixtures import (
@@ -440,6 +440,17 @@ class TestHealth(ConfigCase):
         for ratio, limit in ((.8, .8), (.95, 1.5)):
             self.assertTrue(is_slow_window([ratio], limit))
             self.assertEqual(throughput_window_factor([ratio], limit), .05)
+
+    def test_flv_realtime_limit_is_inclusive_and_does_not_change_segment_limits(self):
+        self.assertEqual(FLV_REALTIME_RATIO, 1.35)
+        for ratios, slow in (([1.], False), ([1.35], False), ([1.351], True),
+                             ([1., 1.35, 2.], False), ([1., 2., 2.], True)):
+            with self.subTest(ratios=ratios):
+                self.assertEqual(is_slow_window(ratios, .95, 'flv'), slow)
+                self.assertEqual(throughput_window_factor(ratios, .95, 'flv'), .05 if slow else 1.)
+        for container in ('hls', 'dash'):
+            self.assertTrue(is_slow_window([.95], 1.35, container))
+            self.assertEqual(throughput_window_factor([1.], 1.35, container), .05)
 
     def test_single_timeout_survives_two_slow_checks_evict_two_fast_recover(self):
         self.cfg.channels['channels'] = ['CCTV1']

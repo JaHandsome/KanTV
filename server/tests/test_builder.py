@@ -19,7 +19,7 @@ from app.config import Config
 from app.db import utcnow
 from app.discovery import SourceDiscovery
 from app.hub import Hub
-from offline_fixtures import ConfigCase, OutputCase, insert_source, make_root, migrated_db
+from offline_fixtures import ConfigCase, OutputCase, QUALIFIED_FLV, insert_source, make_root, migrated_db
 
 
 class TestBuilder(OutputCase):
@@ -489,7 +489,7 @@ class TestMedia3RouteExclusion(OutputCase):
     """路由集合漂移回归：Builder 两路均须在 max_lines 截断前过滤无效 route。
 
     已确认缺陷：旧 `_collect_media3_items` 只按 DELIVERABLE_PROFILES 过滤，会把
-    route_of=None 的 HLS DRM / Widevine / sample-aes / 未知容器及已禁用的 FLV
+    route_of=None 的 HLS DRM / Widevine / sample-aes / 未知容器及未经验证的 FLV
     写进 live.media3.json。
     """
 
@@ -546,6 +546,22 @@ class TestMedia3RouteExclusion(OutputCase):
         # 非 direct 的 DRM 源仍被 live.m3u 物理隔离（与改动前一致）
         self.assertNotIn('http://x/a-wn.mpd', m3u)
         self.assertNotIn('http://x/a-sample.m3u8', m3u)
+
+    def test_qualified_flv_static_json_matches_hub_and_never_enters_m3u(self):
+        self._lineup('A', self._add('http://y/a.flv', 'A', score=999, **QUALIFIED_FLV), 4)
+        self._add('http://y/b.flv', 'B', score=999, **QUALIFIED_FLV)
+        self._add('http://y/c.flv', 'C', **QUALIFIED_FLV)
+        OutputBuilder(self.cfg, self.db).build()
+        actual = {c['key']: [r['url'] for r in c['lines']]
+                  for c in json.loads(self._read('live.media3.json'))['channels']}
+        self.assertEqual(actual, {'A': ['http://x/a-ok.m3u8', 'http://y/a.flv'],
+                                  'B': ['http://x/b-ok.m3u8', 'http://y/b.flv'],
+                                  'C': ['http://y/c.flv']})
+        payload = Hub(self.cfg, self.db).build_subscription('hls-ts,flv')
+        self.assertEqual(actual, {c['channel_id']: [r['url'] for r in c['routes']]
+                                  for c in payload['channels']})
+        self.assertEqual([s for s in self._read('live.m3u').splitlines() if s.startswith('http')],
+                         ['http://x/a-ok.m3u8', 'http://x/b-ok.m3u8'])
 
 
 class DeadNet(object):

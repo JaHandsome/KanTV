@@ -88,6 +88,43 @@ class TestGate(unittest.TestCase):
         self.assertGreater(peak[0], 0)
 
 
+class TestStreamWindow(unittest.TestCase):
+    """Use connected anonymous sockets without opening a listening port."""
+
+    def read(self, payload, limit, window, budget):
+        net = make_net()
+        client, peer = socket.socketpair()
+        with client, peer:
+            peer.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + payload)
+            deadline = time.monotonic() + budget
+            sock = netmod._DeadlineSocket(client, deadline, 2)
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                timing = {}
+                data = net._read_body(response, limit, deadline, 2, timing=timing, stream_window_s=window)
+                return data, timing
+
+    def test_window_keeps_partial_stream_during_blocked_chunk_framing(self):
+        start = time.monotonic()
+        data, timing = self.read(b'3\r\nFLV\r\n', 32, .05, 2)
+        self.assertEqual(data, b'FLV')
+        self.assertFalse(timing['eof'])
+        self.assertGreaterEqual(timing['first_byte'], start)
+        self.assertEqual(timing['last_byte'], timing['first_byte'])
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_budget_expiry_does_not_turn_partial_stream_into_success(self):
+        with self.assertRaises(TimeoutError):
+            self.read(b'3\r\nFLV\r\n', 32, 5, .05)
+
+    def test_byte_cap_is_distinct_from_premature_eof(self):
+        payload = b'4\r\nFLVx\r\n0\r\n\r\n'
+        for limit, expected, eof in ((3, b'FLV', False), (32, b'FLVx', True)):
+            with self.subTest(limit=limit):
+                data, timing = self.read(payload, limit, 5, 2)
+                self.assertEqual((data, timing['eof']), (expected, eof))
+
+
 class TestCdnUrls(unittest.TestCase):
     def setUp(self):
         self.net = make_net()

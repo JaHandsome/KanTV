@@ -37,6 +37,9 @@ data class PlaybackRequest(
     val routeSourceKind: RouteSourceKind = if (hubRoute != null) RouteSourceKind.HUB else RouteSourceKind.M3U,
 )
 
+internal fun PlaybackRequest.isFlv(): Boolean =
+    hubRoute == "flv" || mimeType.equals("video/x-flv", ignoreCase = true)
+
 enum class PlaybackTrackKind { VIDEO, AUDIO, SUBTITLE, OTHER }
 
 enum class StreamDeliveryStrategy {
@@ -142,5 +145,5 @@ enum class BufferProfile(
     val playbackBufferMs: Int,
     val rebufferMs: Int,
 ) {
-    UPSTREAM_BASELINE(25_000, 45_000, 1_000, 3_000),
+    UPSTREAM_BASELINE(25_000, 45_000, 1_500, 5_500),
 }

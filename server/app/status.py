@@ -20,7 +20,8 @@ from collections import Counter
 from app import __version__
 from app.config import schedule_seconds
 from app.db import iso_plus_hours, query_in_batches, utcnow
-from app.delivery import active_routes, channel_scope, migration_waiting
+from app.delivery import (REVERIFY_AFTER_META_PREFIX, active_routes, available_lines, channel_scope,
+                          migration_waiting)
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
 from app.throughput import THROUGHPUT_REALTIME_RATIO, effective_window_ratio, is_slow_ratio
@@ -106,7 +107,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
 
 <h2>频道覆盖矩阵（绿 ≥2 线路 ｜ 黄 1 线路 ｜ 红 缺失）</h2>
 <div class="scroll"><table>
-<tr><th>频道</th><th>分组</th><th>有效线路</th><th>最高分辨率</th><th>fps</th><th>kbps</th><th>中位下载比</th></tr>
+<tr><th>频道</th><th>分组</th><th>有效线路</th><th>最高分辨率</th><th>fps</th><th>kbps</th><th>中位下载比 / FLV 推进比</th></tr>
 {channel_rows}
 </table></div>
 
@@ -263,7 +264,8 @@ class StatusProvider(object):
             ch = self.cfg.channels
             window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
             limit = self.cfg.settings.get('quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)
-        lines, best, qualified = {}, {}, set()
+            max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
+        grouped, lines, best, qualified = {}, {}, {}, set()
 
         def resolution(row):
             return (row['quality_label'] == '4K',
@@ -275,19 +277,21 @@ class StatusProvider(object):
             ratio = effective_window_ratio(row['ratios'])
             if row['quality_tier'] == 'slow' or (
                     row['quality_tier'] not in ('pending', 'rejected')
-                    and is_slow_ratio(ratio, limit)):
+                    and is_slow_ratio(ratio, limit, row['container'])):
                 slow_routes += 1
                 continue
             if row['quality_tier'] in ('pending', 'rejected'):
                 continue
-            key = row['channel_key']
-            lines[key] = lines.get(key, 0) + 1
-            if row['quality_tier'] != 'qualified':
-                continue
-            qualified.add(row['id'])
-            if key not in best or resolution(row) > resolution(best[key]):
-                best[key] = {k: row[k] for k in ('width', 'height', 'fps', 'bitrate_kbps', 'quality_label')}
-                best[key]['ratio'] = ratio
+            if row['quality_tier'] == 'qualified':
+                qualified.add(row['id'])
+            grouped.setdefault(row['channel_key'], []).append(row)
+        for key, rows in grouped.items():
+            picked = available_lines(rows, max_lines, diversify=True)
+            lines[key] = len(picked)
+            for row in picked:
+                if row['id'] in qualified and (key not in best or resolution(row) > resolution(best[key])):
+                    best[key] = {k: row[k] for k in ('width', 'height', 'fps', 'bitrate_kbps', 'quality_label')}
+                    best[key]['ratio'] = effective_window_ratio(row['ratios'])
         repos = {}
         for item in self.db.query(
                 'SELECT origin, COUNT(*) AS total FROM source_origins GROUP BY origin'):
@@ -320,15 +324,16 @@ class StatusProvider(object):
                 'missing': len(channels) - ok_n - warn_n, 'channels': channels}
 
     def _pending_reverify_count(self):
-        """在役目标频道源中等待复验（media_verified_at IS NULL）的数量。"""
+        """包括保留上次媒体证据、已预约复验的 FLV。"""
         with self.cfg.lock:
             targets = [k for k in (self.cfg.channels.get('channels') or []) if k]
         if not targets:
             return 0
         marks = ','.join('?' * len(targets))
         row = self.db.query_one(
-            f"SELECT COUNT(*) AS c FROM sources "
-            f"WHERE status='active' AND channel_key IN ({marks}) AND media_verified_at IS NULL",
+            f"SELECT COUNT(*) AS c FROM sources s "
+            f"WHERE status='active' AND channel_key IN ({marks}) AND (media_verified_at IS NULL "
+            f"OR EXISTS(SELECT 1 FROM meta WHERE key='{REVERIFY_AFTER_META_PREFIX}' || s.id))",
             tuple(targets))
         return int(row['c']) if row else 0
 

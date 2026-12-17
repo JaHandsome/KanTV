@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, redacted three-segment audit of Media3 lineups."""
+"""Read-only, redacted audit of Media3 segments and continuous FLV streams."""
 import argparse
 import copy
 import ipaddress
@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from app.config import DEFAULT_SETTINGS
 from app.delivery import MEDIA3_DELIVERABLE_ROUTES, collect_deliverable_lines, media3_deliverable_route
 from app.net import NetClient
-from app.verifier import probe_dash, probe_m3u8
+from app.verifier import probe_dash, probe_flv, probe_m3u8
 
 
 def _client(subscription=None):
@@ -70,7 +70,7 @@ def from_subscription(url):
     return result
 
 
-def _frames(data):
+def _frames(data, interval):
     """Only pass already downloaded media through stdin. No URL, file or network access."""
     common = ['-v', 'error', '-protocol_whitelist', 'pipe',
               '-format_whitelist', 'mpegts,mov,flv', '-i', 'pipe:0']
@@ -82,7 +82,7 @@ def _frames(data):
         return 'audio_only'
     frames = subprocess.run(['ffmpeg', *common, '-map', '0:v:0', '-an', '-frames:v', '2',
                              '-filter_threads', '1', '-vf',
-                             r'setpts=PTS-STARTPTS,select=eq(n\,0)+gte(t\,5),scale=64:36,format=gray',
+                             rf'setpts=PTS-STARTPTS,select=eq(n\,0)+gte(t\,{interval}),scale=64:36,format=gray',
                              '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], **options).stdout
     pixels = 64 * 36
     if len(frames) != pixels * 2:
@@ -108,6 +108,10 @@ def audit(rows, net, ffmpeg=False):
         try:
             if route == 'dash-clearkey':
                 media = probe_dash(net, url, net.ua, expect_drm='clearkey', capture=capture)
+            elif route == 'flv':
+                media = probe_flv(net, url, net.ua, capture=capture)
+                for field in ('media_duration_ms', 'stream_read_ms', 'video_codec', 'audio_codec', 'has_keyframe'):
+                    entry[field] = media.get(field)
             else:
                 media = probe_m3u8(net, url, net.ua, capture=capture)
             for field in ('sample_count', 'width', 'height', 'fps', 'has_video', 'has_audio',
@@ -116,11 +120,11 @@ def audit(rows, net, ffmpeg=False):
             reason = media.get('verdict_reason')
             if not media.get('alive'):
                 reason = 'unavailable'
-            elif media.get('sample_count') != 3 and reason != 'static_loop':
+            elif route != 'flv' and media.get('sample_count') != 3 and reason != 'static_loop':
                 reason = 'incomplete_samples'
             if ffmpeg and capture:
                 try:
-                    entry['frames'] = _frames(b''.join(capture))
+                    entry['frames'] = _frames(b''.join(capture), 1 if route == 'flv' else 5)
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                     entry['frames'] = 'inconclusive'
                 if entry['frames'] != 'motion':
@@ -138,11 +142,11 @@ def audit(rows, net, ffmpeg=False):
 
 def markdown(report):
     lines = [f"# 合格频道 {report['qualified']} / {report['total']}", '',
-             '|频道|线路|分片|分辨率|fps|音频|视频|kbps|下载比|双帧|结论|',
+             '|频道|线路|分片数 / FLV 时长（ms）|分辨率|fps|音频|视频|kbps|下载比 / 推进比|双帧|结论|',
              '|---|---|---|---|---|---|---|---|---|---|---|']
     for channel in report['channels']:
         for row in channel['routes']:
-            values = [channel['channel'], row['route'], row.get('sample_count'),
+            values = [channel['channel'], row['route'], row.get('media_duration_ms', row.get('sample_count')),
                       f"{row.get('width') or '?'}×{row.get('height') or '?'}"]
             values.extend(row.get(k) for k in ('fps', 'has_audio', 'has_video', 'bitrate_kbps',
                                                 'ratio', 'frames', 'result'))

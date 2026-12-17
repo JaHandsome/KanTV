@@ -16,10 +16,9 @@
 - **回流仅记录并安排复验**（契约 §4.1）：`playback_reports` 不参与任何自动删除/降级/拉黑。
 - **集合契约（精确）**：静态 `live.media3.json` = 当前服务端认定的主力 media3
   **可投递候选全集**（lineups 优先、sources 兜底、`profile ∈ DELIVERABLE_PROFILES`，
-  再经共享 `delivery.media3_deliverable_route` 过滤，**不含请求 caps 过滤**）；
+  再经共享 `delivery.line_route` 过滤，**不含请求 caps 过滤**）；
   Hub 的 `_line_rows` 基于**同一候选集**，再按客户端声明 caps 取子集。
-  ⇒ `caps` 全开时 Hub 基础候选（URL 集合）与 Builder 相同；FLV / 异族 DRM 等
-  永不进入。避免再声称"无条件完全相等"。
+  `caps` 全开时 Hub 基础候选与 Builder 相同。合格 FLV 仅补最后一个空位。
 
 本模块的"已知契约偏差"清单见 `docs/HUB_CONTRACT_CHANGELOG.md`（D1–D9）。
 """
@@ -40,7 +39,7 @@ from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
                     FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS,
                     query_in_batches, utcnow)
 from app.delivery import (collect_deliverable_lines, deliverable_container,
-                          media3_deliverable_route, migration_waiting, parse_clearkey)
+                          line_route, migration_waiting, parse_clearkey)
 from app.logutil import get_logger
 from app.parser import SimplifiedChinese
 
@@ -241,7 +240,7 @@ class Hub(object):
         """{channel_key: [line_row]} —— 与 `builder._collect_media3_items` 同源候选集。
 
         取数唯一实现为共享叶子 `delivery.collect_deliverable_lines`
-        （lineups 优先、sources 兜底、profile 过滤、`media3_deliverable_route`
+        （lineups 优先、sources 兜底、profile 过滤、`line_route`
         过滤、过滤后才截断 max_lines，见其 docstring）；本方法只做参数装配。
         """
         st, ch = self._cfg_snapshot()
@@ -252,8 +251,6 @@ class Hub(object):
     def _route_entry(self, row):
         """line row -> 契约 §3 的 route dict；不可投递/无 URL 返回 None。
 
-        ★ 投递路由统一走共享叶子 `media3_deliverable_route`（不再保留单独的
-        FLV 策略分支）：它已拒掉 FLV / 异族 DRM / sample-aes / 未知容器。
         `_line_rows` 已按同一函数过滤，此处复用同一判据（可重复调用）。
 
         ★ v1.1 §3 / §2.5：**`url_key` 必填且非空**。`sources.url_key` 可能为 NULL
@@ -266,8 +263,7 @@ class Hub(object):
         url = (row.get('url') or '').strip()
         if not url:
             return None
-        route = media3_deliverable_route(row.get('container'), row.get('encryption'),
-                                         row.get('drm'), url)
+        route = line_route(row)
         if route is None:
             return None
         url_key = (row.get('url_key') or '').strip().lower()
@@ -513,16 +509,16 @@ class Hub(object):
         for r in self.db.query(
                 'SELECT id, channel_key, url_hash, url_key, container, encryption, drm, '
                 'keyformat, kid, drm_key, score, last_verified, profile, width, height, fps, '
-                'bitrate_kbps, video_codec, has_audio, quality_label, quality_tier, '
+                'bitrate_kbps, video_codec, audio_codec, has_audio, quality_label, quality_tier, '
                 'media_verified_at '
                 "FROM sources WHERE status='active' AND av LIKE 'video%' ORDER BY id"):
             h.update((
-                'S:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' % (
+                'S:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' % (
                     r['id'], r['channel_key'], r['url_hash'], r['url_key'],
                     r['container'], r['encryption'], r['drm'], r['keyformat'],
                     r['kid'], r['drm_key'], r['score'], r['last_verified'],
                     r['profile'], r['width'], r['height'], r['fps'],
-                    r['bitrate_kbps'], r['video_codec'], r['has_audio'],
+                    r['bitrate_kbps'], r['video_codec'], r['audio_codec'], r['has_audio'],
                     r['quality_label'], r['quality_tier'], r['media_verified_at'])
             ).encode('utf-8'))
         return h.hexdigest()
@@ -919,16 +915,22 @@ class Hub(object):
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
                 if flagged:
                     clear = []
-                    for uk, verified in query_in_batches(
-                            conn.execute, "SELECT url_key, media_verified_at FROM sources "
+                    queued = []
+                    for uk, verified, sid, container, url in query_in_batches(
+                            conn.execute, "SELECT url_key, media_verified_at, id, container, url FROM sources "
                             "WHERE status='active' AND url_key IN ({marks})", flagged):
                         observed = reverify[uk]
                         last = _utc_timestamp(verified)
                         if observed and last and observed < last:
                             continue
                         should_wake = True
-                        if verified is not None:
+                        if deliverable_container(container, url) == 'flv':
+                            # FLV 投递必须有验证时间。回流只唤醒复验，不清空证据或缩短冷却。
+                            queued.append((delivery.REVERIFY_AFTER_META_PREFIX + str(sid), reported_at))
+                        elif verified is not None:
                             clear.append((uk,))
+                    if queued:
+                        conn.executemany('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)', queued)
                     if clear:
                         conn.executemany(
                             'UPDATE sources SET media_verified_at=NULL '
@@ -1050,7 +1052,8 @@ class Hub(object):
         report_keys = {r['url_key'] for r in agg if r['url_key']}
         rows = query_in_batches(
             self.db.query, 'SELECT channel_key, url_key, status, av, profile, last_verified, '
-            'quality_tier, container, encryption, drm, url '
+            'quality_tier, container, encryption, drm, url, video_codec, audio_codec, has_audio, '
+            'media_verified_at, width, height, bitrate_kbps '
             'FROM sources WHERE url_key IN ({marks})', report_keys)
         probe = {r['url_key']: r for r in rows}
 
@@ -1077,8 +1080,7 @@ class Hub(object):
                             and (src['av'] or '').lower().startswith('video')
                             and src['quality_tier'] not in ('pending', 'slow', 'rejected')
                             and src['profile'] in deliverables
-                            and media3_deliverable_route(src['container'], src['encryption'],
-                                                         src['drm'], src['url']))
+                            and line_route(src))
             n = int(r['n'] or 0)
             n_ok = int(r['ok'] or 0)
             n_fail = int(r['fail'] or 0)

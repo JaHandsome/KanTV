@@ -35,6 +35,99 @@ class PlaybackStartupTest {
         onPlaybackStable = store::recordStable,
     )
 
+    @Test fun mediaProgressExtendsOnlyOnceFromCandidateStartAndSwitchResetsIt() {
+        coordinator.select(routes + backup.copy(uri = "https://media.invalid/three"))
+        val session = engine.lastSession
+        val progress = PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback)
+        val initial = scheduler.tasks.single()
+        now += 4_000
+        engine.emit(PlaybackEvent.Ready(session))
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.TracksDetected(emptyList())))
+        engine.emit(progress.copy(sessionId = session + 10))
+        assertEquals(initial, scheduler.tasks.single())
+        engine.emit(progress)
+        val extended = scheduler.tasks.single()
+        assertEquals(9_000L, extended.delayMs)
+        now += 1_500
+        initial.action()
+        repeat(5) {
+            engine.emit(progress)
+            engine.emit(PlaybackEvent.Loading(session))
+            now += 1_500
+        }
+        assertEquals(extended, scheduler.tasks.single())
+        scheduler.runNext()
+        assertEquals(backup, coordinator.activeRequest())
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        engine.emit(progress)
+        assertEquals(13_000L, scheduler.tasks.single().delayMs)
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        val tasks = scheduler.tasks.toList()
+        engine.emit(progress)
+        assertEquals(tasks, scheduler.tasks.toList())
+    }
+
+    @Test fun recoveryResetsProgressWhileLineupAndPausePreserveIt() {
+        coordinator.select(primary)
+        val session = engine.lastSession
+        val progress = PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback)
+        engine.emit(progress)
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
+        now += 1_000
+        coordinator.updateCandidates(routes)
+        assertEquals(12_000L, scheduler.tasks.single().delayMs)
+        coordinator.pause()
+        now += 45_000
+        coordinator.resume()
+        assertEquals(12_000L, scheduler.tasks.single().delayMs)
+        engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.BEHIND_LIVE_WINDOW, 1002))
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        engine.emit(progress)
+        assertEquals(13_000L, scheduler.tasks.single().delayMs)
+    }
+
+    @Test fun unstableReopenStartsWithANewFastDeadline() {
+        coordinator.select(routes)
+        val session = engine.lastSession
+        val progress = PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback)
+        engine.emit(progress)
+        assertEquals(13_000L, scheduler.tasks.single().delayMs)
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        now += 7_000
+        engine.emit(PlaybackEvent.Loading(session))
+        now += 25_000
+        engine.emit(PlaybackEvent.Ready(session))
+        scheduler.runNext()
+        assertEquals(1, engine.reopenCount)
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        engine.emit(progress)
+        assertEquals(13_000L, scheduler.tasks.single().delayMs)
+    }
+
+    @Test fun formatRetryGetsOneNewProgressAllowance() {
+        coordinator.select(routes)
+        val session = engine.lastSession
+        val progress = PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback)
+        engine.emit(progress)
+        val old = scheduler.tasks.single()
+        now += 2_000
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.RuntimeGeneration(2, reopened = true)))
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        now += 3_000
+        engine.emit(progress)
+        old.action()
+        assertEquals(10_000L, scheduler.tasks.single().delayMs)
+    }
+
+    @Test fun flvNeverSeeksIntoALiveWindowEvenWithAnHlsLookingUri() {
+        val flv = primary.copy(uri = "https://media.invalid/tv.m3u8", hubRoute = "flv", mimeType = "video/x-flv")
+        assertFalse(flv.isHls())
+        coordinator.select(listOf(flv, backup))
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.BEHIND_LIVE_WINDOW, 1002))
+        assertEquals(0, engine.recoverToLiveCount)
+        assertEquals(backup, coordinator.activeRequest())
+    }
+
     @Test fun deadlineStartsWithoutLoadingAndRepeatedLoadingOrReadyCannotRenewIt() {
         coordinator.select(routes)
         val session = engine.lastSession

@@ -7,7 +7,9 @@ from urllib.parse import urljoin
 
 from app.config import DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import DELIVERABLE_PROFILES, utcnow, iso_plus_hours, infer_container_from_url
-from app.delivery import active_routes, channel_scope, landing_key, media3_deliverable_route, pending_channels
+from app.delivery import (active_routes, channel_scope, deliverable_container, landing_key, line_route,
+                          pending_channels, select_lines)
+from app.flv import sample_flv
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.logutil import get_logger, redact_exc
 from app.net import NetBodyLimitError, NetClient, completed_probes, stopping
@@ -228,7 +230,7 @@ class HealthMonitor(object):
 
     # ---------- 分片吞吐探测（v10） ----------
     def probe_throughput(self, row):
-        """完整分片下载比。成功时把末片落点摘要带回本轮独占的 row，留给主线程批量写库。"""
+        """测量完整分片下载比或 FLV 连续流推进比，成功时带回最终落点摘要。"""
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
@@ -236,9 +238,17 @@ class HealthMonitor(object):
         ua = self.net.ua
 
         url = row['url']
-        container = row.get('container') or infer_container_from_url(url)
+        container = deliverable_container(row.get('container'), url)
         target_ms = None
         try:
+            if container == 'flv':
+                timeout = min(seg_timeout, float(self.cfg.settings['limits']['timeout_s']))
+                info = sample_flv(self.net, url, ua, timeout=timeout, limit=max_bytes)
+                elapsed = info.get('stream_read_ms')
+                if 'ratio' not in info:
+                    return 0, None, None, elapsed, info.get('why') or info['verdict_reason']
+                row['sampled_landing'] = landing_key(info['host'])
+                return 1, info['ratio'], info['media_duration_ms'], elapsed, ''
             if container == 'dash':
                 _, pl, _, cur = _fetch_playlist(self.net, url, ua, 4 << 20)
                 track = dash_track(ET.fromstring(pl), cur, count=n_segs)
@@ -412,7 +422,7 @@ class HealthMonitor(object):
         """按最近 window 次吞吐检查折算 sources.score（值变化才 UPDATE）。
 
         最近 window 次检查取中位数，ok=0 按 2.0 计入。默认三次窗口内两次
-        达到 0.95 即判慢，两次低于门槛即可恢复。最近的高延迟和断片只叠加排序折扣。
+        分片比达到 0.95 或 FLV 推进比超过 1.35 即判慢，两次达标即可恢复。
         base_score 是 v10 迁移时从 score 快照的"纯净基线"（防复利漂移），
         为 NULL（迁移后新入库源）时用当前 score 并顺手回填。
         只在 score 实际变化时 UPDATE，避免每轮无意义写放大。
@@ -431,7 +441,7 @@ class HealthMonitor(object):
             delayed = latency is not None and latency >= 2500
             if not ratios and latency is None:
                 continue
-            factor = throughput_window_factor(ratios, realtime)
+            factor = throughput_window_factor(ratios, realtime, r['container'])
             if delayed:
                 factor *= 0.8
             if r['latest_ok'] == 0:
@@ -442,7 +452,7 @@ class HealthMonitor(object):
             new_score = max(0, min(1000, round(float(base) * factor)))
             tier = r['quality_tier']
             if ratios and tier not in ('pending', 'rejected'):
-                if is_slow_window(ratios, self._ratio_limit()):
+                if is_slow_window(ratios, self._ratio_limit(), r['container']):
                     tier = 'slow'
                 elif tier == 'slow':
                     tier = 'qualified'
@@ -466,24 +476,20 @@ class HealthMonitor(object):
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         channels = [k for k in (self.cfg.channels.get('channels') or []) if k]
         window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
-        grouped, overflow, hosts, slow = {}, {}, {}, []
+        grouped, slow = {}, []
         preserve = pending_channels(self.db, channels)
         for row in active_routes(self.db, channels, window):
             if row['quality_tier'] in ('rejected', 'pending', 'slow'):
                 continue
-            if is_slow_window(row['ratios'], self._ratio_limit()):
+            if is_slow_window(row['ratios'], self._ratio_limit(), row['container']):
                 slow.append((row['id'],))
                 continue
             key = row['channel_key']
             if row['quality_tier'] == 'qualified':
                 preserve.discard(key)
-            landing = row['landing'] or landing_key(row['url'])
-            seen = hosts.setdefault(key, set())
-            bucket = overflow if landing in seen else grouped
-            bucket.setdefault(key, []).append(row)
-            seen.add(landing)
+            grouped.setdefault(key, []).append(row)
         for key, rows in grouped.items():
-            grouped[key] = (rows + overflow.get(key, []))[:max(0, max_lines)]
+            grouped[key] = select_lines(rows, max_lines)
         if not channels:
             return False
         # 比对既有 lineups，仅在顺序/成员或 slow 集合实际变化时写库，避免无意义写放大与缓存失效。
@@ -527,7 +533,8 @@ class HealthMonitor(object):
         marks = ','.join('?' * len(statuses))
         rows = self.db.query(f"""
             SELECT id,url,status,fail_streak,ok_streak,channel_key,dead_backoff_until,
-                   container,encryption,drm,av,profile,
+                   container,encryption,drm,av,profile,video_codec,audio_codec,has_audio,
+                   quality_tier,media_verified_at,width,height,bitrate_kbps,
                    EXISTS(SELECT 1 FROM lineups WHERE channel_key=s.channel_key
                           AND source_id=s.id) AS main
             FROM sources s WHERE status IN ({marks}) AND {scope}
@@ -541,8 +548,7 @@ class HealthMonitor(object):
                 key = row['channel_key']
                 eligible = ((row['av'] or '').startswith('video') and
                             row['profile'] in DELIVERABLE_PROFILES and
-                            media3_deliverable_route(row['container'], row['encryption'],
-                                                     row['drm'], row['url']))
+                            line_route(row))
                 if eligible:
                     counts[key] = counts.get(key, 0) + 1
                 if (not eligible or counts[key] > 5) and row['id'] % 4 != rnd % 4:

@@ -1,13 +1,8 @@
 # -*- coding: utf-8 -*-
 """投递路由叶子模块（无副作用；不 import hub/builder，杜绝横向依赖）。
 
-从 `app/hub.py` **原样迁移** `route_of` 的精确 T3 映射与常量，并新增
-**当前主力 media3 客户端可投递路由**这一共享判据：
-
-- `route_of`：完整映射表（含 `flv -> 'flv'`），供契约与向后兼容读取；
-- `media3_deliverable_route`：只放行主力客户端原生可播的
-  `hls-ts` / `hls-aes128` / `dash-clearkey`，其余（含 FLV、异族 DRM、
-  HLS DRM、sample-aes、未知容器）一律 `None`。
+路由映射与行级准入分开。明文 FLV 还必须通过实测编解码和质量门禁。
+排线与候选取数共用 select_lines，HLS/DASH 有空位时才补一条 FLV。
 
 `builder._collect_media3_items`（静态 `live.media3.json` 候选全集）与
 `hub._line_rows`（按请求 caps 取子集的基础候选集）**必须调用同一函数**，
@@ -24,6 +19,7 @@ import json
 from urllib.parse import urlsplit
 
 from app.db import DELIVERABLE_PROFILES, infer_container_from_url, query_in_batches
+from app.flv import FLV_MIN_BITRATE_KBPS, supported_codecs, verified_hd
 from app.parser import clearkey_kid
 from app.throughput import THROUGHPUT_FAIL_RATIO
 
@@ -45,7 +41,8 @@ _PLAINTEXT_ENC = ('',)
 # ★ 集合契约：主力 media3 客户端当前可投递的 route 子集。
 # 静态 `live.media3.json` = 基于本集合的**候选全集**（不含请求 caps 过滤）；
 # Hub 以同一候选集为基础，再按客户端声明 caps 取子集。
-MEDIA3_DELIVERABLE_ROUTES = ('hls-ts', 'hls-aes128', 'dash-clearkey')
+MEDIA3_DELIVERABLE_ROUTES = ('hls-ts', 'hls-aes128', 'dash-clearkey', 'flv')
+REVERIFY_AFTER_META_PREFIX = 'reverify_after:'
 
 
 def landing_key(location):
@@ -74,12 +71,13 @@ def landing_key(location):
 # 取列 = builder（media3.json 投影）与 hub（契约 §3 投影）两端所需字段的并集：
 # hub 消费 url/url_key/score/verified_at，builder 消费 profile/rank 次序，
 # clearkey/container 兜底两端都要；多出的键对另一端无副作用（投影只读取各自字段）。
-_LINE_COLS = (('url', 'url'), ('url_key', 'url_key'), ('container', 'container'),
+_LINE_COLS = (('id', 'id'), ('url', 'url'), ('url_key', 'url_key'), ('container', 'container'),
               ('encryption', 'encryption'), ('drm', 'drm'),
               ('keyformat', 'keyformat'), ('kid', 'kid'), ('drm_key', 'drm_key'),
               ('score', 'score'), ('last_verified', 'verified_at'),
               ('profile', 'profile'), ('width', 'width'), ('height', 'height'),
               ('fps', 'fps'), ('bitrate_kbps', 'bitrate_kbps'), ('video_codec', 'video_codec'),
+              ('audio_codec', 'audio_codec'), ('quality_tier', 'quality_tier'),
               ('has_audio', 'has_audio'), ('quality_label', 'quality_label'),
               ('media_verified_at', 'media_verified_at'))
 
@@ -111,11 +109,8 @@ def route_of(container, encryption, drm, url=''):
     会把 Widevine 源投成 `dash-clearkey` ⇒ 客户端 `drm_error` 黑屏。故显式排除
     已知异族 DRM（fail-closed）。契约 §3.1 的 `hls-sample-aes` / `dash-mpegts`
     不在 v1 内，此处同样落回 None。
-
-    ★ 本函数保留 `flv -> 'flv'` 的完整映射（契约/兼容读取）；**投递侧**请改用
-    `media3_deliverable_route`（它会拒掉 flv）。
     """
-    c = (container or '').strip().lower() or infer_container_from_url(url)
+    c = deliverable_container(container, url)
     enc = (encryption or '').strip().lower()
     d = (drm or '').strip().lower()
 
@@ -139,26 +134,28 @@ def route_of(container, encryption, drm, url=''):
 
 
 def media3_deliverable_route(container, encryption, drm, url=''):
-    """当前主力 media3 客户端可投递的 route；不可投递返回 None。
-
-    在 `route_of` 之上做**投递策略过滤**（不改写 T3 映射表）：
-
-    - `route_of` 仍把 FLV 映射为 `'flv'`（契约 / 兼容）；
-    - 本函数仅放行 `MEDIA3_DELIVERABLE_ROUTES`（`hls-ts` / `hls-aes128` /
-      `dash-clearkey`），因此 FLV、HLS DRM、sample-aes、cbcs、异族 DRM
-      （Widevine/PlayReady/cenc-unknown）、dash+MPEG-TS、未知容器一律 None。
-
-    builder 与 hub 共用本函数：任何 FLV / 异族 DRM 策略只在这里维护一份。
-    """
+    """容器与加密方式到 Media3 路由的映射。具体线路还要经过 line_route。"""
     route = route_of(container, encryption, drm, url)
     return route if route in MEDIA3_DELIVERABLE_ROUTES else None
 
 
 # ================= 候选集取数（builder 与 hub 的唯一共享实现） =================
 
-def _row_route(row):
-    return media3_deliverable_route(row.get('container'), row.get('encryption'),
-                                    row.get('drm'), row.get('url'))
+def line_route(row, *, allow_slow=False):
+    """仅测速和恢复路径可读取曾通过媒体验证、当前被降速的 FLV。"""
+    route = media3_deliverable_route(row.get('container'), row.get('encryption'),
+                                     row.get('drm'), row.get('url'))
+    if route == 'flv':
+        tier = row.get('quality_tier')
+        if tier != 'qualified' and not (allow_slow and tier == 'slow'):
+            return None
+        bitrate = row.get('bitrate_kbps')
+        if not (supported_codecs(row) and row.get('has_audio') == 1
+                and (row.get('media_verified_at') or '').strip()
+                and (row.get('url') or '').lower().startswith(('http://', 'https://'))
+                and verified_hd(row) and isinstance(bitrate, int) and bitrate >= FLV_MIN_BITRATE_KBPS):
+            return None
+    return route
 
 
 def _has_clearkey(row):
@@ -166,7 +163,7 @@ def _has_clearkey(row):
 
 
 def _deliverable_line(row):
-    route = _row_route(row)
+    route = line_route(row)
     return route is not None and (route != 'dash-clearkey' or _has_clearkey(row))
 
 
@@ -188,76 +185,88 @@ def lineup_slot_counts(db, channels):
     }
 
 
+def _is_flv(row):
+    return deliverable_container(row['container'], row['url']) == 'flv'
+
+
+def available_lines(rows, max_lines, *, diversify=False):
+    """统计保留全部主线路，只有名额未满才计一条 FLV。分散落点时 FLV 不抢主线路的落点。"""
+    primary, duplicates, backups = [], [], []
+    seen = set()
+    for row in rows:
+        if _is_flv(row):
+            backups.append(row)
+            continue
+        if diversify:
+            landing = row.get('landing') or landing_key(row['url'])
+            if landing in seen:
+                duplicates.append(row)
+                continue
+            seen.add(landing)
+        primary.append(row)
+    picked = primary + duplicates
+    if backups and len(picked) < max_lines:
+        backup = next((r for r in backups if (r.get('landing') or landing_key(r['url'])) not in seen),
+                      backups[0])
+        picked.append(backup)
+    return picked
+
+
+def select_lines(rows, max_lines, *, diversify=True):
+    """排线和投递均在应用 FLV 补位规则后截断。已排序快照保留原有主线路排名。"""
+    return available_lines(rows, max_lines, diversify=diversify)[:max(0, max_lines)]
+
+
 def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROFILES):
-    """{channel_key: [line_row]} —— builder/hub 基础候选集的**唯一**取数实现。
-
-    lineups 优先（health 已重排的线路表）。快照没排满，或过滤后已经满额时，保留
-    rank，不把线外的源插进来。快照行数已经到 max_lines，但可投的变少（死线、音频、
-    无效 route 占着名额），或一条可投的都没有时，才回退 sources 按分数重选。
-    名额按 lineups 表行数计，不按过滤后还看得见的行数计。两处均按同一口径过滤（与
-    `health.rebuild_lineups` 写 lineups 的规则一致）：
-
-    - `status='active' AND av LIKE 'video%'` —— lineups 只是重排的**快照**，
-      源在探活中被判 dead/flaky 或改判音频后、下一轮 rebuild_lineups 之前的
-      窗口期内，不得把死线/音频线投给电视端（P2-3）；
-    - 按 `profile ∈ profiles`（默认 DELIVERABLE_PROFILES）过滤；
-    - 按共享 `media3_deliverable_route` 过滤（None / FLV / 异族 DRM /
-      sample-aes / 未知容器一律不投递），dash-clearkey 还须有有效的内联密钥；
-    - **过滤后才截断 max_lines**：lineups 路径逐行截断、fallback SQL 刻意不写
-      LIMIT（否则高分无效 route 会先占满名额、遮挡后续低分有效源；数据规模
-      有限，全量取回后 Python 过滤是最小正确实现）。
-
-    JOIN 与 fallback 只取非空目标频道。row 取列见 `_LINE_COLS`。
+    """Hub 与静态 Media3 共用。快照按 rank，空快照或满额后失效时按分数重选。
+    未排满的健康快照保留原排名。涉及 FLV 补位时另查可用主线路，避免旧快照
+    遮挡刚恢复的 HLS/DASH。两条路径都在路由和媒体过滤之后才截断。
     """
     channels = tuple(dict.fromkeys(k for k in channels if k))
-    if not channels:
+    if not channels or max_lines <= 0:
         return {}
     channel_marks = ','.join('?' * len(channels))
     marks = ','.join('?' * len(profiles))
     lines_by_key = {}
-    slot_count = lineup_slot_counts(db, channels) if max_lines > 0 else {}
+    slot_count = lineup_slot_counts(db, channels)
     for r in db.query(
             'SELECT l.channel_key AS k, l.rank AS rank, ' + _fields('s.') +
             ' FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'AND l.channel_key IN (%s) AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % (channel_marks, marks),
             channels + tuple(profiles)):
-        if not _deliverable_line(r):
-            continue
-        lines = lines_by_key.setdefault(r['k'], [])
-        if len(lines) < max_lines:
-            lines.append(r)
-    # 快照已满但可投变少，或一条可投的都没有：按分数重选。
-    # 快照没排满：保持 rank，不把线外的源插进来。
+        if _deliverable_line(r):
+            lines_by_key.setdefault(r['k'], []).append(r)
     short = []
     for key in channels:
-        have = lines_by_key.get(key)
-        if max_lines <= 0 or (have and len(have) >= max_lines):
-            continue
-        if have and slot_count.get(key, 0) < max_lines:
-            continue
-        short.append(key)
+        have = lines_by_key.get(key, [])
+        if have:
+            have = lines_by_key[key] = select_lines(have, max_lines, diversify=False)
+        if len(have) < max_lines or _is_flv(have[-1]):
+            short.append(key)
     if short:
         key_marks = ','.join('?' * len(short))
         cands = db.query(
             'SELECT channel_key AS k, ' + _fields('') +
-            ' FROM sources WHERE channel_key IN (%s) AND '
+            ", (SELECT value FROM meta WHERE key='landing:' || sources.id) AS landing "
+            'FROM sources WHERE channel_key IN (%s) AND '
             "status='active' AND av LIKE 'video%%' AND COALESCE(quality_tier,'') NOT IN ('pending','slow','rejected') AND profile IN (%s) "
             'ORDER BY channel_key, score DESC, id ASC' % (key_marks, marks),
             tuple(short) + tuple(profiles))
         by_key = {}
-        for c in cands:
-            by_key.setdefault(c['k'], []).append(c)
-        for key in short:
-            picked = []
-            for c in by_key.get(key, ()):
-                if not _deliverable_line(c):
+        for row in cands:
+            if _deliverable_line(row):
+                by_key.setdefault(row['k'], []).append(row)
+        for key, rows in by_key.items():
+            have = lines_by_key.get(key)
+            if have and (slot_count.get(key, 0) < max_lines or len(have) == max_lines):
+                if not any(_is_flv(r) for r in rows):
                     continue
-                picked.append(c)
-                if len(picked) >= max_lines:
-                    break
-            if picked:
-                lines_by_key[key] = picked
+                ranked = {r['id'] for r in have}
+                rows = have + [r for r in rows if r['id'] not in ranked]
+                lines_by_key[key] = select_lines(rows, max_lines, diversify=False)
+            else:
+                lines_by_key[key] = select_lines(rows, max_lines)
     return lines_by_key
 
 
@@ -278,7 +287,7 @@ def parse_clearkey(drm_key):
 
 def deliverable_container(container, url):
     """container 为 NULL/空时按 URL 后缀兜底推断（两端投影共用，绝不留空 container）。"""
-    return container or infer_container_from_url(url)
+    return (container or '').strip().lower() or infer_container_from_url(url)
 
 
 def channel_scope(channels):
@@ -326,7 +335,8 @@ def active_routes(db, channels=None, window=0, *, recent_checks=False):
               ORDER BY ts DESC, id DESC LIMIT 1) AS latency_ms"""
     rows = db.query("""
         SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,
-               width, height, fps, bitrate_kbps, quality_label, quality_tier, media_verified_at,
+               width, height, fps, bitrate_kbps, video_codec, audio_codec, has_audio,
+               quality_label, quality_tier, media_verified_at,
                (SELECT rank FROM lineups l WHERE l.source_id=s.id AND l.channel_key=s.channel_key) AS rank,
                (SELECT value FROM meta WHERE key='landing:' || s.id) AS landing
         """ + samples + """
@@ -337,11 +347,13 @@ def active_routes(db, channels=None, window=0, *, recent_checks=False):
     for row in rows:
         if row['profile'] not in DELIVERABLE_PROFILES:
             continue
-        route = _row_route(row)
+        route = line_route(row, allow_slow=True)
         if route is None:
             continue
         if route == 'dash-clearkey':
             dash_ids.append(row['id'])
+        if route == 'flv':
+            row['container'] = route
         candidates.append((row, route))
 
     # 只为 DASH 候选批量读取密钥，避免把密钥传给吞吐探测和重排任务。

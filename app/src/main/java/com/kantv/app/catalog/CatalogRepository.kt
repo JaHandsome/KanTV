@@ -589,6 +589,7 @@ private fun inferMimeType(url: String): String? {
         path.endsWith(".m3u8") -> "application/x-mpegURL"
         path.endsWith(".mpd") -> "application/dash+xml"
         path.endsWith(".ts") -> "video/mp2t"
+        path.endsWith(".flv") -> "video/x-flv"
         else -> null
     }
 }

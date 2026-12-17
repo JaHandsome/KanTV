@@ -40,6 +40,7 @@ def is_transport_reason(reason):
 
 
 THROUGHPUT_REALTIME_RATIO = 0.95
+FLV_REALTIME_RATIO = 1.35
 THROUGHPUT_CLEAN_RATIO = 0.35  # 复验预算按原门槛区分质量弱频道，独立于最快评分档。
 THROUGHPUT_FACTORS = (
     (0.15, 1.0),
@@ -53,10 +54,12 @@ THROUGHPUT_FACTORS = (
 THROUGHPUT_FAIL_RATIO = 2.0
 
 
-def throughput_factor(ratio):
-    """ratio -> score 折算因子（THROUGHPUT_FACTORS 分段映射，唯一叶子）。"""
+def throughput_factor(ratio, container=None):
+    """连续流按源端节奏推送，达标时无需预留分片下载余量。"""
     if ratio is None:
         return 1.0
+    if container == 'flv':
+        return THROUGHPUT_FACTORS[-1][1] if is_slow_ratio(ratio, container=container) else 1.0
     for ceiling, factor in THROUGHPUT_FACTORS:
         if ratio < ceiling:
             return factor
@@ -68,18 +71,20 @@ def effective_window_ratio(ratios):
     return statistics.median(ratios) if ratios else None
 
 
-def is_slow_ratio(ratio, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
+def is_slow_ratio(ratio, realtime_ratio=THROUGHPUT_REALTIME_RATIO, container=None):
+    if container == 'flv':
+        return ratio is not None and ratio > FLV_REALTIME_RATIO
     return ratio is not None and ratio >= min(float(realtime_ratio), THROUGHPUT_REALTIME_RATIO)
 
 
-def is_slow_window(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
-    return is_slow_ratio(effective_window_ratio(ratios), realtime_ratio)
+def is_slow_window(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO, container=None):
+    return is_slow_ratio(effective_window_ratio(ratios), realtime_ratio, container)
 
 
-def throughput_window_factor(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO):
+def throughput_window_factor(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO, container=None):
     ratio = effective_window_ratio(ratios)
     if ratio is None:
         return 1.0
-    if is_slow_ratio(ratio, realtime_ratio):
+    if is_slow_ratio(ratio, realtime_ratio, container):
         return THROUGHPUT_FACTORS[-1][1]
-    return throughput_factor(ratio)
+    return throughput_factor(ratio, container)

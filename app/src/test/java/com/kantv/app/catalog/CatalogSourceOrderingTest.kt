@@ -10,6 +10,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CatalogSourceOrderingTest {
+    @Test fun ordinaryFlvUsesOnlyThePathAndHubRouteOverridesSuffix() {
+        val json = """{"hub_schema":2,"channels":[{"channel_id":"one","routes":[
+            {"route":"flv","url":"https://example.invalid/a.m3u8"},
+            {"route":"hls-ts","url":"https://example.invalid/b.flv"}
+        ]}]}"""
+        val hub = (HubSubscriptionParser.parse(json) as HubParseOutcome.Parsed).subscription.channels.single()
+        val requests = buildCatalogPlaybackRequests(
+            ChannelEntity("one", 0, null, "one", null, null, ""),
+            listOf("one.FLV?x=a.ts#b.mpd", "two.flv#anchor", "three?x=.flv", "four.ts#x.flv", "five.mpd").map {
+                CatalogSource("https://example.invalid/$it", emptyMap(), official = false)
+            },
+            HubRouteSelector.plans(hub),
+        )
+        assertEquals(
+            listOf("video/x-flv", "application/x-mpegURL", "video/x-flv", "video/x-flv", null, "video/mp2t", "application/dash+xml"),
+            requests.map { it.mimeType },
+        )
+    }
+
     private fun request(uri: String, quality: Int = SourceQuality.NONE) = PlaybackRequest(
         channelId = "channel",
         uri = uri,

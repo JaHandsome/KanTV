@@ -3,7 +3,7 @@
 
 输出产物（已退役旧 TVBox 的 live.txt 与 tvbox_lives_snippet.json）：
 - live.m3u：#EXTM3U + x-tvg-url(EPG 模板) + tvg-logo(台标) + group-title，
-  TVB 翡翠/明珠经 epg_names 映射为 tvg-id（仅 profile='direct'，零 DRM 源）；
+  TVB 翡翠/明珠经 epg_names 映射为 tvg-id（仅首条 direct HLS，FLV 仅进 Media3）；
 - live.media3.json：全部可投递线路与元数据（Media3 契约 v2）。
 
 数据源从 JSON 文件换成 sqlite（lineups 为主，冷启动无 lineups 时回退直查 sources）。
@@ -133,7 +133,7 @@ class OutputBuilder(object):
 
         候选集取数唯一实现为共享叶子 `delivery.collect_deliverable_lines`
         （与 hub 同源：lineups 优先、sources 兜底、profile 过滤、
-        `media3_deliverable_route` 过滤、过滤后才截断 max_lines，见其 docstring）；
+        按实测媒体准入，HLS/DASH 不足 max_lines 才补一条 FLV）；
         本方法只做 PRD 附件 A line 投影与 (group_index, order, name) 频道排序。
         """
         if profiles is None:
@@ -160,7 +160,7 @@ class OutputBuilder(object):
                 'group': groups.get(key) or '卫视',
                 'epg_id': en,
                 'logo': logo_tpl.format(name=en) if logo_tpl else '',
-                'lines': [self._media3_line(r, i) for i, r in enumerate(lines[:max_lines])],
+                'lines': [self._media3_line(r, i) for i, r in enumerate(lines)],
             })
         out.sort(key=lambda x: (gidx.get(x['group'], 9), order.get(x['name'], 99), x['name']))
         return out

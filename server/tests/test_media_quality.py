@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from app import bitstream, schema
 from app.builder import OutputBuilder
 from app.db import iso_plus_hours, iso_plus_seconds, utcnow
+from app.delivery import landing_key, migration_waiting
 from app.discovery import RepoMinerProvider, SourceDiscovery
 from app.health import HealthMonitor
 from app.hub import Hub
@@ -28,7 +29,8 @@ from app.verifier import (
     probe, probe_m3u8,
 )
 from docker_private_sources_fixture import avc, make_ts_video, packet, rbsp, ue
-from offline_fixtures import HD_MEDIA, LICENSE, ServerCase, make_config, migrated_db, minimal_config
+from offline_fixtures import (FlvNet, HD_MEDIA, LICENSE, ServerCase, make_config,
+                              migrated_db, minimal_config)
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
 
@@ -91,6 +93,37 @@ def timed_ts(audio_pts, start=0, audio_type=15, frame=b'\xff\xf1', key_ms=0, hev
         nal = b'\x2a\x01' if hevc else b'\x65\x88'
         body += timed_pes(256, start + key_ms * 90, b'\0\0\0\1' + nal)
     return body + b''.join(timed_pes(257, pts, frame) for pts in audio_pts)
+
+
+def flv_tag(kind, ms, body):
+    ts = ms.to_bytes(4, 'big')
+    return (bytes([kind]) + len(body).to_bytes(3, 'big') + ts[1:] + ts[:1] + bytes(3)
+            + body + (11 + len(body)).to_bytes(4, 'big'))
+
+
+def flv_body(span=4000, size=400000, *, keyframe=True, config=True, width=1920, height=1080,
+             audio='AAC', video=7, start=(1 << 24) - 50):
+    # The DTS low 24 bits wrap. Neither metadata nor sequence headers count toward media time.
+    sps = avc(width, height)
+    avcc = b'\1\x42\0\x2a\xff\xe1' + len(sps).to_bytes(2, 'big') + sps
+    header = b'FLV\1\5\0\0\0\11' + bytes(4)
+    if config:
+        header += flv_tag(9, 0, bytes([16 + video]) + bytes(4) + avcc)
+    if audio in ('AAC', 'config'):
+        header += flv_tag(8, 0, b'\xaf\0\x12\x10')
+    header += flv_tag(18, 0, bytes(60000))
+
+    def frames(ms, key, payload):
+        nalu = (b'\x65' if key else b'\x41') + bytes(payload - 10)
+        tag = bytes([(16 if key else 32) + video, 1, 0, 0, 0]) + len(nalu).to_bytes(4, 'big') + nalu
+        data = flv_tag(9, ms, tag)
+        if audio and audio != 'config':
+            prefix = {'AAC': b'\xaf\1', 'MP3': b'\x2f\xff\xfb\x90\x00'}.get(audio, b'\x70')
+            data += flv_tag(8, ms, prefix.ljust(1000, b'\0'))
+        return data
+
+    return (header + frames(start, keyframe, size-1000) + frames(start+span, False, 9002)
+            + flv_tag(9, start+span+2000, bytes(50000))[:-20])
 
 
 class TestBitstream(unittest.TestCase):
@@ -856,37 +889,195 @@ class TestQuality(ServerCase):
                     self.check_dependency_failure(route, HTTPError(ROOT, code, 'missing', {}, None), retry=False)
         self.check_dependency_failure('aes', bytes(15), retry=False)
 
-    def test_flv_media_rate_is_measurable_but_never_delivered(self):
-        def tag(kind, ms, body):
-            ts = ms.to_bytes(4, 'big')
-            return (bytes([kind]) + len(body).to_bytes(3, 'big') + ts[1:] + ts[:1] + bytes(3)
-                    + body + (11 + len(body)).to_bytes(4, 'big'))
+    def test_flv_dts_rate_and_truncated_tail_require_sufficient_samples(self):
+        for span, expected in ((0, None), (1000, 80), (100, 800), (1999, 40)):
+            with self.subTest(span=span):
+                net = FlvNet(flv_body(span, 10000))
+                with patch('app.flv.time', net):
+                    result = probe(net, ROOT+'live.flv')
+                self.assertEqual(result['media_duration_ms'], span)
+                self.assertEqual(result.get('bitrate_kbps'), expected)
+                self.assertTrue(result['has_keyframe'])
+                self.assertNotIn('ratio', result)
+                self.assertEqual(classify_verdict(result, {})[2], 'incomplete_samples')
+        for code in (7, 12):
+            self.assertTrue(bitstream.inspect_flv(flv_body(video=code, config=False))['has_keyframe'])
+            self.assertFalse(bitstream.inspect_flv(flv_body(video=code, keyframe=False))['has_keyframe'])
+        for malformed in (flv_body(span=-1000), flv_body(span=0)):
+            self.assertFalse(bitstream.inspect_flv(malformed)['media_duration_ms'])
 
-        config = b'\1\x42\0\x2a\xff\xe1' + len(avc()).to_bytes(2, 'big') + avc()
-        header = (b'FLV\1\5\0\0\0\11' + bytes(4) + tag(9, 0, b'\x17' + bytes(4) + config)
-                  + tag(8, 0, b'\xaf\0') + tag(18, 0, bytes(60000)))
-        start = (1 << 24) - 50
-        net = FakeNet()
+    def test_flv_media_verdict_and_realtime_boundary(self):
+        for args, elapsed, expected in (
+                (dict(keyframe=False), 4, 'incomplete_samples'),
+                (dict(config=False), 4, 'unverified_resolution'),
+                (dict(width=1280, height=720), 4, 'below_min_resolution'),
+                (dict(width=1920, height=720), 4, 'below_min_resolution'),
+                (dict(audio=None), 4, 'no_audio'),
+                (dict(audio='config'), 4, 'incomplete_samples'),
+                (dict(video=12, config=False), 4, 'unsupported_codec'),
+                (dict(audio='unknown'), 4, 'unsupported_codec'),
+                (dict(size=224999), 4, 'low_bitrate'),
+                (dict(size=225000), 4, ''),
+                (dict(span=2000), 2.7, ''),
+                (dict(span=2000), 2.701, 'slow'),
+                (dict(audio='MP3'), 4, '')):
+            with self.subTest(args=args, elapsed=elapsed):
+                net = FlvNet(flv_body(**args), elapsed)
+                with patch('app.flv.time', net):
+                    result = probe(net, ROOT+'live.flv')
+                self.assertEqual(result.get('verdict_reason', ''), expected)
+                self.assertEqual(classify_verdict(result, {})[2], expected)
+                if expected:
+                    self.assertEqual(classify_verdict(result, {})[0], 'abnormal')
+                else:
+                    self.assertEqual(classify_verdict(result, {})[0], 'ok')
+
+    def test_flv_verification_throughput_recovery_status_and_redacted_audit(self):
         url = ROOT+'live.flv'
         row = self.source(url)
-        for span, expected in ((0, None), (1000, 80), (100, 800)):
-            with self.subTest(span=span):
-                net.data['live.flv'] = (header + tag(9, start, b'\x17\1' + bytes(8998))
-                                        + tag(8, start, b'\xaf\1' + bytes(998))
-                                        + tag(9, start+span, b'\x27\1' + bytes(9000))
-                                        + tag(8, start+span, b'\xaf\1' + bytes(998))
-                                        + tag(9, start+2000, bytes(50000))[:-20])
-                result = probe(net, url)
-                self.assertEqual(result.get('bitrate_kbps'), expected)
-                if span != 100:
-                    self.assertEqual(classify_verdict(result, {})[2], 'low_bitrate')
-        self.assertEqual(self.verifier.record(row, result, 1), 'ok')
-        self.assertEqual(self.db.query_one('SELECT bitrate_kbps FROM sources')['bitrate_kbps'], 800)
+        net = self.health.net = FlvNet(flv_body())
+        with patch('app.flv.time', net):
+            result = probe(net, url)
+            self.assertEqual(self.verifier.record(row, result, 1), 'ok')
+            self.assertEqual(self.health.probe_throughput(row), (1, 1., 4000, 4000, ''))
+            self.assertEqual(row['sampled_landing'], landing_key('edge.example.org'))
+        self.assertEqual(net.calls, [(url, 4 << 20, 8, 8, 5)] * 2)
+        saved = self.db.query_one('SELECT * FROM sources')
+        self.assertEqual((saved['bitrate_kbps'], saved['ttfb_ms'], saved['has_audio']), (800, 250, 1))
+        self.assertEqual(saved['score'], saved['base_score'])
+        self.assertEqual(self.db.get_meta('landing:' + str(row['id'])), row['sampled_landing'])
+        self.health.rebuild_lineups()
+        self.assertEqual(self.verifier._clean_line_counts(['CCTV1']), {'CCTV1': 1})
+        self.assertEqual(self.verifier._line_counts(), {'CCTV1': 1})
         builder = OutputBuilder(self.cfg, self.db)
-        items = builder._collect_items()
-        self.assertNotIn(url, builder.render_m3u(items))
+        self.assertNotIn(url, builder.render_m3u(builder._collect_items()))
+        self.assertEqual(builder._collect_media3_items()[0]['lines'][0]['url'], url)
+        hub = Hub(self.cfg, self.db)
+        self.assertEqual(hub.build_subscription('flv')['channels'][0]['routes'][0]['url'], url)
+        self.assertEqual(hub.build_subscription('hls-ts')['channels'][0]['coverage'], 'unsupported_for_client')
+        rows = audit.from_db(self.cfg.db_path)
+        self.assertEqual(rows, [('CCTV1', 'flv', url)])
+        with patch('app.flv.time', net):
+            report = audit.audit(rows, net)
+        self.assertEqual(report['qualified'], 1)
+        entry = report['channels'][0]['routes'][0]
+        self.assertEqual((entry['ratio'], entry['stream_read_ms'], entry['audio_codec']), (1., 4000, 'AAC'))
+        self.assertNotIn('://', json.dumps(report) + audit.markdown(report))
+        self.assertEqual(StatusProvider(self.cfg, self.db)._coverage()['qualified'], 1)
+
+        def run_round(body, elapsed=4, eof=False):
+            stream = self.health.net = FlvNet(body, elapsed, eof)
+            with patch('app.flv.time', stream):
+                stats = self.health._run_throughput_round(2)
+            self.health.rebuild_lineups()
+            return stats
+
+        self.assertEqual(run_round(flv_body())['ok'], 1)
+        checks = self.db.query('SELECT * FROM throughput_checks ORDER BY id')
+        self.assertEqual([(r['ratio'], r['seg_duration_ms'], r['download_ms'], r['ok']) for r in checks],
+                         [(1, 4000, 4000, 1)] * 2)
+        self.assertEqual(run_round(flv_body(), eof=True)['fail'], 1)
+        self.assertTrue(builder._collect_media3_items())
+        self.assertEqual(run_round(TimeoutError())['fail'], 1)
         self.assertFalse(builder._collect_media3_items())
-        self.assertFalse(Hub(self.cfg, self.db).build_subscription('flv')['channels'][0].get('routes'))
+        self.assertFalse(self.db.query('SELECT * FROM lineups'))
+        self.assertEqual(StatusProvider(self.cfg, self.db)._coverage()['slow_routes'], 1)
+        failed = self.db.query_one('SELECT * FROM sources')
+        self.assertEqual(failed['quality_tier'], 'slow')
+        self.assertLess(failed['score'], saved['score'] / 10)
+        self.assertEqual(run_round(flv_body())['ok'], 1)
+        self.assertFalse(builder._collect_media3_items())
+        self.assertEqual(run_round(flv_body())['ok'], 1)
+        self.assertTrue(builder._collect_media3_items())
+        self.assertEqual(run_round(flv_body(3000), 4.05)['ok'], 1)
+        self.assertTrue(builder._collect_media3_items())
+        for _ in range(2):
+            self.assertEqual(run_round(flv_body(3000), 4.051)['ok'], 1)
+        self.assertFalse(builder._collect_media3_items())
+        self.assertEqual(self.db.query_one('SELECT quality_tier FROM sources')['quality_tier'], 'slow')
+
+    def test_flv_cached_burst_and_silence_are_not_realtime(self):
+        url = ROOT+'live.flv'
+        for idle, expected in ((0, 1), (.1, 1), (4.95, 0)):
+            net = self.health.net = FlvNet(flv_body(5000), elapsed=5, idle=idle)
+            with self.subTest(idle=idle), patch('app.flv.time', net):
+                result = probe(net, url)
+                check = self.health.probe_throughput(dict(container='flv', url=url))
+                self.assertEqual(check[0], expected)
+                if expected:
+                    self.assertEqual(result['ratio'], 1)
+                    self.assertEqual(check[1:4], (1, 5000, 5000))
+                else:
+                    self.assertEqual(result['verdict_reason'], 'incomplete_samples')
+                    self.assertEqual(check, (0, None, None, 5000, 'incomplete_samples'))
+        # Cut through the final (incomplete) tag, after both complete media timestamps.
+        body = flv_body(size=(4 << 20) - 90000)
+        self.assertGreater(len(body), 4 << 20)
+        net = self.health.net = FlvNet(body, elapsed=1)
+        with patch('app.flv.time', net):
+            self.assertEqual(self.health.probe_throughput(dict(container='flv', url=url)),
+                             (1, .25, 4000, 1000, ''))
+
+    def test_all_slow_hls_leave_one_flv_and_release_migration(self):
+        primary = [self.activate(ROOT+str(i), ratio=.2) for i in range(3)]
+        self.db.execute('UPDATE throughput_checks SET ratio=.95')
+        self.source(ROOT+'pending')
+        self.db.execute("UPDATE sources SET status='active',av='video',quality_tier='pending' "
+                        "WHERE status='candidate'")
+        self.health.rebuild_lineups()
+        self.assertTrue(migration_waiting(self.db, ['CCTV1']))
+        for i in range(2):
+            self.activate(ROOT+str(i)+'.flv', container='flv', has_keyframe=True, ratio=1)
+        self.assertFalse(migration_waiting(self.db, ['CCTV1']))
+        hub = Hub(self.cfg, self.db)
+
+        def check(expected):
+            self.health.rebuild_lineups()
+            types = [r['container'] for r in self.db.query(
+                'SELECT container FROM sources s JOIN lineups l ON l.source_id=s.id ORDER BY rank')]
+            self.assertEqual(types, expected)
+            routes = hub.build_subscription('hls-ts,flv')['channels'][0]['routes']
+            self.assertEqual([r['container'] for r in routes], expected)
+            self.assertEqual(len(hub.build_subscription('hls-ts')['channels'][0]['routes']),
+                             expected.count('hls'))
+            self.assertEqual(StatusProvider(self.cfg, self.db)._coverage()['channels'][0]['lines'],
+                             len(expected))
+
+        check(['flv'])
+        self.assertEqual(self.verifier._line_counts(), {'CCTV1': 1})
+        self.assertEqual(self.verifier._clean_line_counts(['CCTV1']), {'CCTV1': 1})
+        for i, row in enumerate(primary, 1):
+            self.db.execute('UPDATE throughput_checks SET ratio=.94 WHERE source_id=?', (row['id'],))
+            self.health.apply_throughput_scores()
+            check(['hls'] * i + (['flv'] if i < 3 else []))
+
+    def test_flv_feedback_and_two_transient_rechecks_do_not_remove_last_verified_line(self):
+        row = self.activate(ROOT+'live.flv', container='flv', has_keyframe=True, ratio=1)
+        self.health.rebuild_lineups()
+        hub = Hub(self.cfg, self.db)
+        status = StatusProvider(self.cfg, self.db)
+        event = dict(channel_id='CCTV1', url_key=row['url_key'], outcome='fail', route='flv')
+        retry = "reverify_after:" + str(row['id'])
+        before = hub.build_subscription('flv')['channels']
+        self.assertTrue(before[0]['routes'])
+        self.assertEqual(self.verifier._active_reverify(), [])
+        hub.record_feedback({'results': [event]})
+        self.assertEqual(status._pending_reverify_count(), 1)
+        self.assertEqual(hub.feedback_summary()['totals']['conflicts'], 1)
+        for _ in range(2):
+            queued, = self.verifier._active_reverify()
+            self.assertEqual(queued['media_verified_at'], row['media_verified_at'])
+            self.verifier.record(queued, dict(alive=False, why='TimeoutError'), 1)
+            self.assertGreater(self.verifier.next_reverify_retry_delay(), 0)
+            hub.record_feedback({'results': [event]})
+            self.assertEqual(self.verifier._active_reverify(), [])
+            self.health.rebuild_lineups()
+            self.assertEqual(hub.build_subscription('flv')['channels'], before)
+            self.db.set_meta(retry, iso_plus_seconds(-1))
+        self.verifier.record(row, dict(alive=False, why='TimeoutError'), 1)
+        self.assertIsNone(self.db.get_meta(retry))
+        self.assertEqual(status._pending_reverify_count(), 0)
+        self.assertFalse(hub.build_subscription('flv')['channels'][0]['routes'])
 
     def test_empty_channel_keys_do_not_count_or_participate_in_rebuild(self):
         row = self.activate()
@@ -1374,7 +1565,7 @@ class TestQuality(ServerCase):
         channel, = hub.build_subscription(caps='hls-ts')['channels']
         self.assertEqual((channel['coverage'], channel['routes']), ('missing', []))
 
-    def test_lineups_diversify_and_reject_flv_and_slow(self):
+    def test_lineups_diversify_before_flv_and_keep_it_in_throughput_rotation(self):
         rows = [self.activate(ROOT+str(i), host=host, bitrate_kbps=6000-i*100)
                 for i, host in enumerate(['edge', 'edge', 'edge', 'next', 'last', 'slow', 'flv'])]
         self.db.execute("UPDATE sources SET container='flv',score=990 WHERE id=?", (rows[-1]['id'],))
@@ -1384,8 +1575,9 @@ class TestQuality(ServerCase):
         ids = [r['source_id'] for r in self.db.query('SELECT * FROM lineups ORDER BY rank')]
         self.assertEqual(ids, [rows[i]['id'] for i in (0, 3, 4)])
         self.assertEqual(self.verifier._line_counts(), {'CCTV1': 5})
+        self.assertEqual(StatusProvider(self.cfg, self.db)._coverage()['channels'][0]['lines'], 5)
         self.assertEqual(self.verifier._clean_line_counts(['CCTV1']), {'CCTV1': 3})
-        self.assertNotIn(rows[-1]['id'], [r['id'] for r in self.health._throughput_targets()])
+        self.assertIn(rows[-1]['id'], [r['id'] for r in self.health._throughput_targets()])
 
     def test_hub_and_static_routes_keep_diverse_rank_even_at_score_floor(self):
         for i, landing in enumerate(('a.cdn.example.com.cn:8000', 'B.example.com.cn.:8443',
@@ -1532,7 +1724,7 @@ class TestQuality(ServerCase):
         self.assertEqual(cov['repositories'][0]['qualified'], 2)
         html = provider.render_html()
         self.assertNotIn(ROOT, html)
-        self.assertIn('<th>中位下载比</th>', html)
+        self.assertIn('<th>中位下载比 / FLV 推进比</th>', html)
 
     def test_ipv4_only(self):
         url = 'http://[2001:db8::1]/live'

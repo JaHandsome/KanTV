@@ -54,6 +54,7 @@ class PlaybackCoordinator(
     /** Increments on every candidate start, reopen, resume, and session teardown. */
     private var sourceGeneration = 0L
     private var sourceStartedAtMs = 0L
+    private var receivedMediaProgress = false
     /** One early switch per candidate: the threshold is a level, the switch happens once. */
     private var unstableCandidateHandled = false
 
@@ -408,11 +409,22 @@ class PlaybackCoordinator(
                     is PlaybackTechnicalUpdate.StreamDeliverySelected -> openingStage
                     is PlaybackTechnicalUpdate.RuntimeGeneration -> if (update.reopened) {
                         trackSnapshot = null
+                        if (!renderedFirstFrame) {
+                            receivedMediaProgress = false
+                            sourceStartedAtMs = elapsedRealtimeMs()
+                            scheduleFirstFrameFallback()
+                        }
                         OpeningStage.TRYING_ALTERNATIVE
                     } else {
                         openingStage
                     }
-                    PlaybackTechnicalUpdate.PreparingPlayback -> OpeningStage.PREPARING
+                    PlaybackTechnicalUpdate.PreparingPlayback -> {
+                        if (!renderedFirstFrame && !receivedMediaProgress) {
+                            receivedMediaProgress = true
+                            if (hasBackupSource) scheduleFirstFrameFallback()
+                        }
+                        OpeningStage.PREPARING
+                    }
                     is PlaybackTechnicalUpdate.TracksDetected -> {
                         trackSnapshot = PlaybackTrackSnapshot(event.sessionId, activeChannelId ?: return, update.tracks)
                         onTracksChanged()
@@ -437,7 +449,7 @@ class PlaybackCoordinator(
         stablePlaybackGeneration++
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
-        if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW &&
+        if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW && activeRequest()?.isFlv() != true &&
             (!awaitingLiveRecoveryFrame || !hasBackupSource) && reserveRecoveryAttempt()
         ) {
             // A second window miss before a recovered picture is evidence to try the backup.
@@ -485,6 +497,7 @@ class PlaybackCoordinator(
 
     private fun beginSourceHealth() {
         awaitingLiveRecoveryFrame = false
+        receivedMediaProgress = false
         sourceStartedAtMs = elapsedRealtimeMs()
         healthPolicy.beginSource(activeSessionId, sourceGeneration, sourceStartedAtMs)
         unstableCandidateHandled = false
@@ -624,7 +637,11 @@ class PlaybackCoordinator(
         if (renderedFirstFrame || paused || terminalFailure || pendingRecoveryOnResume || cooldownDueMs != null) return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
-        val timeoutMs = if (hasBackupSource) FIRST_FRAME_WITH_BACKUP_MS else LAST_SOURCE_FIRST_FRAME_MS
+        val timeoutMs = when {
+            !hasBackupSource -> LAST_SOURCE_FIRST_FRAME_MS
+            receivedMediaProgress -> FIRST_FRAME_WITH_PROGRESS_MS
+            else -> FIRST_FRAME_WITH_BACKUP_MS
+        }
         val deadlineMs = sourceStartedAtMs + timeoutMs
         // While awaiting the first frame this is the only active watchdog.
         scheduler.cancelAll()
@@ -714,6 +731,7 @@ class PlaybackCoordinator(
         // 抖动把用户甩到另一条线的时间点上。
         const val STALL_BEFORE_SOURCE_SWITCH_MS = 25_000L
         const val FIRST_FRAME_WITH_BACKUP_MS = 5_500L
+        const val FIRST_FRAME_WITH_PROGRESS_MS = 13_000L
         const val LAST_SOURCE_FIRST_FRAME_MS = 15_000L
         const val FRAME_PROGRESS_TIMEOUT_MS = 6_000L
         /** 画面持续不推进到这个时长才动手自愈；更短的静止可能只是字幕版/静止图。 */

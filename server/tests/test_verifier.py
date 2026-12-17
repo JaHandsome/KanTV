@@ -34,7 +34,7 @@ from app.verifier import (
     parse_ext_x_key, probe, probe_m3u8, sniff_segment, ts_judge,
 )
 from docker_private_sources_fixture import avc, make_ts_video, packet
-from offline_fixtures import FakeNet, HD_MEDIA, LICENSE, ProbeNet, ServerCase, insert_source
+from offline_fixtures import FakeNet, FlvNet, HD_MEDIA, LICENSE, ProbeNet, ServerCase, insert_source
 
 
 class RecordingFakeNet(FakeNet):
@@ -291,17 +291,36 @@ class TestProbeM3u8NestedMaster(unittest.TestCase):
 
 class TestProbeFlv(unittest.TestCase):
     def test_flv_video(self):
-        r = probe(FakeNet({'http://x/live.flv': (200, make_flv_video(), 'video/x-flv')}),
-                  'http://x/live.flv', None)
+        r = probe(FlvNet(make_flv_video()), 'http://x/live.flv', None)
         self.assertEqual(r['type'], 'FLV')
         self.assertTrue(r['alive'])
         self.assertEqual(r['av'], 'video')
+        self.assertEqual(r['verdict_reason'], 'no_audio')
+        self.assertFalse(r['has_keyframe'])
 
     def test_flv_not_flv(self):
-        r = probe(FakeNet({'http://x/bad.flv': (200, b'NOTFLV' + b'x' * 200, '')}),
-                  'http://x/bad.flv', None)
+        r = probe(FlvNet(b'NOTFLV' + b'x' * 200), 'http://x/bad.flv', None)
         self.assertFalse(r['alive'])
         self.assertIn('非FLV', r['why'])
+
+    def test_flv_uses_media_slot_and_remaining_round_budget(self):
+        net = FlvNet(TimeoutError())
+        gate = threading.BoundedSemaphore(1)
+        wrapped = verifier_module._RoundNet(net, 3, 8, gate)
+        with patch('app.flv.time', net), patch('app.verifier.time', net):
+            self.assertEqual(probe(wrapped, 'http://x/live.flv')['why'], 'TimeoutError')
+            self.assertEqual(net.calls, [('http://x/live.flv', 4 << 20, 8, 3, 5)])
+            self.assertTrue(gate.acquire(False))
+            net.now = 3
+            with self.assertRaises(verifier_module._RoundExpired):
+                probe(wrapped, 'http://x/live.flv')
+            self.assertEqual(len(net.calls), 1)
+
+    def test_flv_http_status_retained_for_backoff(self):
+        url = 'http://x/live.flv'
+        result = probe(FlvNet(HTTPError(url, 403, 'denied', {}, None)), url)
+        self.assertFalse(result['alive'])
+        self.assertEqual(result['code'], 403)
 
 
 # =====================================================================================

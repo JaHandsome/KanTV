@@ -20,7 +20,6 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -32,6 +31,7 @@ import androidx.media3.exoplayer.drm.DrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsDataSourceFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -62,19 +62,9 @@ class Media3PlaybackEngine(
     private val firstFrameSessionGate = RenderedFirstFrameSessionGate()
     private val loadErrorPolicy = StartupLoadErrorPolicy()
 
-    /**
-     * 每个请求的 HTTP 工厂（含 Referer/UA 等请求头）。用委托工厂让 player 自己的
-     * MediaSourceFactory 也能拿到逐请求的头，从而在 DRM 场景仍走 setMediaItem（provider 生效）。
-     */
     private val httpFactoryCache = RequestHttpFactoryCache()
-    @Volatile private var requestHttpFactory: DataSource.Factory = httpFactoryCache.forHeaders(emptyMap())
-
-    private val delegatingHttpFactory = DataSource.Factory {
-        requestHttpFactory.createDataSource()
-    }
-
-    private val hubDataSourceFactory: DataSource.Factory =
-        DefaultDataSource.Factory(appContext, delegatingHttpFactory)
+    private val rangeWorker = HlsRangeWorker()
+    private var httpSession: PlaybackHttpSession? = null
 
     /**
      * 玩家自己的 MediaSourceFactory，掛了 DrmSessionManagerProvider。
@@ -87,7 +77,7 @@ class Media3PlaybackEngine(
     @Volatile private var activeDrmSessionManager: DrmSessionManager? = null
 
     private val hubMediaSourceFactory: DefaultMediaSourceFactory =
-        DefaultMediaSourceFactory(hubDataSourceFactory)
+        DefaultMediaSourceFactory(appContext)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
             .setDrmSessionManagerProvider { activeDrmSessionManager ?: DrmSessionManager.DRM_UNSUPPORTED }
 
@@ -173,6 +163,7 @@ class Media3PlaybackEngine(
                 renderTimeMs: Long,
             ) {
                 val sessionId = firstFrameSessionId(eventTime) ?: return
+                if (httpSession?.firstFrame(renderTimeMs) != true) return
                 loadErrorPolicy.renderedFirstFrame = true
                 debugLog("first_frame session=$sessionId")
                 listener(PlaybackEvent.FirstFrame(sessionId))
@@ -184,7 +175,10 @@ class Media3PlaybackEngine(
                 mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
             ) {
                 val sessionId = sessionIdFor(eventTime) ?: return
-                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0) {
+                val attempt = httpSession ?: return
+                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0 &&
+                    loadEventInfo.elapsedRealtimeMs - loadEventInfo.loadDurationMs >= attempt.startedAtMs
+                ) {
                     listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.PreparingPlayback))
                 }
             }
@@ -211,6 +205,7 @@ class Media3PlaybackEngine(
                 initializationDurationMs: Long,
             ) {
                 val sessionId = sessionIdFor(eventTime) ?: return
+                if (initializedTimestampMs < (httpSession?.startedAtMs ?: return)) return
                 debugLog("video_decoder session=$sessionId name=$decoderName")
                 listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.PreparingPlayback))
             }
@@ -273,12 +268,12 @@ class Media3PlaybackEngine(
                 if (
                     sessionId == activeSessionId &&
                     !forceHlsForActiveSession &&
-                    activeRequest?.let { it.mimeType == null && !it.isHls() } == true &&
+                    activeRequest?.let { it.mimeType == null && !it.isFlv() && !it.isHls() } == true &&
                     error.hasCause<UnrecognizedInputFormatException>()
                 ) {
                     forceHlsForActiveSession = true
                     debugLog("retry_original_hls session=$sessionId")
-                    activeRequest?.let(::open)
+                    activeRequest?.let { open(it, reopened = true) }
                     return
                 }
                 listener(PlaybackEvent.Error(sessionId, classify(error), error.errorCode))
@@ -318,11 +313,13 @@ class Media3PlaybackEngine(
 
     override fun reopen(sessionId: Long) {
         if (sessionId != activeSessionId) return
-        activeRequest?.let(::open)
+        activeRequest?.let { open(it, reopened = true) }
     }
 
     override fun recoverToLive(sessionId: Long) {
-        if (sessionId != activeSessionId) return
+        if (sessionId != activeSessionId || activeRequest?.isFlv() == true) return
+        httpSession?.reset()
+        progress = MediaProgressSignals()
         loadErrorPolicy.renderedFirstFrame = false
         player.seekToDefaultPosition()
         player.prepare()
@@ -373,7 +370,7 @@ class Media3PlaybackEngine(
 
     override fun stop() {
         stopForSelectionChange()
-        clearHttpFactories()
+        httpFactoryCache.clear()
         player.stop()
         player.clearMediaItems()
     }
@@ -382,6 +379,8 @@ class Media3PlaybackEngine(
         playbackRequested = false
         firstFrameSessionGate.end()
         openGeneration++
+        httpSession?.close()
+        httpSession = null
         activeRequest = null
         activeSessionId = 0L
         forceHlsForActiveSession = false
@@ -393,19 +392,20 @@ class Media3PlaybackEngine(
 
     override fun release() {
         openGeneration++
-        clearHttpFactories()
+        firstFrameSessionGate.end()
+        httpSession?.close()
+        httpSession = null
+        rangeWorker.release()
+        httpFactoryCache.clear()
         activeRequest = null
         activeDrmSessionManager = null
         playerView.player = null
         player.release()
     }
 
-    private fun clearHttpFactories() {
-        httpFactoryCache.clear()
-        requestHttpFactory = httpFactoryCache.forHeaders(emptyMap())
-    }
-
-    private fun open(request: PlaybackRequest) {
+    private fun open(request: PlaybackRequest, reopened: Boolean = false) {
+        httpSession?.close()
+        httpSession = null
         // Every explicit open (including a format retry) owns exactly one original MediaItem.
         val observedGeneration = ++openGeneration
         val observedSessionId = activeSessionId
@@ -416,9 +416,13 @@ class Media3PlaybackEngine(
             observedSessionId,
             PlaybackTechnicalUpdate.StreamDeliverySelected(StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT),
         ))
-        listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration)))
-        val httpFactory = httpFactoryCache.forHeaders(request.requestHeaders)
-        requestHttpFactory = httpFactory
+        listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration, reopened)))
+        val session = PlaybackHttpSession(
+            request.requestHeaders, rangeWorker,
+            { headers, timeouts -> httpFactoryCache.forHeaders(headers, timeouts).createDataSource() },
+        )
+        httpSession = session
+        val httpFactory = session.factory()
         val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaItem = MediaItem.Builder()
             // The external session remains stable while the coordinator tries another candidate.
@@ -428,7 +432,7 @@ class Media3PlaybackEngine(
             .setUri(request.uri)
             .apply { request.mimeType?.let(::setMimeType) }
             .build()
-        val useHls = forceHlsForActiveSession || request.isHls()
+        val useHls = !request.isFlv() && (forceHlsForActiveSession || request.isHls())
         debugLog(
             "prepare session=$activeSessionId " +
                 "useHls=$useHls mime=${request.mimeType ?: "none"} drm=${request.drm != null}",
@@ -446,13 +450,18 @@ class Media3PlaybackEngine(
                 return
             }
             // 不先 stop():setMediaItem 替换媒体项时渲染器链保持热备,同编码流可复用解码器。
+            hubMediaSourceFactory.setDataSourceFactory(dataSourceFactory)
             player.setMediaItem(mediaItem, true)
         } else {
             activeDrmSessionManager = null
             val mediaSource = if (useHls) {
                 // A live segment can start mid-GOP without the reference pictures for non-IDR slices.
                 val tsFlags = DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-                HlsMediaSource.Factory(dataSourceFactory)
+                val hlsFactory = HlsDataSourceFactory { type ->
+                    DefaultDataSource(appContext, session.factory(type).createDataSource())
+                }
+                HlsMediaSource.Factory(hlsFactory)
+                    .setPlaylistParserFactory(RegisteringHlsParserFactory(session.segments))
                     .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
                     .createMediaSource(mediaItem)
@@ -683,22 +692,29 @@ internal class StartupLoadErrorPolicy : DefaultLoadErrorHandlingPolicy(DEFAULT_M
         if (failFast) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
 }
 
-/** Main-thread only. A different request header set requires a different factory. */
+/** Loader threads share immutable factories, never mutable request properties. */
 @OptIn(UnstableApi::class)
 internal class RequestHttpFactoryCache {
-    private val factories = LinkedHashMap<Map<String, String>, DefaultHttpDataSource.Factory>(8, 0.75f, true)
+    private data class Key(val headers: Map<String, String>, val timeouts: HttpTimeouts)
 
-    fun forHeaders(headers: Map<String, String>): DefaultHttpDataSource.Factory {
-        factories[headers]?.let { return it }
+    private val factories = LinkedHashMap<Key, DefaultHttpDataSource.Factory>(8, 0.75f, true)
+
+    @Synchronized
+    fun forHeaders(
+        headers: Map<String, String>,
+        timeouts: HttpTimeouts = HttpTimeouts.STARTUP,
+    ): DefaultHttpDataSource.Factory {
+        val key = Key(headers.toMap(), timeouts)
+        factories[key]?.let { return it }
         if (factories.size >= 8) factories.remove(factories.keys.first())
-        val key = headers.toMap()
         return DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(3_500)
-            .setReadTimeoutMs(5_000)
+            .setConnectTimeoutMs(timeouts.connectMs)
+            .setReadTimeoutMs(timeouts.readMs)
             .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(key)
+            .setDefaultRequestProperties(key.headers)
             .also { factories[key] = it }
     }
 
+    @Synchronized
     fun clear() = factories.clear()
 }

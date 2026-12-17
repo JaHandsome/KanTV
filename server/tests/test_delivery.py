@@ -32,7 +32,7 @@ from app.hub import Hub
 from app.parser import Entry
 from app.schema import SCHEMA_VERSION
 from app.verifier import Verifier
-from offline_fixtures import ConfigCase, HD_MEDIA, LICENSE, OutputCase, migrated_db
+from offline_fixtures import ConfigCase, HD_MEDIA, LICENSE, OutputCase, QUALIFIED_FLV, migrated_db
 
 
 class TestDeliveryIsolation(OutputCase):
@@ -188,7 +188,7 @@ class TestSharedDeliveryRoute(unittest.TestCase):
     """共享路由叶子：`route_of` 路由映射 + 主力 media3 可投递子集判据。"""
 
     def test_route_projection(self):
-        # FLV is recognized by the Hub but excluded from Media3 delivery.
+        # FLV shares the route mapping, with codec checks applied to actual rows.
         for args, route in (
             (('hls', '', ''), 'hls-ts'), (('ts', '', ''), 'hls-ts'), (('m3u8', '', ''), 'hls-ts'),
             ((None, '', '', 'http://x/a.m3u8'), 'hls-ts'),
@@ -197,9 +197,8 @@ class TestSharedDeliveryRoute(unittest.TestCase):
         ):
             with self.subTest(args=args):
                 self.assertEqual(route_of(*args), route)
-                expected = None if route == 'flv' else route
-                self.assertEqual(media3_deliverable_route(*args), expected)
-        self.assertEqual(set(MEDIA3_DELIVERABLE_ROUTES), {'hls-ts', 'hls-aes128', 'dash-clearkey'})
+                self.assertEqual(media3_deliverable_route(*args), route)
+        self.assertEqual(set(MEDIA3_DELIVERABLE_ROUTES), {'hls-ts', 'hls-aes128', 'dash-clearkey', 'flv'})
 
     def test_unsupported_encryption_and_drm_fail_closed(self):
         for args in (
@@ -314,6 +313,53 @@ class TestCollectDeliverableLinesSharedLeaf(OutputCase):
         rows = list(active_routes(self.db))
         self.assertEqual([r['url'] for r in rows], ['http://x/3.mpd'])
         self.assertNotIn('drm_key', rows[0])
+
+    def test_flv_gate_applies_to_snapshot_fallback_and_active_routes(self):
+        url = 'https://x/live.flv'
+        sid = self._add(url, 'CCTV1', **QUALIFIED_FLV)
+        for ranked in (False, True):
+            if ranked:
+                self._lineup('CCTV1', sid, 0)
+            for field, value in (('video_codec', None), ('video_codec', 'H.265'),
+                                 ('video_codec', 'unknown'), ('audio_codec', 'AC3'),
+                                 ('audio_codec', None), ('audio_codec', 'unknown'),
+                                 ('has_audio', 0), ('has_audio', None), ('height', 720),
+                                 ('bitrate_kbps', 449), ('media_verified_at', None),
+                                 ('media_verified_at', ' '), ('quality_tier', 'unverified'),
+                                 ('encryption', 'sample-aes'), ('drm', 'widevine')):
+                with self.subTest(ranked=ranked, field=field, value=value):
+                    sql = f'UPDATE sources SET {field}=? WHERE id=?'
+                    self.db.execute(sql, (value, sid))
+                    self.assertEqual(collect_deliverable_lines(self.db, ['CCTV1'], 3), {})
+                    self.assertEqual(list(active_routes(self.db)), [])
+                    self.db.execute(sql, (QUALIFIED_FLV.get(field, ''), sid))
+            for codec in ('AAC', 'MP3'):
+                self.db.execute('UPDATE sources SET audio_codec=?,container=NULL', (codec,))
+                line, = collect_deliverable_lines(self.db, ['CCTV1'], 3)['CCTV1']
+                self.assertEqual((line['url'], line['audio_codec']), (url, codec))
+                self.assertEqual(next(active_routes(self.db))['container'], 'flv')
+
+    def test_primary_routes_displace_flv_even_in_stale_snapshot(self):
+        primary = ['http://x/a.m3u8', 'http://x/b.mpd', 'http://x/c.m3u8']
+        backup = 'http://z/top.flv'
+        flv = self._add(backup, 'CCTV1', score=999, **QUALIFIED_FLV)
+        self._add('http://y/second.flv', 'CCTV1', score=950, **QUALIFIED_FLV)
+        first = self._add(primary[0], 'CCTV1', score=5)
+        dash = self._add(primary[1], 'CCTV1', score=4, profile='media3-json', container='dash',
+                         drm='clearkey', encryption='cenc', drm_key=LICENSE)
+
+        def urls(n):
+            return [r['url'] for r in collect_deliverable_lines(self.db, ['CCTV1'], n).get('CCTV1', [])]
+
+        for n in range(5):
+            self.assertEqual(urls(n), (primary[:2] + [backup])[:n])
+        self._lineup('CCTV1', flv, 0)
+        self._lineup('CCTV1', first, 1)
+        self._lineup('CCTV1', dash, 2)
+        self.assertEqual(urls(3), primary[:2] + [backup])
+        self._add(primary[2], 'CCTV1', score=1)
+        self.assertEqual(urls(3), primary)
+        self.assertEqual(urls(4), primary + [backup])
 
     def test_recent_latency_ignores_outage_and_pre_verification_samples(self):
         sid = self._add('http://x/live.m3u8', 'CCTV1')

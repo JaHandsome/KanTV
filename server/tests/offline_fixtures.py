@@ -60,6 +60,33 @@ def make_config():
 # A measured success for tests isolating DRM, transaction or retry semantics.
 HD_MEDIA = dict(width=1920, height=1080, bitrate_kbps=3200, has_audio=True, has_video=True,
                 video_codec='H.264', audio_codec='AAC', fps=25, ratio=0.2)
+QUALIFIED_FLV = dict(container='flv', video_codec='H.264', audio_codec='AAC', has_audio=1,
+                     quality_tier='qualified', media_verified_at='2026-01-01T00:00:00Z',
+                     width=1920, height=1080, quality_label='1080p', bitrate_kbps=800)
+
+
+class FlvNet:
+    """Bounded response and a synthetic monotonic clock, independent of the scheduler."""
+    ua = 'offline'
+
+    def __init__(self, body, elapsed=4, eof=False, idle=0):
+        self.body, self.elapsed, self.eof = body, elapsed, eof
+        self.idle = idle
+        self.now = 0.0
+        self.calls = []
+
+    def monotonic(self):
+        return self.now
+
+    def fetch_ex(self, url, *, ua, limit, timeout, budget_s, timing, stream_window_s):
+        self.calls.append((url, limit, timeout, budget_s, stream_window_s))
+        if isinstance(self.body, Exception):
+            raise self.body
+        self.now += .25
+        timing.update(first_byte=self.now, eof=self.eof)
+        self.now += self.elapsed
+        timing['last_byte'] = self.now - self.idle
+        return 200, self.body[:limit], 'video/x-flv', 'https://edge.example.org/result'
 
 
 def make_root(**settings):

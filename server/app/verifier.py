@@ -13,8 +13,10 @@ from urllib.parse import urljoin, urlparse, urlsplit
 
 from app import bitstream, urlkey
 from app.bitstream import parse_ts, quality_label_for
+from app.flv import FLV_MAX_BYTES, FLV_MIN_BITRATE_KBPS, sample_flv, supported_codecs, verified_hd
 from app.manifests import best_variant, dash_track, parse_media_playlist
-from app.delivery import active_routes, channel_scope, landing_key, parse_clearkey, pending_channels
+from app.delivery import (REVERIFY_AFTER_META_PREFIX, active_routes, available_lines, channel_scope,
+                          landing_key, parse_clearkey, pending_channels, select_lines)
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, query_in_batches, utcnow
@@ -40,7 +42,6 @@ RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
 DEFAULT_REVERIFY_CONFIRM_S = 600.0
 RECOVERY_BATCH_LIMIT = 20
 UNCOVERED_RETRY_SECONDS = 15 * 60
-REVERIFY_AFTER_META_PREFIX = 'reverify_after:'
 
 
 def _now_utc():
@@ -1187,15 +1188,20 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, start
     return out
 
 
-def probe_flv(net, url, ua, limit=262144):
-    try:
-        _, data, _ = net.fetch(url, ua=ua, limit=limit)
-    except Exception as exc:
-        return _fail_result(exc)
-    info = bitstream.inspect_flv(data)
-    if not info:
-        return dict(alive=False, why='非FLV')
-    return dict(info, alive=True, av='video' if info['has_video'] else 'audio-only', note='FLV')
+def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None):
+    net, round_deadline, _ = _playlist_net(net)
+    settings = _settings_from_net(net)
+    with _media_phase(net, round_deadline) as (media, deadline, _):
+        raw = media.net if isinstance(media, _RoundNet) else media
+        timeout = media.timeout if isinstance(media, _RoundNet) else DEFAULT_SETTINGS['limits']['timeout_s']
+        try:
+            out = sample_flv(raw, url, ua, timeout=timeout, deadline=deadline,
+                             limit=min(limit, throughput_max_bytes(settings)), capture=capture)
+        except Exception as exc:
+            return _fail_result(exc)
+    if out['alive']:
+        _mark_quality(out, settings.get('quality'))
+    return out
 
 
 def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_bytes=None,
@@ -1225,7 +1231,8 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
     low = url.lower()
     path = low.split('?', 1)[0]
     if '.flv' in path[-6:]:
-        r = probe_flv(net, url, ua, limit=limit)
+        # 清单读取上限不足以覆盖连续流，FLV 使用独立的采样窗口。
+        r = probe_flv(net, url, ua)
         r['type'] = 'FLV'
         r['container'] = 'flv'
         return r
@@ -1243,6 +1250,11 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
 
 def _quality_reason(result, quality):
     q = {**DEFAULT_SETTINGS['quality'], **(quality or {})}
+    container = result.get('container') or _CONTAINER_BY_TYPE.get(result.get('type'))
+    if container == 'flv':
+        q['require_audio'] = q['require_verified_resolution'] = True
+        q['min_deliverable_height'] = max(1080, q['min_deliverable_height'])
+        q['min_video_bitrate_kbps'] = max(FLV_MIN_BITRATE_KBPS, q['min_video_bitrate_kbps'])
     reason = result.get('verdict_reason')
     if reason in ('static_loop', 'init_undetermined', 'aes_undecryptable', 'encrypted_unverified'):
         return reason
@@ -1254,6 +1266,15 @@ def _quality_reason(result, quality):
         return 'no_audio'
     if reason and reason != 'incomplete_samples':
         return reason
+    if container == 'flv':
+        if not supported_codecs(result):
+            return 'unsupported_codec'
+        if not result.get('width') or not result.get('height'):
+            return 'unverified_resolution'
+        if not verified_hd(result):
+            return 'below_min_resolution'
+        if not result.get('has_keyframe') or result.get('ratio') is None:
+            reason = 'incomplete_samples'
     minimum = q['min_deliverable_height']
     for prefix in ('declared_', ''):
         w, h = result.get(prefix + 'width'), result.get(prefix + 'height')
@@ -1270,7 +1291,7 @@ def _quality_reason(result, quality):
         return reason
     if (result.get('bitrate_kbps') or 0) < q['min_video_bitrate_kbps']:
         return 'low_bitrate'
-    if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio']):
+    if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio'], container):
         return 'slow'
     return ''
 
@@ -1315,7 +1336,8 @@ def media_score(result, host):
         base -= 15
     base += min(20, max(0, ChannelParser.host_score(host) // 5))
     base = max(1, min(1000, base))
-    return base, round(base * throughput_factor(result.get('ratio')))
+    container = result.get('container') or _CONTAINER_BY_TYPE.get(result.get('type'))
+    return base, round(base * throughput_factor(result.get('ratio'), container))
 
 
 def _has_clearkey(raw, kid):
@@ -1533,17 +1555,19 @@ class Verifier(object):
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1
                 if streak < 3:
-                    before_clear = conn.total_changes
-                    conn.execute(
-                        'UPDATE sources SET media_verified_at=NULL '
-                        'WHERE id=? AND media_verified_at IS NOT NULL', (sid,))
-                    if conn.total_changes > before_clear and self._record_flags is not None:
-                        self._record_flags['media_cleared'] = True
+                    # FLV 的验证时间同时是投递凭据。确认期间保留它，单用复验时间排队。
+                    if container != 'flv':
+                        before_clear = conn.total_changes
+                        conn.execute(
+                            'UPDATE sources SET media_verified_at=NULL '
+                            'WHERE id=? AND media_verified_at IS NOT NULL', (sid,))
+                        if conn.total_changes > before_clear and self._record_flags is not None:
+                            self._record_flags['media_cleared'] = True
                     conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
                                  (retry_key, str(streak)))
                     confirm_s = self._reverify_confirm_seconds()
-                    if confirm_s > 0:
-                        not_before = _utc_iso_after(confirm_s)
+                    if confirm_s > 0 or container == 'flv':
+                        not_before = _utc_iso_after(confirm_s) if confirm_s else _utc_iso()
                         conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)',
                                      (retry_after_key, not_before))
                     else:
@@ -1559,7 +1583,7 @@ class Verifier(object):
         if alive:
             label = quality_label_for(result.get('width'), result.get('height'))
             host = result.get('host') or urlkey.host(source['url'])
-            base, score = media_score(result, host)
+            base, score = media_score(effective, host)
             tier = 'qualified' if verdict == 'ok' else 'rejected'
             if verdict == 'need_client_cap' and not _quality_reason(result, self.cfg.settings.get('quality')):
                 tier = 'qualified'
@@ -1574,8 +1598,10 @@ class Verifier(object):
                                                'av_pts_skew_ms', 'audio_pts_jumps'))
                 + (label, tier, now, base, score, sid))
             if result.get('ratio') is not None:
-                conn.execute("""INSERT INTO throughput_checks(source_id,ts,ratio,ok,reason)
-                                VALUES (?,?,?,1,'verify')""", (sid, now, result['ratio']))
+                conn.execute("""INSERT INTO throughput_checks(source_id,ts,ratio,ok,reason,
+                                seg_duration_ms,download_ms) VALUES (?,?,?,1,'verify',?,?)""",
+                             (sid, now, result['ratio'], result.get('media_duration_ms'),
+                              result.get('stream_read_ms')))
             if result.get('host'):
                 conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
                              ('landing:' + str(sid), landing_key(host)))
@@ -1674,12 +1700,13 @@ class Verifier(object):
     _WEAK_MIN_LINES = 2
 
     def _line_counts(self):
-        counts = {}
+        grouped = {}
+        limit = int(self.cfg.settings['limits']['max_lines_per_channel'])
         for row in active_routes(self.db, self._target_channels() or None):
             if row['quality_tier'] not in ('pending', 'slow', 'rejected'):
-                key = row['channel_key']
-                counts[key] = counts.get(key, 0) + 1
-        return counts
+                grouped.setdefault(row['channel_key'], []).append(row)
+        return {key: len(lines) for key, rows in grouped.items()
+                if (lines := available_lines(rows, limit))}
 
     def _clean_line_counts(self, channel_keys):
         h = self.cfg.settings['health']
@@ -1688,17 +1715,16 @@ class Verifier(object):
         limit = int(self.cfg.settings['limits']['max_lines_per_channel'])
         out = dict.fromkeys((key for key in channel_keys if key), 0)
         keys = list(out)
-        positions = {}
         for start in range(0, len(keys), 500):
+            grouped = {}
             for row in active_routes(self.db, keys[start:start + 500], window):
-                key = row['channel_key']
                 if row['quality_tier'] in ('pending', 'slow', 'rejected'):
                     continue
-                positions[key] = positions.get(key, 0) + 1
-                if limit >= 0 and positions[key] > limit:
-                    continue
-                if not is_slow_window(row['ratios'], min(realtime, THROUGHPUT_CLEAN_RATIO)):
-                    out[key] += 1
+                grouped.setdefault(row['channel_key'], []).append(row)
+            for key, rows in grouped.items():
+                picked = select_lines(rows, limit if limit >= 0 else len(rows), diversify=False)
+                out[key] = sum(not is_slow_window(r['ratios'], min(realtime, THROUGHPUT_CLEAN_RATIO),
+                                                  r['container']) for r in picked)
         return out
 
     def _target_channels(self):
@@ -1722,8 +1748,7 @@ class Verifier(object):
         row = self.db.query_one(
             f"SELECT MIN(rv.value) AS earliest "
             f"FROM meta rv JOIN sources s ON rv.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id "
-            f"WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks}) "
-            f"AND s.media_verified_at IS NULL",
+            f"WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})",
             channels)
         earliest = row['earliest'] if row else None
         if not earliest:
@@ -1754,9 +1779,11 @@ class Verifier(object):
             quota = max(quota, int(settings['limits']['verify_batch']), primary, len(pending))
         rows = self.db.query(f"""
             WITH due AS (
-                SELECT s.id, l.rank, ROW_NUMBER() OVER (
+                SELECT s.id, l.rank, (rv_after.value IS NULL AND s.media_verified_at IS NOT NULL) AS regular,
+                       ROW_NUMBER() OVER (
                     PARTITION BY s.channel_key, l.rank
-                    ORDER BY (s.media_verified_at IS NOT NULL), (s.startup_ms IS NOT NULL), s.media_verified_at,
+                    ORDER BY (rv_after.value IS NULL AND s.media_verified_at IS NOT NULL),
+                             (s.startup_ms IS NOT NULL), s.media_verified_at,
                              s.score DESC, s.id) AS turn
                 FROM sources s
                 LEFT JOIN lineups l
@@ -1764,13 +1791,13 @@ class Verifier(object):
                 LEFT JOIN meta rv_after
                   ON rv_after.key = '{REVERIFY_AFTER_META_PREFIX}' || s.id
                 WHERE s.status='active' AND s.channel_key!='' AND s.channel_key IN ({marks})
-                  AND (s.media_verified_at IS NULL OR s.media_verified_at <= ?
+                  AND (rv_after.value IS NOT NULL OR s.media_verified_at IS NULL OR s.media_verified_at <= ?
                        OR (s.startup_ms IS NULL AND s.container IN ('hls', 'dash', 'ts', 'm3u8')))
                   AND (rv_after.value IS NULL OR rv_after.value <= ?)
             )
             SELECT s.* FROM due JOIN sources s ON s.id=due.id
             ORDER BY (s.quality_tier='pending') DESC, (due.rank IS NULL),
-                     (s.media_verified_at IS NOT NULL), (due.rank != 0),
+                     due.regular, (due.rank != 0),
                      (s.startup_ms IS NOT NULL), due.rank, due.turn,
                      s.media_verified_at, s.score DESC, s.id LIMIT ?""",
             channels + (cutoff, now_iso, quota))

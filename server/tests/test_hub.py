@@ -49,7 +49,7 @@ from app.schema import (
     _column_exists,
 )
 from offline_fixtures import (
-    DatabasePathCase, KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON, insert_source,
+    DatabasePathCase, KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON, QUALIFIED_FLV, insert_source,
     make_root as make_server_root, migrated_db,
 )
 
@@ -418,15 +418,42 @@ class TestSubscription(HubCase):
 
 # ============================ 投递路由过滤（与 Builder 同源）============================
 class TestHubDeliveryRouteFilter(HubCase):
-    """Hub 基础候选必须与 Builder 一样拒掉 FLV / 异族 DRM / HLS DRM / sample-aes。"""
+    """Hub 基础候选与 Builder 一样拒掉未验证 FLV / 异族 DRM / HLS DRM / sample-aes。"""
 
-    def test_route_entry拒绝flv接受hls_ts(self):
+    def test_route_entry_requires_verified_flv(self):
         self.assertEqual(self.hub._route_entry(self._row())['route'], 'hls-ts')
         flv = self._row(url=FLV_URL, container='flv')
-        self.assertIsNone(self.hub._route_entry(flv))          # 不再保留 FLV 策略分支
+        self.assertIsNone(self.hub._route_entry(flv))
+        flv.update(QUALIFIED_FLV)
+        self.assertEqual(self.hub._route_entry(flv)['route'], 'flv')
+        flv['audio_codec'] = 'Opus'
+        self.assertIsNone(self.hub._route_entry(flv))
         wn = self._row(url=TVB_MPD + '&x=wn', container='dash',
                        encryption='cenc', drm='widevine')
         self.assertIsNone(self.hub._route_entry(wn))
+
+    def test_full_hls_caps_keep_every_slot_and_flv_codec_change_invalidates_cache(self):
+        self.cfg.channels['channels'] = ['Viutv']
+        urls = ['http://x/%d.m3u8' % i for i in range(3)]
+        for i, url in enumerate(urls):
+            add_source(self.db, url, 'Viutv', score=20-i)
+        sid = add_source(self.db, FLV_URL, 'Viutv', score=999, **QUALIFIED_FLV)
+
+        def routes(caps):
+            code, _, body = self.hub.subscription_response(caps=caps)
+            self.assertEqual(code, 200)
+            channel, = json.loads(body)['channels']
+            return [r['url'] for r in channel['routes']]
+
+        for caps in ('hls-ts', 'hls-ts,flv'):
+            self.assertEqual(routes(caps), urls)
+        self.assertEqual(routes('flv'), [])
+        self.db.execute("UPDATE sources SET quality_tier='slow' WHERE url=?", (urls[-1],))
+        self.assertEqual(routes('hls-ts'), urls[:2])
+        self.assertEqual(routes('hls-ts,flv'), urls[:2] + [FLV_URL])
+        self.assertEqual(routes('flv'), [FLV_URL])
+        self.db.execute("UPDATE sources SET audio_codec='AC3' WHERE id=?", (sid,))
+        self.assertEqual(routes('hls-ts,flv'), urls[:2])
 
     def test_fallback高分无效route不遮挡低分有效源(self):
         """3 条高分无效 FLV + 1 条低分有效 HLS：过滤必须先于 max_lines 截断。"""

@@ -556,13 +556,18 @@ def inspect_mp4(data):
 
 
 def inspect_flv(data):
-    if not isinstance(data, (bytes, bytearray)) or data[:3] != b'FLV':
+    if not isinstance(data, (bytes, bytearray)) or data[:4] != b'FLV\x01':
         return None
     video = audio = dims = None
     first_ms = last_ms = None
+    timestamps = {}
+    monotonic = True
+    has_keyframe = has_audio_frame = aac_config = video_progress = False
     payload_bytes = last_bytes = 0
     try:
         pos = _uint(data, 5, 4) + 4
+        if pos < 13:
+            return None
         while pos + 11 <= len(data):
             kind, size = data[pos], _uint(data, pos + 1, 3)
             if pos + 11 + size > len(data):
@@ -571,17 +576,36 @@ def inspect_flv(data):
             media = False
             if payload and kind == 9:
                 code = payload[0] & 15
-                video = {7: 'H.264', 12: 'H.265'}.get(code, 'unknown')
-                media = code not in (7, 12) or payload[1:2] == b'\x01'
+                codec = {7: 'H.264', 12: 'H.265'}.get(code, 'unknown')
+                video = codec if video in (None, codec) else 'unknown'
+                # 关键帧标记也出现在 sequence header 上，只认可带数据的 NALU 包。
+                media = (code in (7, 12) and len(payload) > 5 and payload[1] == 1
+                         and payload[0] >> 4 in (1, 2))
+                if media and payload[0] >> 4 == 1:
+                    has_keyframe = True
                 if code in (7, 12) and payload[1:2] == b'\x00':
                     dims = _config(payload[5:], code == 12) or dims
             elif payload and kind == 8:
-                audio = {10: 'AAC', 2: 'MP3'}.get(payload[0] >> 4, 'unknown')
-                media = audio != 'AAC' or payload[1:2] == b'\x01'
+                codec = {10: 'AAC', 2: 'MP3'}.get(payload[0] >> 4, 'unknown')
+                audio = codec if audio in (None, codec) else 'unknown'
+                if codec == 'AAC':
+                    if len(payload) >= 4 and payload[1] == 0:
+                        aac_config = True
+                    media = len(payload) > 2 and payload[1] == 1
+                    has_audio_frame |= media and aac_config
+                elif codec == 'MP3':
+                    media = _mpeg_audio_layer(payload[1:5]) == 'MP3'
+                    has_audio_frame |= media
             if media:
                 # FLV DTS is in milliseconds, with the high byte after the low 24 bits.
                 # Count only [first, last) since the last frame's duration is unknown.
                 ms = _uint(data, pos + 4, 3) | (data[pos + 7] << 24)
+                # 音视频可交叉到达，单轨 DTS 回退则不能用最大最小值虚构推进。
+                previous = timestamps.get(kind)
+                if previous is not None:
+                    monotonic &= ms >= previous
+                    video_progress |= kind == 9 and ms > previous
+                timestamps[kind] = ms
                 if first_ms is None or ms < first_ms:
                     first_ms = ms
                 if last_ms is None or ms > last_ms:
@@ -594,8 +618,11 @@ def inspect_flv(data):
         return None
     if audio or video:
         result = _info(video, audio, dims)
-        if first_ms is not None and last_ms > first_ms:
-            result['bitrate_kbps'] = (payload_bytes - last_bytes) * 8 // (last_ms - first_ms)
+        duration = last_ms - first_ms if monotonic and first_ms is not None else None
+        result.update(media_duration_ms=duration, has_keyframe=has_keyframe,
+                      has_audio_frame=has_audio_frame, video_progress=video_progress)
+        if duration:
+            result['bitrate_kbps'] = (payload_bytes - last_bytes) * 8 // duration
         return result
 
 
