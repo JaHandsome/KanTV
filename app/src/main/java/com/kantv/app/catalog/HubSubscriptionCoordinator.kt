@@ -21,7 +21,12 @@ sealed interface HubRefreshOutcome {
 
     data class Skipped(val reason: String) : HubRefreshOutcome
 
-    val rebuiltCatalog: Boolean get() = this is Applied
+    fun appliedNewerPayload(before: HubSubscriptionState, after: HubSubscriptionState): Boolean {
+        if (this !is Applied) return false
+        return after.appliedPayload != before.appliedPayload ||
+            (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
+            after.lastAppliedSeq != before.lastAppliedSeq
+    }
 }
 
 /**
@@ -120,12 +125,7 @@ class HubSubscriptionCoordinator(
         minIntervalMs: Long = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
         playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome = refresh(
-        force = false,
-        playbackActive = playbackActive,
-        nowMs = nowMs,
-        minIntervalMs = minIntervalMs,
-    )
+    ): HubRefreshOutcome = refresh(playbackActive = playbackActive, nowMs = nowMs, minIntervalMs = minIntervalMs)
 
     /** 显式强制同步（如设置页“立即刷新”）：绕过时间间隔与失败退避直接拉取。 */
     suspend fun forceSync(
@@ -145,12 +145,7 @@ class HubSubscriptionCoordinator(
         minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS,
         playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome = refresh(
-        force = false,
-        playbackActive = playbackActive,
-        nowMs = nowMs,
-        minIntervalMs = minIntervalMs,
-    )
+    ): HubRefreshOutcome = syncIfDue(minIntervalMs, playbackActive, nowMs)
 
     /**
      * 播放恢复/缓冲期间的节流自愈同步（B1）：在 [minIntervalMs]（默认 20s）防抖和失败退避窗口外
@@ -162,17 +157,9 @@ class HubSubscriptionCoordinator(
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val before = store.state()
-        val outcome = refresh(
-            force = false,
-            playbackActive = PlaybackActivityFlag::isActive,
-            nowMs = nowMs,
-            minIntervalMs = minIntervalMs,
-        )
+        val outcome = syncIfDue(minIntervalMs, nowMs = nowMs)
         if (outcome !is HubRefreshOutcome.Applied) return false
-        val after = store.state()
-        return after.appliedPayload != before.appliedPayload ||
-            (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
-            after.lastAppliedSeq != before.lastAppliedSeq
+        return outcome.appliedNewerPayload(before, store.state())
     }
 
     /**

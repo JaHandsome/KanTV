@@ -129,8 +129,6 @@ object LanUpdateStatusStore {
         return prefs.getString(KEY_AVAILABLE_VERSION_NAME, null)?.takeIf { it.isNotBlank() }
     }
 
-    fun hasAvailableUpdate(context: Context): Boolean = availableVersionName(context) != null
-
     fun lastCheckAtMs(context: Context): Long = lastCheckAtMs(LanUpdateConfig.bundledDefaults()) {
         LanUpdateConfig.preferences(context)
     }

@@ -405,21 +405,18 @@ class PlaybackCoordinator(
             }
             is PlaybackEvent.Technical -> {
                 val next = when (val update = event.update) {
-                    is PlaybackTechnicalUpdate.StreamDeliverySelected,
-                    is PlaybackTechnicalUpdate.RuntimeGeneration,
-                    -> openingStage
+                    is PlaybackTechnicalUpdate.StreamDeliverySelected -> openingStage
+                    is PlaybackTechnicalUpdate.RuntimeGeneration -> if (update.reopened) {
+                        trackSnapshot = null
+                        OpeningStage.TRYING_ALTERNATIVE
+                    } else {
+                        openingStage
+                    }
                     PlaybackTechnicalUpdate.PreparingPlayback -> OpeningStage.PREPARING
                     is PlaybackTechnicalUpdate.TracksDetected -> {
                         trackSnapshot = PlaybackTrackSnapshot(event.sessionId, activeChannelId ?: return, update.tracks)
                         onTracksChanged()
                         if (update.tracks.isNotEmpty()) OpeningStage.PREPARING else openingStage
-                    }
-                    is PlaybackTechnicalUpdate.KernelSelected -> {
-                        trackSnapshot = null
-                        when (update.reason) {
-                            KernelSelectionReason.DEFAULT, KernelSelectionReason.LEARNED_PREFERENCE -> openingStage
-                            else -> OpeningStage.TRYING_ALTERNATIVE
-                        }
                     }
                 }
                 if (!renderedFirstFrame && next != openingStage) {

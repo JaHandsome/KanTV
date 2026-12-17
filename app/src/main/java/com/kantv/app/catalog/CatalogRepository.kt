@@ -538,10 +538,6 @@ internal fun buildCatalogPlaybackRequests(
     stored: List<CatalogSource>,
     hubPlans: List<HubRoutePlan>,
 ): List<PlaybackRequest> {
-    val compatibility = com.kantv.app.playback.PlaybackCompatibilityPolicy.forChannel(
-        channel.identityKey ?: ChannelIdentity.knownKey(channel.tvgId, channel.name),
-        channel.id,
-    )
     // A cached plan must not reintroduce a marked URL while the old row is still on disk.
     val markedUrls = stored.mapNotNullTo(hashSetOf()) { if (it.official) it.url else null }
     val hubRequests = hubPlans.filterNot { plan ->
@@ -553,7 +549,6 @@ internal fun buildCatalogPlaybackRequests(
             uri = plan.uri,
             mimeType = plan.mimeType,
             requestHeaders = emptyMap(),
-            preferredKernel = compatibility.preferredKernel,
             hubRoute = plan.route.wireName,
             // F1：只透传服务端下发的 url_key；不可归因时不构造回流记录（此处即为 null）。
             hubUrlKey = plan.urlKey,
@@ -572,7 +567,6 @@ internal fun buildCatalogPlaybackRequests(
             uri = source.url,
             mimeType = inferMimeType(source.url),
             requestHeaders = source.headers,
-            preferredKernel = compatibility.preferredKernel,
             routeSourceKind = if (HUB_SUBSCRIPTION_OWNER in source.owners) RouteSourceKind.HUB else RouteSourceKind.M3U,
         )
     }

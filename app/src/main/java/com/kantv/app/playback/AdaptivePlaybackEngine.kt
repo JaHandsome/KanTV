@@ -7,7 +7,6 @@ package com.kantv.app.playback
  */
 class AdaptivePlaybackEngine(
     private val media3Factory: PlaybackEngineFactory,
-    private val onKernelChanged: (PlaybackKernel) -> Unit = {},
 ) : PlaybackEngine {
     private var listener: (PlaybackEvent) -> Unit = {}
     private var active: ActiveSession? = null
@@ -26,12 +25,7 @@ class AdaptivePlaybackEngine(
 
     override fun play(sessionId: Long, request: PlaybackRequest) {
         check(!released) { "Playback engine has been released" }
-        val reason = if (request.preferredKernel == PlaybackKernel.MEDIA3) {
-            KernelSelectionReason.SOURCE_COMPATIBILITY
-        } else {
-            KernelSelectionReason.DEFAULT
-        }
-        start(sessionId, request, reason)
+        start(sessionId, request)
     }
 
     override fun reopen(sessionId: Long) {
@@ -88,34 +82,26 @@ class AdaptivePlaybackEngine(
     private fun start(
         sessionId: Long,
         request: PlaybackRequest,
-        reason: KernelSelectionReason,
+        reopened: Boolean = false,
     ) {
         val internalSessionId = nextInternalSessionId++
         active = ActiveSession(sessionId, internalSessionId, request)
-        val kernel = PlaybackKernel.MEDIA3
-        onKernelChanged(kernel)
-        listener(
-            PlaybackEvent.Technical(
-                sessionId,
-                PlaybackTechnicalUpdate.KernelSelected(kernel, reason),
-            ),
-        )
         listener(PlaybackEvent.Technical(
             sessionId,
-            PlaybackTechnicalUpdate.RuntimeGeneration(internalSessionId),
+            PlaybackTechnicalUpdate.RuntimeGeneration(internalSessionId, reopened),
         ))
         listener(PlaybackEvent.Loading(sessionId))
         ensureMedia3Engine().play(internalSessionId, request)
     }
 
-    private fun handleKernelEvent(event: PlaybackEvent) {
+    private fun handleEngineEvent(event: PlaybackEvent) {
         val session = active ?: return
         if (event.sessionId != session.internalSessionId) return
         listener(event.forExternalSession(session.externalSessionId))
     }
 
     private fun restart(session: ActiveSession) {
-        start(session.externalSessionId, session.request, KernelSelectionReason.MANUAL_REOPEN)
+        start(session.externalSessionId, session.request, reopened = true)
     }
 
     private fun PlaybackEvent.forExternalSession(externalSessionId: Long): PlaybackEvent = when (this) {
@@ -130,7 +116,7 @@ class AdaptivePlaybackEngine(
 
     private fun ensureMedia3Engine(): PlaybackEngine = media3Engine ?: media3Factory.create().also { engine ->
         engine.setPictureMode(pictureMode)
-        engine.setEventListener(::handleKernelEvent)
+        engine.setEventListener(::handleEngineEvent)
         media3Engine = engine
     }
 

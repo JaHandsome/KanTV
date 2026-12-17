@@ -32,6 +32,9 @@ from app.parser import ChannelParser, clearkey_kid
 
 log = get_logger('discovery')
 
+_MEDIA_FIELDS = ('container', 'encryption', 'drm', 'keyformat', 'kid',
+                 'drm_key', 'caps_required', 'profile')
+
 # ---------- HK MPD 路线：KODIPROP -> sources 列 映射常量 ----------
 # 协议常量集中命名，避免内联魔法值（落库映射表见 HK_MPD_ROUTE_DESIGN §3.4）。
 CLEARKEY_KEYFORMAT = 'urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e'  # ClearKey 系统 UUID
@@ -716,49 +719,23 @@ class SourceDiscovery(object):
         seen, origins = {}, set()
         blocked = 0
         for raw in entries:
-            if isinstance(raw, dict):
-                e = raw
-                rec = {
-                    'url': (e.get('url') or '').strip(),
-                    'name': e.get('name') or '',
-                    'channel_key': e.get('channel_key') or '',
-                    'status': e.get('status') or 'candidate',
-                    'av': e.get('av'),
-                    'origin': e.get('origin') or default_origin,
-                    'score': e.get('score'),
-                    'container': e.get('container'),
-                    'encryption': e.get('encryption'),
-                    'drm': e.get('drm'),
-                    'keyformat': e.get('keyformat'),
-                    'kid': e.get('kid'),
-                    'drm_key': e.get('drm_key'),
-                    'caps_required': e.get('caps_required'),
-                    'profile': e.get('profile'),
-                }
-            else:
-                rec = {
-                    'url': (raw.url or '').strip(),
-                    'name': raw.name or '',
-                    'channel_key': self.parser.entry_key(raw),
-                    'status': 'candidate',
-                    'av': None,
-                    'origin': default_origin,
-                    'score': None,
-                    'container': None,
-                    'encryption': None,
-                    'drm': None,
-                    'keyformat': None,
-                    'kid': None,
-                    'drm_key': None,
-                    'caps_required': None,
-                    'profile': None,
-                }
-            # 字段存在性区分“没声明”与“显式清空”；普通列表不冒充明文媒体快照。
-            rec['_media_fields'] = tuple(
-                field for field in ('container', 'encryption', 'drm', 'keyformat',
-                                    'kid', 'drm_key', 'caps_required', 'profile')
-                if isinstance(raw, dict) and field in raw)
-            rec['_dict_entry'] = isinstance(raw, dict)
+            is_dict = isinstance(raw, dict)
+            entry = raw if is_dict else {
+                'url': raw.url, 'name': raw.name, 'channel_key': self.parser.entry_key(raw),
+            }
+            rec = {
+                'url': (entry.get('url') or '').strip(),
+                'name': entry.get('name') or '',
+                'channel_key': entry.get('channel_key') or '',
+                'status': entry.get('status') or 'candidate',
+                'av': entry.get('av'),
+                'origin': entry.get('origin') or default_origin,
+                'score': entry.get('score'),
+                **{field: entry.get(field) for field in _MEDIA_FIELDS},
+                # 字段存在性区分“没声明”与“显式清空”；普通列表不冒充明文媒体快照。
+                '_media_fields': tuple(field for field in _MEDIA_FIELDS if field in entry),
+                '_dict_entry': is_dict,
+            }
             # ★ fail-closed：按 DRM/加密事实派生 profile（显式值优先），绝不依赖列默认 'direct'。
             rec['profile'] = derive_profile(
                 rec.get('encryption'), rec.get('drm'), rec.get('profile'))
@@ -804,8 +781,6 @@ class SourceDiscovery(object):
         #    url_hash 兜底兜住「名单变更后存量行 url_key 陈旧」：url 字面未变时新行
         #    INSERT OR IGNORE 会被 uq_sources_url 静默吞掉（行冻结），兜底命中后按
         #    当前名单重算 url_key 并刷新该行，陈旧 key 在 ingest 路径就地自愈。
-        media_fields = ('container', 'encryption', 'drm', 'keyformat', 'kid',
-                        'drm_key', 'caps_required', 'profile')
         existing = {}   # url_key -> row
         by_hash = {}    # url_hash -> row（uq_sources_url 唯一 -> 至多一行）
         keys = list(seen)
@@ -814,10 +789,9 @@ class SourceDiscovery(object):
             chunk = keys[i:i + 500]
             hchunk = hashes[i:i + 500]
             marks = ','.join(['?'] * len(chunk))
-            hmarks = ','.join(['?'] * len(hchunk))
             for row in conn.execute(
                     'SELECT * FROM sources'
-                    ' WHERE url_key IN (%s) OR url_hash IN (%s)' % (marks, hmarks),
+                    ' WHERE url_key IN (%s) OR url_hash IN (%s)' % (marks, marks),
                     chunk + hchunk):
                 if row['url_key']:
                     existing[row['url_key']] = row
@@ -876,8 +850,8 @@ class SourceDiscovery(object):
                                  ((same_origin or url_rotated)
                                   and (declared_changed or unsafe_direct)))
                 media = tuple(rec[field] if refresh_media else old[field]
-                              for field in media_fields)
-                changed = refresh_media and media != tuple(old[field] for field in media_fields)
+                              for field in _MEDIA_FIELDS)
+                changed = refresh_media and media != tuple(old[field] for field in _MEDIA_FIELDS)
                 if not url_rotated and old['url_key'] == uk and not changed:
                     to_touch.append((now, sid))
                 else:
@@ -1011,8 +985,12 @@ class SourceDiscovery(object):
 
     def _ingest_url_lists(self, scheduled_only):
         stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
-        for origin, entries in UrlListProvider(self.cfg, self.net, self.parser).collect(
-                scheduled_only=scheduled_only):
+        channels = UrlListProvider(self.cfg, self.net, self.parser).collect(scheduled_only=scheduled_only)
+        self._ingest_channels(channels, stats)
+        return stats
+
+    def _ingest_channels(self, channels, stats):
+        for origin, entries in channels:
             if stopping(self.net):
                 break
             try:
@@ -1026,7 +1004,6 @@ class SourceDiscovery(object):
                 log.info('通道 %s: 新增 %d, 重复 %d, 黑名单 %d', origin, n, d, b)
             except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
                 log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
-        return stats
 
     def run_url_lists(self):
         """仅执行配置了 refresh_minutes 且当前已到期的 URL 清单（独立周期，不碰普通清单）。"""
@@ -1035,15 +1012,9 @@ class SourceDiscovery(object):
     # ---------- 主流程 ----------
     def run(self):
         """一轮源发现：种子兜底 + Provider 遍历，返回统计 dict。"""
-        stats = {'discovered': 0, 'new': 0, 'dup': 0, 'blocked': 0, 'changed': False}
         self.ensure_repos()
-
         # 种子导入（仅一次；tools/import_seed.py 与 main.py 冷启动共用本逻辑）
-        seed_stats = self.import_seed()
-        for k in ('discovered', 'new', 'dup', 'blocked'):
-            stats[k] += seed_stats[k]
-        if seed_stats['changed']:
-            stats['changed'] = True
+        stats = self.import_seed()
 
         if stopping(self.net):
             return stats
@@ -1058,20 +1029,7 @@ class SourceDiscovery(object):
         if stopping(self.net):
             return stats
         # 仓库通道
-        for origin, entries in RepoProvider(self.cfg, self.db, self.net, self.parser).collect():
-            if stopping(self.net):
-                break
-            try:
-                n, d, b = self.ingest(entries, origin)
-                stats['discovered'] += len(entries)
-                stats['new'] += n
-                stats['dup'] += d
-                stats['blocked'] += b
-                if getattr(self, '_last_ingest_changed', False):
-                    stats['changed'] = True
-                log.info('通道 %s: 新增 %d, 重复 %d, 黑名单 %d', origin, n, d, b)
-            except Exception as e:  # noqa: BLE001 - 单通道入库异常不杀整轮
-                log.error('通道 %s 入库异常: %s', origin, redact_exc(e))
+        self._ingest_channels(RepoProvider(self.cfg, self.db, self.net, self.parser).collect(), stats)
 
         if stopping(self.net):
             return stats

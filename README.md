@@ -90,7 +90,7 @@ python3.12 tools/verify.py --fast
 # Android 调试单测、APK 构建与 Lint
 python3.12 tools/verify.py --android
 
-# 正式构建契约（ABI / release 诊断关闭）与精确 runtime notice 校验
+# 正式构建契约（ABI / 两种构建均无重诊断字段）与精确 runtime notice 校验
 python3.12 tools/verify.py --release-check
 
 # 完整本地 CI 校验（包含 Docker；跳过 Docker 可加 --skip-docker）
@@ -121,7 +121,7 @@ git config core.hooksPath .githooks
 
 | 目录 | 内容 |
 | --- | --- |
-| `app/` | Android TV 客户端、变体和测试 |
+| `app/` | Android TV 客户端、JVM 单测和设备测试 |
 | `server/` | 可选的 Python 自托管列表与 Hub 服务 |
 | `tools/` | 构建、材料复现与受控发布工具 |
 | `docs/` | 配置、接口契约和验证记录（目录索引见 [docs/README.md](docs/README.md)） |
@@ -129,7 +129,7 @@ git config core.hooksPath .githooks
 
 当前开发树的播放候选仍待真实设备持续播放验收，构建或模拟器通过不代表音画同步通过。[播放稳定性约定](docs/PLAYBACK_STABILITY.md) 记录 v53 的验收边界；v53 原件、旧历史、家庭配置与签名资料继续私有保留。公开源码与库材料不会自动更新已安装的家庭应用或稳定入口。
 
-请使用自己有权访问的播放源。真实播放 URL、请求头、令牌、数据库和现场日志不进入 Git；服务端只部署在自己的受信网络中。Hub、更新与诊断端点默认留空，按需配置自己的实例，详见 [实例配置](docs/CONFIGURATION.md#实例配对与签名)。
+请使用自己有权访问的播放源。真实播放 URL、请求头、令牌、数据库和现场日志不进入 Git；服务端只部署在自己的受信网络中。客户端已移除重诊断报告上传功能，保留 Hub 播放反馈。Hub 和更新端点默认留空，按需配置自己的实例，详见 [实例配置](docs/CONFIGURATION.md#实例配对与签名)。
 
 ## 许可
 

@@ -17,7 +17,7 @@ from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.delivery import active_routes, channel_scope, landing_key, parse_clearkey, pending_channels
 
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
-from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, utcnow
+from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, query_in_batches, utcnow
 from app.throughput import (THROUGHPUT_CLEAN_RATIO, THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             is_slow_window, is_transport_reason, throughput_factor)
 from app.logutil import get_logger, redact_exc
@@ -1869,17 +1869,13 @@ class Verifier(object):
             picked.append(row['id'])
         return self._load_candidates(picked)
 
-    def _load_candidates(self, picked):
-        if not picked:
-            return []
-        full = {}
-        for i in range(0, len(picked), 500):
-            chunk = picked[i:i + 500]
-            marks = ','.join('?' * len(chunk))
-            for row in self.db.query(
-                    'SELECT * FROM sources WHERE id IN (%s)' % marks, tuple(chunk)):
-                if row['status'] == 'candidate':  # 两次查询间可能手工下线
-                    full[row['id']] = row
+    def _load_candidates(self, picked, *, blacklist_recheck=False):
+        # 两次查询间可能手工下线，须按原队列重新确认状态并保留挑选顺序。
+        sql = 'SELECT * FROM sources WHERE id IN ({marks})'
+        if blacklist_recheck:
+            sql += " AND status='blacklisted' AND COALESCE(verdict_reason, '') NOT LIKE 'manual-offline:%'"
+        full = {row['id']: row for row in query_in_batches(self.db.query, sql, picked)
+                if blacklist_recheck or row['status'] == 'candidate'}
         return [full[i] for i in picked if i in full]
 
     def _rule_blocked(self, url):
@@ -1929,18 +1925,7 @@ class Verifier(object):
                 picked.append(r['id'])
                 if len(picked) >= quota:
                     break
-        if not picked:
-            return []
-        full = {}
-        for i in range(0, len(picked), 500):
-            chunk = picked[i:i + 500]
-            marks = ','.join('?' * len(chunk))
-            for row in self.db.query(
-                    f"SELECT * FROM sources WHERE id IN ({marks}) AND status='blacklisted' "
-                    "AND COALESCE(verdict_reason, '') NOT LIKE 'manual-offline:%'", tuple(chunk)):
-                full[row['id']] = row
-        return [full[i] for i in picked if i in full]
-
+        return self._load_candidates(picked, blacklist_recheck=True)
 
     @staticmethod
     def _should_circuit_open(results):

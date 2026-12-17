@@ -38,10 +38,11 @@ import time
 from app import __version__, delivery, urlkey
 from app.db import (DELIVERABLE_PROFILES, FREEZE_FIELDS,
                     FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS,
-                    utcnow)
+                    query_in_batches, utcnow)
 from app.delivery import (collect_deliverable_lines, deliverable_container,
                           media3_deliverable_route, migration_waiting, parse_clearkey)
 from app.logutil import get_logger
+from app.parser import SimplifiedChinese
 
 log = get_logger('hub')
 
@@ -149,7 +150,7 @@ class Hub(object):
         self.cfg = cfg
         self.db = db
         self._on_reverify = on_reverify
-        self._t2s_cache = None
+        self._simplified = SimplifiedChinese()
         self._subscriptions = OrderedDict()
         self._subscription_config = (None, None, None)
         self._sub_lock = threading.Lock()
@@ -186,13 +187,7 @@ class Hub(object):
         """繁体->简体字符级预转换（与 parser 同一张 `t2s_map`，按对象身份缓存）。"""
         if channels is None:
             _, channels = self._cfg_snapshot()
-        mapping = channels.get('t2s_map') or {}
-        cache = self._t2s_cache
-        if cache is not None and cache[0] is mapping:
-            return text.translate(cache[1])
-        table = str.maketrans(mapping) if mapping else {}
-        self._t2s_cache = (mapping, table)
-        return text.translate(table) if table else text
+        return self._simplified.translate(text, channels)
 
     def channel_ids(self):
         """服务端权威 channel_id 集合（= channels.json 的 channels 目标键，简体）。"""
@@ -679,14 +674,9 @@ class Hub(object):
     # ================= ② 回流 =================
     def _known_url_keys(self, incoming):
         """仅按本批非空键查索引，历史 dead 源仍是已知键。"""
-        keys = list({key for key in incoming if key})
-        known = set()
-        for start in range(0, len(keys), 500):
-            batch = keys[start:start + 500]
-            marks = ','.join('?' * len(batch))
-            rows = self.db.query(f'SELECT url_key FROM sources WHERE url_key IN ({marks})', batch)
-            known.update(row['url_key'] for row in rows)
-        return known
+        keys = {key for key in incoming if key}
+        rows = query_in_batches(self.db.query, 'SELECT url_key FROM sources WHERE url_key IN ({marks})', keys)
+        return {row['url_key'] for row in rows}
 
     @staticmethod
     def _as_int(v):
@@ -929,19 +919,16 @@ class Hub(object):
                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
                 if flagged:
                     clear = []
-                    for start in range(0, len(flagged), 500):
-                        batch = flagged[start:start + 500]
-                        marks = ','.join('?' * len(batch))
-                        for uk, verified in conn.execute(
-                                "SELECT url_key, media_verified_at FROM sources "
-                                f"WHERE status='active' AND url_key IN ({marks})", batch):
-                            observed = reverify[uk]
-                            last = _utc_timestamp(verified)
-                            if observed and last and observed < last:
-                                continue
-                            should_wake = True
-                            if verified is not None:
-                                clear.append((uk,))
+                    for uk, verified in query_in_batches(
+                            conn.execute, "SELECT url_key, media_verified_at FROM sources "
+                            "WHERE status='active' AND url_key IN ({marks})", flagged):
+                        observed = reverify[uk]
+                        last = _utc_timestamp(verified)
+                        if observed and last and observed < last:
+                            continue
+                        should_wake = True
+                        if verified is not None:
+                            clear.append((uk,))
                     if clear:
                         conn.executemany(
                             'UPDATE sources SET media_verified_at=NULL '
@@ -1060,16 +1047,12 @@ class Hub(object):
             "TOTAL(freeze_long_segments) FILTER (WHERE freeze_long_segments BETWEEN -:max AND :max) AS frz_long_segments "
             'FROM playback_reports GROUP BY channel_id, url_key ORDER BY channel_id',
             {'max': sys.float_info.max})
-        probe = {}
-        report_keys = list({r['url_key'] for r in agg if r['url_key']})
-        for start in range(0, len(report_keys), 500):
-            batch = report_keys[start:start + 500]
-            marks = ','.join('?' * len(batch))
-            for r in self.db.query(
-                    'SELECT channel_key, url_key, status, av, profile, last_verified, '
-                    'quality_tier, container, encryption, drm, url '
-                    f'FROM sources WHERE url_key IN ({marks})', batch):
-                probe[r['url_key']] = r
+        report_keys = {r['url_key'] for r in agg if r['url_key']}
+        rows = query_in_batches(
+            self.db.query, 'SELECT channel_key, url_key, status, av, profile, last_verified, '
+            'quality_tier, container, encryption, drm, url '
+            'FROM sources WHERE url_key IN ({marks})', report_keys)
+        probe = {r['url_key']: r for r in rows}
 
         with self.cfg.lock:
             ch = self.cfg.channels

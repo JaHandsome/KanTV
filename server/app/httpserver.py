@@ -15,7 +15,6 @@
 - 唯一的写端点 = POST /feedback（其余无写操作接口）；单请求异常全捕获，绝不杀服务。
 """
 import gzip
-import hashlib
 import io
 import json
 import os
@@ -28,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from app import __version__
+from app.hub import Hub, MAX_DRAIN_BYTES, MAX_FEEDBACK_BYTES
 from app.net import _DeadlineReader, _TIMEOUT_EXCS
 from app.logutil import get_logger, redact_access_message, redact_request_target, redact_text
 
@@ -44,26 +44,6 @@ HUB_SUBSCRIPTION = '/api/hub/v1/subscription'
 HUB_FEEDBACK = '/api/hub/v1/feedback'
 HUB_SUMMARY = '/api/hub/v1/feedback/summary'
 HUB_VECTORS = '/api/hub/v1/urlkey-vectors'
-
-
-def _etag_of(body):
-    return '"%s"' % hashlib.sha1(body).hexdigest()
-
-
-def _etag_matches(header_value, etag):
-    """If-None-Match 判定：容忍 W/ 弱前缀、引号、逗号列表与 *。"""
-    if not header_value:
-        return False
-    want = etag.strip().strip('"')
-    for part in str(header_value).split(','):
-        p = part.strip()
-        if p == '*':
-            return True
-        if p.startswith('W/'):
-            p = p[2:]
-        if p.strip().strip('"') == want:
-            return True
-    return False
 
 
 def _accepts_gzip(header_value):
@@ -277,9 +257,9 @@ def _make_handler(cfg, status_provider=None, hub_provider=None):
                 except OSError:
                     self._send(404, 'text/plain; charset=utf-8', b'not ready')
                     return
-                etag = _etag_of(body)
+                etag = Hub.etag_of(body)
                 extra = {'ETag': etag}
-                if _etag_matches(self.headers.get('If-None-Match'), etag):
+                if Hub.etag_matches(self.headers.get('If-None-Match'), etag):
                     self._send(304, None, b'', extra=extra)
                     return
                 self._send(200, ctype, body, extra=extra)
@@ -347,7 +327,6 @@ def _make_handler(cfg, status_provider=None, hub_provider=None):
             若留下未读数据就关闭连接，内核会发 RST，客户端反而收不到 413。
             超出硬上限（MAX_DRAIN_BYTES）则标记关闭连接、不再读。
             """
-            from app.hub import MAX_DRAIN_BYTES, MAX_FEEDBACK_BYTES
             raw = self.headers.get('Content-Length')
             if raw is None:
                 self.close_connection = True

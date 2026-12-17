@@ -23,7 +23,7 @@ import ipaddress
 import json
 from urllib.parse import urlsplit
 
-from app.db import DELIVERABLE_PROFILES, infer_container_from_url
+from app.db import DELIVERABLE_PROFILES, infer_container_from_url, query_in_batches
 from app.parser import clearkey_kid
 from app.throughput import THROUGHPUT_FAIL_RATIO
 
@@ -345,12 +345,8 @@ def active_routes(db, channels=None, window=0, *, recent_checks=False):
         candidates.append((row, route))
 
     # 只为 DASH 候选批量读取密钥，避免把密钥传给吞吐探测和重排任务。
-    valid_dash = set()
-    for start in range(0, len(dash_ids), 500):
-        batch = dash_ids[start:start + 500]
-        keys = db.query('SELECT id, drm_key FROM sources WHERE id IN (%s)'
-                        % ','.join('?' * len(batch)), tuple(batch))
-        valid_dash.update(key['id'] for key in keys if _has_clearkey(key))
+    keys = query_in_batches(db.query, 'SELECT id, drm_key FROM sources WHERE id IN ({marks})', dash_ids)
+    valid_dash = {key['id'] for key in keys if _has_clearkey(key)}
     for row, route in candidates:
         if route == 'dash-clearkey' and row['id'] not in valid_dash:
             continue

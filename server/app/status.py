@@ -19,7 +19,7 @@ from collections import Counter
 
 from app import __version__
 from app.config import schedule_seconds
-from app.db import iso_plus_hours, utcnow
+from app.db import iso_plus_hours, query_in_batches, utcnow
 from app.delivery import active_routes, channel_scope, migration_waiting
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
@@ -296,16 +296,11 @@ class StatusProvider(object):
                 continue
             repos[origin] = {'origin': origin, 'total': int(item['total']), 'qualified': 0}
         if qualified and repos:
-            qids = list(qualified)
-            for start in range(0, len(qids), 500):
-                chunk = qids[start:start + 500]
-                marks = ','.join('?' * len(chunk))
-                for item in self.db.query(
-                        f'SELECT origin, COUNT(*) AS q FROM source_origins '
-                        f'WHERE source_id IN ({marks}) GROUP BY origin',
-                        tuple(chunk)):
-                    if item['origin'] in repos:
-                        repos[item['origin']]['qualified'] += int(item['q'])
+            for item in query_in_batches(
+                    self.db.query, 'SELECT origin, COUNT(*) AS q FROM source_origins '
+                    'WHERE source_id IN ({marks}) GROUP BY origin', qualified):
+                if item['origin'] in repos:
+                    repos[item['origin']]['qualified'] += int(item['q'])
         groups = ch.get('channel_groups') or {}
         channels = []
         for key in targets:

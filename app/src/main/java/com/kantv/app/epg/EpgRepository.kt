@@ -194,7 +194,7 @@ class DefaultEpgRepository(
             return SourceGuide(inMemory.feed.match(channels), EpgSourceState.CACHE, inMemory.lastSuccessAtMs, null)
         }
         val cache = cacheFor(sourceUrl)
-        val cached = if (inMemory != null && !forceRefresh) null else cache.read()?.takeIf { it.sourceUrl == sourceUrl }
+        val cached = if (inMemory != null && !forceRefresh) null else cache.read(sourceUrl)
         if (!forceRefresh && cached != null && nowMs - cached.lastSuccessAtMs in 0..freshForMs) {
             parseFeed(cached.payload)?.let { feed ->
                 parsedSources[sourceUrl] = ParsedSourceCache(
@@ -247,7 +247,7 @@ class DefaultEpgRepository(
                     sourceFailures.remove(sourceUrl)
                     // A 304 validates only the requested validator; never refresh a stale disk entry
                     // whose persisted body/validators do not match what the server just validated.
-                    val diskEntry = cached ?: cache.read()?.takeIf { it.sourceUrl == sourceUrl }
+                    val diskEntry = cached ?: cache.read(sourceUrl)
                     val canRefreshDisk = diskEntry != null &&
                         (inMemory == null || inMemory.persistedToDisk) &&
                         diskEntryMatchesValidators(
@@ -304,7 +304,7 @@ class DefaultEpgRepository(
         if (inMemory != null) {
             return SourceGuide(inMemory.feed.match(channels), EpgSourceState.STALE_CACHE, inMemory.lastSuccessAtMs, failure)
         }
-        val entry = cached ?: cacheFor(sourceUrl).read()?.takeIf { it.sourceUrl == sourceUrl }
+        val entry = cached ?: cacheFor(sourceUrl).read(sourceUrl)
         val feed = entry?.let { parseFeed(it.payload) }
         return if (entry != null && feed != null) {
             parsedSources[sourceUrl] = ParsedSourceCache(
@@ -414,7 +414,6 @@ private data class EpgCacheEntry(
     val lastSuccessAtMs: Long,
     val etag: String?,
     val lastModified: String?,
-    val sourceUrl: String,
 )
 
 private data class MemoryGuide(val channelSignature: String, val guide: EpgGuide)
@@ -464,15 +463,15 @@ private class EpgDiskCache(private val directory: File) {
     private val payloadFile get() = File(directory, "guide.xml.bin")
     private val metadataFile get() = File(directory, "guide.properties")
 
-    fun read(): EpgCacheEntry? = runCatching {
+    fun read(sourceUrl: String): EpgCacheEntry? = runCatching {
         if (!payloadFile.isFile || !metadataFile.isFile) return null
         val properties = Properties().apply { metadataFile.inputStream().use(::load) }
+        if (properties.getProperty("sourceUrl") != sourceUrl) return null
         EpgCacheEntry(
             payload = payloadFile.readBytes(),
             lastSuccessAtMs = properties.getProperty("lastSuccessAtMs")?.toLongOrNull() ?: return null,
             etag = cacheValidator(properties.getProperty("etag")),
             lastModified = cacheValidator(properties.getProperty("lastModified")),
-            sourceUrl = properties.getProperty("sourceUrl") ?: return null,
         )
     }.getOrNull()
 

@@ -30,6 +30,7 @@ import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.HubConfig
 import com.kantv.app.catalog.HubPairingResult
 import com.kantv.app.catalog.HubRefreshOutcome
+import com.kantv.app.catalog.HubRefreshWorkerSupport
 import com.kantv.app.catalog.HubRefreshPolicy
 import com.kantv.app.catalog.HubRouteRegistry
 import com.kantv.app.catalog.HubTokenUpdate
@@ -57,7 +58,6 @@ import com.kantv.app.playback.hasPlaybackNetwork
 import com.kantv.app.playback.AdaptivePlaybackEngine
 import com.kantv.app.playback.PictureMode
 import com.kantv.app.playback.PlaybackEngineFactory
-import com.kantv.app.playback.PlaybackKernel
 import com.kantv.app.playback.PlaybackCoordinator
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackStatusCopy
@@ -248,7 +248,6 @@ class MainActivity : AppCompatActivity() {
     /** 播放中刷新后备候选的节流闸门，见 [refreshPlaybackCandidates]。 */
     private val candidateRefreshThrottle = com.kantv.app.playback.CandidateRefreshThrottle()
 
-    private var currentKernel: PlaybackKernel = PlaybackKernel.MEDIA3
     private val directionalKeyGate = TvDirectionalKeyGate()
     private var menu: PlaybackMenuOverlay? = null
 
@@ -271,15 +270,9 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             repository.observeSubscriptions().collectLatest(settingsPanel::updateSubscriptions)
         }
-        scope.launch { ensureDefaultNasSubscription() }
         coordinator = PlaybackCoordinator(
             engineFactory = PlaybackEngineFactory {
-                AdaptivePlaybackEngine(
-                    media3Factory = PlaybackEngineFactory {
-                        Media3PlaybackEngine(this, playerView)
-                    },
-                    onKernelChanged = ::showPlaybackKernel,
-                )
+                AdaptivePlaybackEngine { Media3PlaybackEngine(this, playerView) }
             },
             scheduler = MainThreadRetryScheduler(),
             elapsedRealtimeMs = SystemClock::elapsedRealtime,
@@ -377,16 +370,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onDestroy() {
-        cancelChannelWait()
-        pendingPlayOnStart = null
-        cancelPendingZap()
-        cancelFailureOrchestration(clearPendingFallback = true)
+    private fun stopForegroundCallbacks() {
         foregroundHubSyncJob?.cancel()
         foregroundHubSyncJob = null
         openingHandler.removeCallbacks(openingTick)
         osdHandler.removeCallbacks(hideChannelOsdRunnable)
         osdHandler.removeCallbacks(hideStatusRunnable)
+    }
+
+    override fun onDestroy() {
+        cancelChannelWait()
+        pendingPlayOnStart = null
+        cancelPendingZap()
+        cancelFailureOrchestration(clearPendingFallback = true)
+        stopForegroundCallbacks()
         if (::playerView.isInitialized) {
             updateCheckRunnable?.let(playerView::removeCallbacks)
         }
@@ -408,11 +405,7 @@ class MainActivity : AppCompatActivity() {
         controlsPanel.cancelPending()
         cancelPendingZap()
         cancelFailureOrchestration(clearPendingFallback = false)
-        foregroundHubSyncJob?.cancel()
-        foregroundHubSyncJob = null
-        openingHandler.removeCallbacks(openingTick)
-        osdHandler.removeCallbacks(hideChannelOsdRunnable)
-        osdHandler.removeCallbacks(hideStatusRunnable)
+        stopForegroundCallbacks()
         if (::statusView.isInitialized) statusView.hide()
         hideChannelOsd()
         if (::coordinator.isInitialized) coordinator.pause()
@@ -437,13 +430,7 @@ class MainActivity : AppCompatActivity() {
             scope.launch {
                 com.kantv.app.catalog.PlaylistRefreshScheduler.ensureScheduled(this@MainActivity)
             }
-            runCatchingUnlessCancelled {
-                HubWiring.applyDeferredIfAny(
-                    context = this@MainActivity,
-                    repository = repository,
-                    playbackActive = PlaybackActivityFlag::isActive,
-                )
-            }
+            applyPendingHubChanges()
             if (!activityStarted || isFinishing || isDestroyed || epoch != lifecycleEpoch) return@launch
             val pending = pendingPlayOnStart
             pendingPlayOnStart = null
@@ -559,8 +546,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMainMenu() {
-        clearOverlay()
-        screen = Screen.MENU
+        switchScreen(Screen.MENU)
         menu = PlaybackMenuOverlay(
             this, root, ui,
             manage = { settingsPanel.showSettings() },
@@ -626,11 +612,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    private fun showPlaybackKernel(kernel: PlaybackKernel) {
-        currentKernel = kernel
-        playerView.visibility = View.VISIBLE
-    }
-
     /**
      * 播放状态变化的统一入口：
      * 1. 维护跨线程的「正在播放」标志；
@@ -669,7 +650,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 ) {
                     PlaybackUxPolicy.FailureAction.SYNC_HUB_FIRST -> {
-                        // syncOnPlaybackFailed -> refresh 内部会在同一 store.mutate 锁里消费 pendingPayload，
+                        // refresh 内部会在同一 store.mutate 锁里消费 pendingPayload，
                         // 这里不再并发调用 applyDeferredHubSubscription，避免竞态吞掉单次自动重试。
                         failureHubSyncAttemptedForSession = true
                         syncingHubAfterFailure = true
@@ -719,25 +700,18 @@ class MainActivity : AppCompatActivity() {
     private fun applyDeferredHubSubscription() {
         scope.launch {
             catalogStartup.awaitPreparation()
-            runCatchingUnlessCancelled {
-                HubWiring.applyDeferredIfAny(
-                    context = this@MainActivity,
-                    repository = repository,
-                    playbackActive = PlaybackActivityFlag::isActive,
-                )
-            }
+            applyPendingHubChanges()
         }
+    }
+
+    private suspend fun applyPendingHubChanges() {
+        runCatchingUnlessCancelled { HubWiring.applyDeferredIfAny(this, repository) }
     }
 
     private suspend fun syncForegroundHubIfDue(minIntervalMs: Long) {
         catalogStartup.awaitPreparation()
         runCatchingUnlessCancelled {
-            HubWiring.syncIfDue(
-                context = this,
-                minIntervalMs = minIntervalMs,
-                repository = repository,
-                playbackActive = PlaybackActivityFlag::isActive,
-            )
+            HubRefreshWorkerSupport.refresh(this, repository, minIntervalMs = minIntervalMs)
         }
     }
 
@@ -781,17 +755,11 @@ class MainActivity : AppCompatActivity() {
                 val shouldRetryWithFresherRoutes = withContext(Dispatchers.IO) {
                     runCatchingUnlessCancelled {
                         val before = hubStore.state()
-                        val outcome = HubWiring.syncOnPlaybackFailed(
-                            context = this@MainActivity,
-                            repository = repository,
-                            playbackActive = PlaybackActivityFlag::isActive,
+                        val outcome = HubRefreshWorkerSupport.refresh(
+                            this@MainActivity, repository,
+                            minIntervalMs = HubRefreshPolicy.PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS,
                         )
-                        val after = hubStore.state()
-                        val appliedNewerPayload = outcome is HubRefreshOutcome.Applied && (
-                            after.appliedPayload != before.appliedPayload ||
-                                (after.lastAppliedEtag != null && after.lastAppliedEtag != before.lastAppliedEtag) ||
-                                after.lastAppliedSeq != before.lastAppliedSeq
-                            )
+                        val appliedNewerPayload = outcome.appliedNewerPayload(before, hubStore.state())
                         val latestRequests = runCatchingUnlessCancelled { repository.playbackRequests(failedChannelId) }
                             .getOrDefault(emptyList())
                         PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
@@ -1142,13 +1110,7 @@ class MainActivity : AppCompatActivity() {
         )
         scope.launch {
             val requests = withContext(Dispatchers.IO) {
-                runCatchingUnlessCancelled {
-                    HubWiring.applyDeferredIfAny(
-                        context = this@MainActivity,
-                        repository = repository,
-                        playbackActive = PlaybackActivityFlag::isActive,
-                    )
-                }
+                applyPendingHubChanges()
                 // Read the current row after applying pending updates. Even a Hub identity can
                 // include merged M3U sources or a retired URL that must stay excluded.
                 repository.playbackRequests(channel.id)
@@ -1315,9 +1277,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showCurrentChannelList() {
         initialRestoreCompleted = true
-        clearOverlay()
+        switchScreen(Screen.CHANNELS)
         listRenderDirty = false
-        screen = Screen.CHANNELS
         browsePanel.showChannels()
         triggerBrowseHubSync()
     }
@@ -1327,11 +1288,9 @@ class MainActivity : AppCompatActivity() {
             channels = channels,
             activeChannelId = activeChannelId,
             playedId = activeChannel?.id,
-            playedIdentity = activeChannel?.let {
-                it.identityKey ?: com.kantv.app.catalog.ChannelIdentity.knownKey(it.tvgId, it.name)
-            },
+            playedIdentity = activeChannel?.let(AppPreferences::effectiveIdentity),
             idOf = { it.id },
-            identityOf = { it.identityKey ?: com.kantv.app.catalog.ChannelIdentity.knownKey(it.tvgId, it.name) },
+            identityOf = AppPreferences::effectiveIdentity,
         )
 
     private val browseHost = object : ChannelBrowsePanel.Host {
@@ -1347,8 +1306,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showControls(channel: ChannelEntity? = currentChannel() ?: activeChannel) {
         if (channel == null) return showCurrentChannelList()
-        clearOverlay()
-        screen = Screen.CONTROLS
+        switchScreen(Screen.CONTROLS)
         controlsPanel.showControls(channel)
     }
 
@@ -1481,14 +1439,14 @@ class MainActivity : AppCompatActivity() {
         override val hubStatus get() = if (::hubStore.isInitialized) hubStore.state().status else com.kantv.app.catalog.HubSubscriptionStatus.NEVER_FETCHED
 
         override fun open(page: SettingsOverlayPanel.Page) {
-            clearOverlay()
-            screen = when (page) {
+            val target = when (page) {
                 SettingsOverlayPanel.Page.SETTINGS -> Screen.SETTINGS
                 SettingsOverlayPanel.Page.SUBSCRIPTIONS -> Screen.SUBSCRIPTIONS
                 SettingsOverlayPanel.Page.HUB -> Screen.HUB
                 SettingsOverlayPanel.Page.UPDATE -> Screen.UPDATE
                 SettingsOverlayPanel.Page.ADVANCED -> Screen.ADVANCED
             }
+            switchScreen(target)
         }
 
         override fun showStatus(text: String) = this@MainActivity.showStatus(text)
@@ -1517,11 +1475,7 @@ class MainActivity : AppCompatActivity() {
                 val hubOutcome = if (hubConfigured) {
                     withContext(Dispatchers.IO) {
                         runCatchingUnlessCancelled {
-                            HubWiring.forceSync(
-                                context = this@MainActivity,
-                                repository = repository,
-                                playbackActive = PlaybackActivityFlag::isActive,
-                            )
+                            HubRefreshWorkerSupport.refresh(this@MainActivity, repository, force = true)
                         }.getOrElse { HubRefreshOutcome.Failed(com.kantv.app.catalog.HubSubscriptionStatus.NETWORK_IO) }
                     }
                 } else {
@@ -1567,52 +1521,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun <T> loadImport(load: suspend () -> T): Result<T>? {
-        catalogStartup.awaitPreparation()
-        return importResultIfAlive({ !isFinishing && !isDestroyed }, load)
-    }
-
-    /**
-     * 已配置枢纽时频道由枢纽自动同步，不再额外自动导入 /live.m3u 造成重复订阅。
-     */
-    private suspend fun ensureDefaultNasSubscription() {
-        if (!PlaybackUxPolicy.shouldAutoImportDefaultNasM3u(HubWiring.isHubConfigured(this))) return
-    }
-
     private fun choosePlaylistFile() {
         filePicker.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain", "*/*"))
     }
 
-    private fun importFromUrl(url: String) {
-        if (importing) return
-        val origin = screen
-        importing = true
-        showStatus("正在导入频道…")
-        scope.launch {
-            val result = loadImport {
-                val attempt = PlaylistAttempt()
-                val text = PlaylistLoader().fromUrl(url)
-                repository.import(text, url, attempt)
-            } ?: return@launch
-            importing = false
-            result.onSuccess { finishImport(it, origin) }.onFailure {
-                showSettingsResult("导入失败，请检查地址和网络后重试", origin)
-            }
-        }
+    private fun importFromUrl(url: String) = importPlaylist("导入失败，请检查地址和网络后重试") {
+        val attempt = PlaylistAttempt()
+        repository.import(PlaylistLoader().fromUrl(url), url, attempt)
     }
 
-    private fun importFromFile(uri: Uri) {
+    private fun importFromFile(uri: Uri) = importPlaylist("文件无法读取或格式不受支持") {
+        repository.import(readText(uri), "content://local-playlist")
+    }
+
+    private fun importPlaylist(failureMessage: String, load: suspend () -> CatalogImportResult) {
         if (importing) return
         val origin = screen
         importing = true
         showStatus("正在导入频道…")
         scope.launch {
-            val result = loadImport {
-                val text = readText(uri)
-                repository.import(text, "content://local-playlist")
-            } ?: return@launch
+            catalogStartup.awaitPreparation()
+            val result = importResultIfAlive({ !isFinishing && !isDestroyed }, load) ?: return@launch
             importing = false
-            result.onSuccess { finishImport(it, origin) }.onFailure { showSettingsResult("文件无法读取或格式不受支持", origin) }
+            result.onSuccess { finishImport(it, origin) }.onFailure { showSettingsResult(failureMessage, origin) }
         }
     }
 
@@ -1669,8 +1600,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFullscreen() {
-        clearOverlay()
-        screen = Screen.FULLSCREEN
+        switchScreen(Screen.FULLSCREEN)
         // 观看期间保持常亮：否则等待换台/起播时电视可能自动熄屏，观感上像是"卡住了"。
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         root.isFocusable = true
@@ -1720,7 +1650,7 @@ class MainActivity : AppCompatActivity() {
         if (!importing) osdHandler.postDelayed(hideStatusRunnable, STATUS_HINT_DURATION_MS)
     }
 
-    private fun clearOverlay() {
+    private fun switchScreen(target: Screen) {
         cancelChannelWait()
         cancelPendingZap()
         // 仅暂停终态回退计时，不清空 pendingTerminalFallback；回到 FULLSCREEN 后若仍处于终态失败则继续回退。
@@ -1740,6 +1670,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         status.bringToFront()
+        screen = target
     }
 
     private fun RouteSelectionToken?.sameSelection(other: RouteSelectionToken?): Boolean =

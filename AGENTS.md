@@ -6,7 +6,7 @@ KanTV is a single-module Android TV application. Production Kotlin code lives in
 
 `server/` is the iptv-nas list & hub service (Python 3.12 standard library only, zero pip deps, guarded by `server/tests/test_stdlib_only.py`) that runs in a Docker container on the home NAS (port 8420) and feeds this app subscriptions/lineups and receives playback feedback. It moved into this repo on 2026-09-25; its code of record is the NAS production deployment. Server tests run offline with `python3.12 server/tests/run_offline.py` (or via the unified entrypoint `python3.12 tools/verify.py --fast`). The frozen two-side contract v1.1 lives at `server/docs/HUB_CONTRACT_V1.md` (single canonical copy since 2026-09-25; `docs/HUB_CONTRACT_V1.md` is now just a pointer). Register changes per `server/docs/HUB_CONTRACT_CHANGELOG.md`. Server runtime data and credentials (`server/data/`, `server/config/settings.json`, `server/config/hub_client_token.txt`, signed-URL artifacts) never enter the repo; see the ignore rules and `server/AGENTS.md`.
 
-Local unit tests mirror the production packages in `app/src/test/java`. Variant-specific code is isolated in `app/src/debug` (only `debug` and `release` build types exist). Keep product decisions and validation records in `docs/` (index in `docs/README.md`), browser-only interaction samples in `prototype/`, and repeatable analysis utilities in `tools/`. `reference/` and `.tools/` contain local research material and are intentionally ignored.
+Local unit tests mirror the production packages in `app/src/test/java`. Device instrumentation lives in `app/src/androidTest`. Both `debug` and `release` use the shared production sources. Keep product decisions and validation records in `docs/` (index in `docs/README.md`) and repeatable analysis utilities in `tools/`. `reference/` and `.tools/` contain local research material and are intentionally ignored.
 
 ## 工程原则
 
@@ -23,7 +23,7 @@ Local unit tests mirror the production packages in `app/src/test/java`. Variant-
 
 ## Build, Test, and Development Commands
 
-- `python3.12 tools/verify.py --fast` is the unified fast offline check (public tree/history privacy gates, tools tests, `bash -n tools/lan_release/release_local.sh`, Gecko Node.js checks, `server/tests/run_offline.py` incl. stdlib-only and `url_key` parity guards, and diagnostics receiver tests).
+- `python3.12 tools/verify.py --fast` is the unified fast offline check (public tree/history privacy gates, tools tests, `bash -n tools/lan_release/release_local.sh`, `server/tests/run_offline.py` incl. stdlib-only and `url_key` parity guards, and diagnostics receiver tests).
 - `python3.12 tools/verify.py --android` runs `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` (standard Android pre-PR check).
 - `python3.12 tools/verify.py --release-check` runs ABI and release-diagnostics contract tests plus release runtime inventory, release build/lint, and exact runtime notice verification.
 - `python3.12 tools/verify.py --docker` runs `server/tests/run_docker_private_sources.py` (isolated local Docker acceptance); `--all` runs every profile (`--all --skip-docker` omits Docker).
@@ -37,7 +37,7 @@ Local unit tests mirror the production packages in `app/src/test/java`. Variant-
   `./gradlew :app:testDebugUnitTest --tests '*HubServerPayloadSmokeTest*' -Dkantv.hub.payload=/tmp/hub_payload.json`
   It does not replace the vector gate: live routes are currently all zero-hit shapes.
 
-Use JDK 17 (with Android SDK Platform 36 and Build-Tools 36.0.0, matching CI) and Python 3.12 for server/tooling scripts. The Gradle wrapper supplies the required Gradle version. Release builds always keep `KANTV_DIAGNOSTICS=false` and empty diagnostic defaults (guarded by `ReleaseDiagnosticsContractTest.kt`).
+Use JDK 17 (with Android SDK Platform 36 and Build-Tools 36.0.0, matching CI) and Python 3.12 for server/tooling scripts. The Gradle wrapper supplies the required Gradle version. Heavy debug diagnostics have been removed. `ReleaseDiagnosticsContractTest.kt` guards against reintroducing `KANTV_DIAGNOSTICS` or `DIAGNOSTIC_DEFAULT_*` fields in Gradle or BuildConfig for either build type.
 
 ## Coding Style & Naming Conventions
 
@@ -58,7 +58,7 @@ For a suspected regression, first run the pre-change build as a control on the *
 - 修改 M3U 或 Gecko 播放行为、缓冲、音频输出、解码/渲染、HLS 代理、换源与恢复、播放生命周期、相关依赖或监测调度前，先在同一 **5X、频道、实际线路** 上运行基线对照。记录版本/包哈希、线路指纹、启动周期、输出设置、网络条件和操作步骤；只保存脱敏证据。基线异常时先重新判断环境和来源，不直接归因候选代码。
 - 候选包重复相同操作与播放观察窗口。实际线路改变、盒子重启或输出/网络条件变化时不能当作有效同条件对照；记录差异并重新验证。覆盖本次影响的首次播放、持续播放、换台或前后台恢复，至少完整越过已知故障窗口，不以短暂出声/出画替代持续播放检查。
 - 原始签名 APK 是正式对照产物。不得覆盖或删除基线 APK、源码归档与清单，也不得清空订阅、频道或应用数据来强行降级。如果安装限制必须重建对照，仅允许基于归档源码调整安装/发布编号和既有构建环境注入，播放源码、依赖、Gecko 和监测开关必须保持一致并核对哈希；明确标记为“重建对照包”，不能称为原始基线 APK。
-- **不得增加播放监测负担。** 正式包保持 `KANTV_DIAGNOSTICS=false`；保留基线已有的必要错误处理与低频播放保护。不得新增或恢复持续采集器、提高采样频率、逐帧音画配对、持续日志拉取、周期性 PSS/全 TS 扫描、PixelCopy/GPU 画面读回或性能追踪来代替真实验收。诊断仅使用已有错误信息和必要的单次、限量状态读取；不得因工具或 Skill 建议自行放宽此约束。
+- **不得增加播放监测负担。** 调试包和正式包均不得恢复已移除的重诊断功能、开关或默认配置。保留基线已有的必要错误处理与低频播放保护。不得新增或恢复持续采集器、提高采样频率、逐帧音画配对、持续日志拉取、周期性 PSS/全 TS 扫描、PixelCopy/GPU 画面读回或性能追踪来代替真实验收。诊断仅使用已有错误信息和必要的单次、限量状态读取；不得因工具或 Skill 建议自行放宽此约束。
 - 每次播放变更分别报告本地检查、基线/候选真实设备对照和实际播放验收。软件时间戳、构建成功、HTTP 下载、自动检查与播放器存活不等于音画同步验收。播放候选未完成对照与实际验收前不得替换家庭稳定更新入口；本地准备、隔离验证和保留回滚包可继续执行。
 - 新版本号、构建、CI 或短时运行成功不会自动更新此基线。只有用户明确验收并要求替换稳定基线后，才新增基线记录并更新当前指针；旧版归档与验收证据必须保留。
 

@@ -20,7 +20,6 @@ data class PlaybackRequest(
     val uri: String,
     val mimeType: String? = null,
     val requestHeaders: Map<String, String> = emptyMap(),
-    val preferredKernel: PlaybackKernel? = null,
     /** 枢纽 route 字段（服务端下发，客户端不推断）。非枢纽来源为 null。 */
     val hubRoute: String? = null,
     /** 枢纽线路的 url_key（40 位哈希）。回流只上报它，绝不上报原始 URL。 */
@@ -37,15 +36,6 @@ data class PlaybackRequest(
     val mediaLabel: String? = null,
     val routeSourceKind: RouteSourceKind = if (hubRoute != null) RouteSourceKind.HUB else RouteSourceKind.M3U,
 )
-
-data class PlaybackCompatibility(
-    val preferredKernel: PlaybackKernel? = null,
-)
-
-/** Generic compatibility defaults. Device-gated exceptions are intentionally not enabled. */
-object PlaybackCompatibilityPolicy {
-    fun forChannel(_identity: String?, _channelId: String): PlaybackCompatibility = PlaybackCompatibility()
-}
 
 enum class PlaybackTrackKind { VIDEO, AUDIO, SUBTITLE, OTHER }
 
@@ -88,20 +78,6 @@ data class PlaybackTrackInfo(
     val label: String? = null,
 )
 
-enum class KernelSelectionReason {
-    DEFAULT,
-    SOURCE_COMPATIBILITY,
-    LEARNED_PREFERENCE,
-    MANUAL_REOPEN,
-    FIRST_FRAME_TIMEOUT,
-    FRAME_STALLED,
-    BUFFERING_TIMEOUT,
-    FORMAT_UNSUPPORTED,
-    DECODER_ERROR,
-    STREAM_ENDED,
-    OTHER_ERROR,
-}
-
 data class PlaybackTrackSnapshot(
     val sessionId: Long,
     val channelId: String,
@@ -110,15 +86,10 @@ data class PlaybackTrackSnapshot(
 
 sealed interface PlaybackTechnicalUpdate {
     data object PreparingPlayback : PlaybackTechnicalUpdate
-    data class RuntimeGeneration(val generation: Long) : PlaybackTechnicalUpdate
+    data class RuntimeGeneration(val generation: Long, val reopened: Boolean = false) : PlaybackTechnicalUpdate
     data class StreamDeliverySelected(
         val strategy: StreamDeliveryStrategy,
         val reason: StreamDeliveryReason,
-    ) : PlaybackTechnicalUpdate
-
-    data class KernelSelected(
-        val kernel: PlaybackKernel,
-        val reason: KernelSelectionReason,
     ) : PlaybackTechnicalUpdate
 
     data class TracksDetected(

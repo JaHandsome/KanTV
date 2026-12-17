@@ -658,9 +658,7 @@ class PlaybackCoordinatorTest {
         assertTrue(coordinator.switchToNextSource())
         assertNull(coordinator.trackSnapshot)
         engine.emit(event)
-        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.KernelSelected(
-            PlaybackKernel.MEDIA3, KernelSelectionReason.MANUAL_REOPEN,
-        )))
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.RuntimeGeneration(2, reopened = true)))
         assertNull(coordinator.trackSnapshot)
         coordinator.select(request("two"))
         engine.emit(event)
@@ -670,6 +668,22 @@ class PlaybackCoordinatorTest {
         assertEquals(PlaybackTrackSnapshot(engine.lastSession, "two", tracks), snapshots.last())
         coordinator.stop()
         assertNull(coordinator.trackSnapshot)
+    }
+
+    @Test fun reopenClearsTrackChoicesAndShowsAlternativeUntilMediaArrives() {
+        val c = coordinator()
+        c.select(request("one"))
+        val session = engine.lastSession
+        val tracks = listOf(PlaybackTrackInfo(PlaybackTrackKind.AUDIO, "aac", null, "zh"))
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.TracksDetected(tracks)))
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.RuntimeGeneration(1)))
+        assertEquals(PlaybackTrackSnapshot(session, "one", tracks), c.trackSnapshot)
+
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.RuntimeGeneration(2, reopened = true)))
+        assertNull(c.trackSnapshot)
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), states.last())
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback))
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.PREPARING), states.last())
     }
 
     @Test fun receivingMediaAdvancesOpeningButNeverClaimsAFrameWasDisplayed() {

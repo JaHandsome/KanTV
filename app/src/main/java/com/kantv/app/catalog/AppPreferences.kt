@@ -103,47 +103,29 @@ class AppPreferences internal constructor(
         synchronized(lock) { readFavoriteIds(migratedPreferences()) }
     }
 
-    suspend fun isFavoriteChannel(channelId: String): Boolean = withContext(Dispatchers.IO) {
-        if (channelId.isBlank()) return@withContext false
-        synchronized(lock) { channelId in readFavoriteIds(migratedPreferences()) }
-    }
+    suspend fun isFavoriteChannel(channelId: String): Boolean =
+        channelId.isNotBlank() && channelId in favoriteChannelIds()
 
     /** 切换频道收藏状态；返回切换后的状态（true = 已收藏，false = 已取消）。 */
-    suspend fun toggleFavoriteChannel(channelId: String): Boolean = withContext(Dispatchers.IO) {
-        if (channelId.isBlank()) return@withContext false
-        synchronized(lock) {
-            val prefs = migratedPreferences()
-            val existing = readFavoriteIds(prefs)
-            val nowFavorite: Boolean
-            val updated = if (channelId in existing) {
-                nowFavorite = false
-                existing.filterNot { it == channelId }
-            } else {
-                nowFavorite = true
-                existing + channelId
-            }
-            prefs.edit(commit = true) { putString(FAVORITE_CHANNELS, encodeIdList(updated)) }
-            nowFavorite
-        }
-    }
+    suspend fun toggleFavoriteChannel(channelId: String): Boolean =
+        channelId.isNotBlank() && channelId in updateFavorites(channelId) { !it }
 
     /** 幂等设置频道收藏状态并返回最新有序列表。 */
-    suspend fun setFavoriteChannel(channelId: String, favorite: Boolean): List<String> = withContext(Dispatchers.IO) {
-        synchronized(lock) {
-            val prefs = migratedPreferences()
-            val existing = readFavoriteIds(prefs)
-            if (channelId.isBlank()) return@synchronized existing
-            val updated = when {
-                favorite && channelId in existing -> existing
-                favorite -> existing + channelId
-                else -> existing.filterNot { it == channelId }
-            }
-            if (updated != existing) {
+    suspend fun setFavoriteChannel(channelId: String, favorite: Boolean): List<String> =
+        updateFavorites(channelId) { favorite }
+
+    private suspend fun updateFavorites(channelId: String, desired: (Boolean) -> Boolean): List<String> =
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                val prefs = migratedPreferences()
+                val existing = readFavoriteIds(prefs)
+                val current = channelId in existing
+                if (channelId.isBlank() || desired(current) == current) return@synchronized existing
+                val updated = if (current) existing - channelId else existing + channelId
                 prefs.edit(commit = true) { putString(FAVORITE_CHANNELS, encodeIdList(updated)) }
+                updated
             }
-            updated
         }
-    }
 
     private fun readFavoriteIds(prefs: SharedPreferences): List<String> {
         val raw = prefs.getString(FAVORITE_CHANNELS, null) ?: return emptyList()

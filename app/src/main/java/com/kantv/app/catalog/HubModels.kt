@@ -45,11 +45,7 @@ data class HubSignedParams(
 data class HubNotice(val code: String, val detail: String) {
     companion object {
         const val CODE_SCHEMA_UNSUPPORTED = "schema_unsupported"
-        const val CODE_CAPS_UNKNOWN = "caps_unknown"
         const val CODE_OTHER = "other"
-
-        /** 本版仅定义 schema_unsupported；未知 code 服务端必须接受并计数。 */
-        val knownCodes: Set<String> = setOf(CODE_SCHEMA_UNSUPPORTED, CODE_CAPS_UNKNOWN, CODE_OTHER)
     }
 }
 
@@ -195,8 +191,6 @@ object HubCaps {
 
     /** 客户端声明的能力集合（顺序固定，便于断言与日志比对）。 */
     val declared: List<String> = listOf(HLS_TS, HLS_AES128, FLV, DASH_CLEARKEY)
-
-    val declaredCsv: String get() = declared.joinToString(",")
 
     /** 服务端遇到未知 caps 必须忽略；客户端只发送封闭集合内的值。 */
     fun sanitize(values: List<String>): List<String> = values.filter { it in declared }

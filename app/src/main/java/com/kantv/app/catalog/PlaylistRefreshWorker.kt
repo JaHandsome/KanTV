@@ -53,7 +53,6 @@ class PlaylistRefreshWorker(
             context = applicationContext,
             repository = repository,
             force = force,
-            playbackActive = PlaybackActivityFlag::isActive,
         )
         PlaylistRefreshRunner.refresh(
             repository = repository,
@@ -200,43 +199,6 @@ internal object HubWiring {
         )
     }
 
-    suspend fun syncIfDue(
-        context: Context,
-        minIntervalMs: Long = HubRefreshPolicy.DEFAULT_FOREGROUND_INTERVAL_MS,
-        repository: CatalogRepository = repository(context),
-        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
-        nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome =
-        coordinator(context, repository)?.syncIfDue(
-            minIntervalMs = minIntervalMs,
-            playbackActive = playbackActive,
-            nowMs = nowMs,
-        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
-
-    suspend fun forceSync(
-        context: Context,
-        repository: CatalogRepository = repository(context),
-        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
-        nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome =
-        coordinator(context, repository)?.forceSync(
-            playbackActive = playbackActive,
-            nowMs = nowMs,
-        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
-
-    suspend fun syncOnPlaybackFailed(
-        context: Context,
-        minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_FAILURE_SYNC_MIN_INTERVAL_MS,
-        repository: CatalogRepository = repository(context),
-        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
-        nowMs: Long = System.currentTimeMillis(),
-    ): HubRefreshOutcome =
-        coordinator(context, repository)?.syncOnPlaybackFailed(
-            minIntervalMs = minIntervalMs,
-            playbackActive = playbackActive,
-            nowMs = nowMs,
-        ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
-
     suspend fun syncForPlaybackRecovery(
         context: Context,
         minIntervalMs: Long = HubRefreshPolicy.PLAYBACK_RECOVERY_SYNC_MIN_INTERVAL_MS,
@@ -260,19 +222,21 @@ internal object HubWiring {
         )
 }
 
-/** 投递通道的执行封装：只为复用与可读性存在，本身不含业务策略。 */
+/** 前台、后台 Worker 和探测程序共用的枢纽刷新入口。 */
 internal object HubRefreshWorkerSupport {
     suspend fun refresh(
         context: Context,
         repository: CatalogRepository,
-        force: Boolean,
-        playbackActive: () -> Boolean,
+        force: Boolean = false,
+        playbackActive: () -> Boolean = PlaybackActivityFlag::isActive,
         nowMs: Long = System.currentTimeMillis(),
+        minIntervalMs: Long = HubRefreshPolicy.REFRESH_INTERVAL_MS,
     ): HubRefreshOutcome =
         HubWiring.coordinator(context, repository)?.refresh(
             force = force,
             playbackActive = playbackActive,
             nowMs = nowMs,
+            minIntervalMs = minIntervalMs,
         ) ?: HubRefreshOutcome.Skipped("ENDPOINT_INVALID")
 }
 
@@ -304,9 +268,6 @@ object HubProtocolNotes {
             putInt(KEY_COUNT_PREFIX + code, count)
         }
     }
-
-    fun last(context: Context): String? =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST, null)
 }
 
 /** Aggregate outcome of a custom-subscription refresh batch (never includes URLs or exception text). */

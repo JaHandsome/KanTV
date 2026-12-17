@@ -43,10 +43,29 @@ object LocalRouteHealthPolicy {
         }.sortedBy { it.second }.map { it.first }
     }
 
+    /** Length-prefix the URI, type and sorted headers to keep the SHA-256 input unambiguous. */
+    internal fun sourceFingerprint(request: PlaybackRequest): String {
+        val identity = buildString {
+            appendPart(request.uri)
+            appendPart(request.mimeType.orEmpty())
+            request.requestHeaders.entries
+                .sortedWith(compareBy<Map.Entry<String, String>>({ it.key }, { it.value }))
+                .forEach { entry ->
+                    appendPart(entry.key)
+                    appendPart(entry.value)
+                }
+        }
+        return Hashing.sha256Hex(identity.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun StringBuilder.appendPart(value: String) {
+        append(value.length).append(':').append(value)
+    }
+
     private fun fingerprint(request: PlaybackRequest): String {
         val key = request.hubUrlKey
         if (request.routeSourceKind != RouteSourceKind.HUB || key.isNullOrBlank()) {
-            return SourcePlaybackProfileStore.fingerprint(request)
+            return sourceFingerprint(request)
         }
         // channelId is the stable internal projection of channel_id. Never hash a rotating
         // signed URL when the server already supplied its identity.

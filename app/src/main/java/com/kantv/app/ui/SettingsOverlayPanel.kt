@@ -70,15 +70,17 @@ class SettingsOverlayPanel(
     }
 
     fun refreshChannelListSummary() {
-        subscriptionSummary?.text = channelListStatusText(
-            hubConfigured = host.isHubConfigured,
-            hubLastSuccessAtMs = host.hubLastSuccessAtMs,
-            hubStatus = host.hubStatus,
-            channelCount = host.channelCount,
-            subscriptions = subscriptions,
-            defaultPlaylistMode = host.defaultPlaylistMode,
-        )
+        subscriptionSummary?.text = channelListSummary()
     }
+
+    private fun channelListSummary(): String = channelListStatusText(
+        hubConfigured = host.isHubConfigured,
+        hubLastSuccessAtMs = host.hubLastSuccessAtMs,
+        hubStatus = host.hubStatus,
+        channelCount = host.channelCount,
+        subscriptions = subscriptions,
+        defaultPlaylistMode = host.defaultPlaylistMode,
+    )
 
     private var hubAddressField: EditText? = null
 
@@ -133,16 +135,7 @@ class SettingsOverlayPanel(
         }
         panel.addView(update)
         panel.addView(refreshFeedback)
-        subscriptionSummary = ui.body(
-            channelListStatusText(
-                hubConfigured = host.isHubConfigured,
-                hubLastSuccessAtMs = host.hubLastSuccessAtMs,
-                hubStatus = host.hubStatus,
-                channelCount = host.channelCount,
-                subscriptions = subscriptions,
-                defaultPlaylistMode = host.defaultPlaylistMode,
-            ),
-        )
+        subscriptionSummary = ui.body(channelListSummary())
         panel.addView(subscriptionSummary)
         panel.addView(ui.tvButton("返回管理") { showSettings() })
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))

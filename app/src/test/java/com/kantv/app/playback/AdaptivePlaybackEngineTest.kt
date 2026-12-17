@@ -20,7 +20,7 @@ class AdaptivePlaybackEngineTest {
         assertTrue(privateSession != 42L)
         assertEquals(PlaybackEvent.FirstFrame(42L), events.last())
         assertEquals(
-            PlaybackTechnicalUpdate.KernelSelected(PlaybackKernel.MEDIA3, KernelSelectionReason.DEFAULT),
+            PlaybackTechnicalUpdate.RuntimeGeneration(privateSession),
             events.filterIsInstance<PlaybackEvent.Technical>().first().update,
         )
     }
@@ -42,7 +42,7 @@ class AdaptivePlaybackEngineTest {
     }
 
     @Test
-    fun stablePlaybackDoesNotChangeKernelSelectionAcrossChannelSwitches() {
+    fun stablePlaybackRetainsOneEngineAcrossChannelSwitches() {
         val media3 = RecordingEngine()
         val events = mutableListOf<PlaybackEvent>()
         var created = 0
@@ -64,9 +64,7 @@ class AdaptivePlaybackEngineTest {
         assertEquals(0, media3.stopCount)
         assertEquals(0, media3.releaseCount)
         assertEquals(listOf(PlaybackEvent.FirstFrame(77L)), events.filterIsInstance<PlaybackEvent.FirstFrame>())
-        val selections = events.filterIsInstance<PlaybackEvent.Technical>()
-            .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.KernelSelected>()
-        assertEquals(listOf(KernelSelectionReason.DEFAULT, KernelSelectionReason.DEFAULT), selections.map { it.reason })
+        assertEquals(listOf(42L, 77L), events.filterIsInstance<PlaybackEvent.Loading>().map { it.sessionId })
     }
 
     @Test
@@ -76,13 +74,10 @@ class AdaptivePlaybackEngineTest {
         val engine = AdaptivePlaybackEngine({ media3 })
         engine.setEventListener(events::add)
         engine.setHasBackupSource(true)
-        engine.play(42L, request().copy(preferredKernel = PlaybackKernel.MEDIA3))
+        engine.play(42L, request())
         assertTrue(media3.backupAvailable)
         engine.recoverToLive(41L)
         engine.recoverToLive(42L)
-        val reasons = events.filterIsInstance<PlaybackEvent.Technical>()
-            .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.KernelSelected>().map { it.reason }
-        assertEquals(listOf(KernelSelectionReason.SOURCE_COMPATIBILITY), reasons)
         val internalSession = media3.played.single().first
         assertEquals(listOf(internalSession), media3.recoveries)
         media3.emit(PlaybackEvent.FirstFrame(internalSession))
@@ -112,13 +107,14 @@ class AdaptivePlaybackEngineTest {
         val generations = events.filterIsInstance<PlaybackEvent.Technical>()
             .map { it.update }.filterIsInstance<PlaybackTechnicalUpdate.RuntimeGeneration>()
         assertEquals(listOf(oldPrivateSession, newPrivateSession), generations.map { it.generation })
+        assertEquals(listOf(false, true), generations.map { it.reopened })
         assertTrue(generations.none { it.generation == 42L })
     }
 
     @Test
     fun fingerprintChangesWhenHeadersChangeWithoutContainingTheHeaderValue() {
-        val first = SourcePlaybackProfileStore.fingerprint(request(headers = mapOf("Authorization" to "secret-a")))
-        val second = SourcePlaybackProfileStore.fingerprint(request(headers = mapOf("Authorization" to "secret-b")))
+        val first = LocalRouteHealthPolicy.sourceFingerprint(request(headers = mapOf("Authorization" to "secret-a")))
+        val second = LocalRouteHealthPolicy.sourceFingerprint(request(headers = mapOf("Authorization" to "secret-b")))
 
         assertTrue(first != second)
         assertFalse(first.contains("secret-a"))
@@ -126,11 +122,10 @@ class AdaptivePlaybackEngineTest {
 
     @Test
     fun fingerprintFollowsTheSourceEvenWhenChannelIdentityChanges() {
-        val first = SourcePlaybackProfileStore.fingerprint(request())
-        val second = SourcePlaybackProfileStore.fingerprint(request().copy(channelId = "renamed-channel"))
+        val first = LocalRouteHealthPolicy.sourceFingerprint(request())
+        val second = LocalRouteHealthPolicy.sourceFingerprint(request().copy(channelId = "renamed-channel"))
 
         assertEquals(first, second)
-        assertEquals(first, SourcePlaybackProfileStore.sourceHash(request()))
         assertTrue(first.matches(Regex("[0-9a-f]{64}")))
     }
 

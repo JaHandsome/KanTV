@@ -24,8 +24,8 @@
 | `data/M3uPlaylistImporter` | 新增可选的服务端别名表注入；命中即按 `channel_id` 归因，未命中行为不变 |
 | `playback/AdaptivePlaybackEngine` / `Media3PlaybackEngine` | 单内核 Media3 播放引擎（VLC 已于 2026-09-15 移除），承载 HLS / FLV / DASH-ClearKey 线路 |
 | `catalog/HubConfig` / `HubPairingService` | 运行期安全配对家庭服务（局域网明文白名单或 HTTPS，密钥经 `SecretBox` 加密落盘），同时兼容构建期默认值 |
-| `diagnostics/DiagnosticUploadWorker` | WorkManager 后台上传模式参考；回流独立成 Worker，避免互相阻塞 |
-| `diagnostics/StallDetector` | 停帧信号复用：`PlaybackUiState.Recovering`（由既有帧进度门驱动）等价于一次停帧 |
+| `diagnostics/HubFeedbackUploadWorker` | 通过 WorkManager 上传 Hub 播放结果和协议通知。客户端已移除重诊断报告上传功能。 |
+| `diagnostics/PlaybackFeedbackCollector` | 进入 `PlaybackUiState.Recovering` 时记录停顿。冻结时长按实际观看期间的画面进度事件间隔统计，暂停和后台时间不计入。 |
 | `update/LanUpdateClient` | 端点/token 的构建期环境变量注入模式一致 |
 
 ## 3. url_key 向量与强制门禁（v1.1 §2.5）
@@ -85,14 +85,11 @@ python3.12 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resou
 
 ## 4. 语义决定与解释
 
-### 4.1 「内置清单降级为 fallback」（T8）的落地方式
+### 4.1 可选内置清单
 
-- asset 文件保留，`.gitignore` 例外不变，**不删除任何频道条目**。
-- 一旦枢纽订阅成功，`applyHubSubscription` 会把来源 owner 中的
-  `apk-bundled-default` 一并移除：内置清单因此不再参与目录，只在
-  「从未成功拉取过服务端订阅」时被播种（`HubRefreshPolicy.shouldSeedBundledFallback`）。
-- 这会让「只能由内置清单提供、且服务端未投递」的频道从目录中消失。这与
-  「不再是主来源」一致，但确实是有用户可感知的变化，故在此显式记录。
+仓库和通用 APK 不含播放源。`CatalogBootstrapper` 在本地目录为空或尚未检查过内置清单时检查可选资源，资源缺失也能正常启动。若构建提供了清单，`DefaultPlaylistSeedingPolicy` 根据本地播放列表、订阅和频道状态决定是否导入。
+
+成功应用 Hub 订阅时，`applyHubSubscription` 移除旧的 `apk-bundled-default` 来源归属。仅由内置清单提供且没有其他来源的频道会退出目录，用户自建订阅保留。
 
 ### 4.2 route 永不推断
 
@@ -146,7 +143,6 @@ python3.12 tools/generate_urlkey_vectors.py --signed-params > app/src/test/resou
 - 能力自动探测：真实试播一次 `dash-clearkey` 成功后再声明该 cap。
 - 用枢纽 `groups` 定义 UI 分组（本次沿用既有分组展示）。
 - 两端共享一份 t2s 表（或改用 ICU），消除 §1.1 步骤 3 的覆盖差异。
-- 回流采集对齐 `StallDetector` 的原始信号（本次用 `Recovering` 状态近似停帧）。
 - 回流队列上限与老化策略（当前为 FIFO + results 批量上限 12 / notices 上限 8）。
 - MPD 文本注入 ClearKey 的降级方案（本次只实现内联 `clearkey`）。
 - 通用 `web-embed` 地址的容器放开。

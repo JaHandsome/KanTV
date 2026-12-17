@@ -25,6 +25,7 @@ import datetime
 import os
 import sqlite3
 import threading
+from itertools import batched
 
 from app import schema
 from app.config import DEFAULT_SETTINGS
@@ -36,6 +37,12 @@ log = get_logger('db')
 # 语义分野：前三者=投递通道；后两者=不可投递态。
 DELIVERABLE_PROFILES = ('direct', 'm3u-kodiprop', 'media3-json')   # 投递通道
 NON_DELIVERABLE_PROFILES = ('need-key', 'unsupported-drm')         # 不可投递态
+
+
+def query_in_batches(query, sql, values):
+    """按 500 项执行 IN 查询。仅展开占位符，值仍由 SQLite 绑定。"""
+    for batch in batched(values, 500):
+        yield from query(sql.format(marks=','.join('?' * len(batch))), batch)
 
 
 def delivery_profile(encryption, drm):

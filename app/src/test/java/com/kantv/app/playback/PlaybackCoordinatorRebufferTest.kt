@@ -79,7 +79,7 @@ class PlaybackCoordinatorRebufferTest {
         assertEquals(listOf(2_500L, 2_000L), counted)
         assertFalse(stateAtSwitch.any { it is PlaybackUiState.Recovering })
         assertEquals(PlaybackUiState.Ready("one"), stateAtSwitch.last())
-        val hash = SourcePlaybackProfileStore.fingerprint(requireNotNull(coordinator.activeRequest()))
+        val hash = LocalRouteHealthPolicy.sourceFingerprint(requireNotNull(coordinator.activeRequest()))
         assertEquals(64, hash.length)
         assertFalse(hash.contains("example.invalid"))
     }

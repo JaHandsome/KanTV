@@ -50,7 +50,7 @@ class LocalRouteHealthStoreTest {
         store.recordStable(hub2)
         assertEquals(listOf(hub1, hub2, b, a, c), store.order(original))
         val state = JSONObject(prefs.getString("channel", null)!!)
-        assertEquals(SourcePlaybackProfileStore.fingerprint(b), state.getString("preferredFingerprint"))
+        assertEquals(LocalRouteHealthPolicy.sourceFingerprint(b), state.getString("preferredFingerprint"))
     }
 
     @Test fun hubWithoutKeyUsesOriginalFingerprintAndNeverPromotes() {
@@ -111,8 +111,8 @@ class LocalRouteHealthStoreTest {
         store.recordStable(c)
         val raw = prefs.all.toString()
         listOf("https", "media.invalid", "X-Test", "header-value").forEach { assertFalse(raw.contains(it)) }
-        assertTrue(raw.contains(SourcePlaybackProfileStore.fingerprint(a)))
-        assertTrue(raw.contains(SourcePlaybackProfileStore.fingerprint(c)))
+        assertTrue(raw.contains(LocalRouteHealthPolicy.sourceFingerprint(a)))
+        assertTrue(raw.contains(LocalRouteHealthPolicy.sourceFingerprint(c)))
         val reopened = LocalRouteHealthStore(prefs) { now }
         assertEquals(listOf(c, b, a), reopened.order(listOf(a, b, c)))
         val differentHeader = c.copy(requestHeaders = emptyMap())
@@ -124,8 +124,8 @@ class LocalRouteHealthStoreTest {
         routes.forEach { now++; store.recordFailure(it) }
         val failures = JSONObject(prefs.getString("channel", null)!!).getJSONObject("failedUntilMs")
         assertEquals(16, failures.length())
-        assertFalse(failures.has(SourcePlaybackProfileStore.fingerprint(routes[1])))
-        assertTrue(failures.has(SourcePlaybackProfileStore.fingerprint(routes.last())))
+        assertFalse(failures.has(LocalRouteHealthPolicy.sourceFingerprint(routes[1])))
+        assertTrue(failures.has(LocalRouteHealthPolicy.sourceFingerprint(routes.last())))
         val reversed = routes.reversed()
         assertEquals(listOf(routes[1], routes[0]) + routes.drop(2), store.order(reversed))
     }

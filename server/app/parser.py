@@ -107,11 +107,28 @@ def clearkey_kid(obj):
     return obj['kid'].lower()
 
 
+class SimplifiedChinese:
+    """按映射对象身份缓存转换表，配置热更新替换字典时自动失效。"""
+
+    def __init__(self):
+        self._cache = None
+
+    def translate(self, text, channels):
+        mapping = channels.get('t2s_map')
+        if not mapping or not text:
+            return text
+        cache = self._cache
+        if cache is None or cache[0] is not mapping:
+            cache = self._cache = (mapping, str.maketrans(mapping))
+        return str(text).translate(cache[1])
+
+
 class ChannelParser(object):
     """频道与 URL 的归一化/分类/评分（纯函数集合，持有 channels 配置引用）。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self._simplified = SimplifiedChinese()
 
     # ---------- 解析 ----------
     @staticmethod
@@ -315,7 +332,7 @@ class ChannelParser(object):
         发现入库对每条源都走 `_match`。公开配置约 100 个目标、100 个别名、
         30 个卫视名；若每次都 `set()` 再按长度排序，大清单的开销在排序而不在匹配。
         热加载用新对象整体替换 channels / aliases / weishi，按对象身份失效。
-        就地修改同一 list/dict 不会被看见，与 `_t2s_table` 同一约定。
+        就地修改同一 list/dict 不会被看见，与 `SimplifiedChinese` 同一约定。
         """
         channels = self.cfg.channels if isinstance(getattr(self.cfg, 'channels', None), dict) else _NO_MAP
         targets_src = channels.get('channels') or _NO_LIST
@@ -338,32 +355,8 @@ class ChannelParser(object):
         self._match_tables_cache = (targets_src, aliases, weishi, tables)
         return tables
 
-    def _t2s_table(self):
-        """繁体->简体字符转换表（惰性构建 + 按映射对象身份缓存）。
-
-        映射外置于 channels.json 的 `t2s_map`；配置热重载会以新 dict 对象替换该值，
-        故按对象身份（`is`）失效缓存：既避免每次调用重建 maketrans，又保证热更新即时生效。
-        缓存同时持有映射对象引用，杜绝 id 复用导致的旧表误命中。
-        """
-        mapping = self.cfg.channels.get('t2s_map') or {}
-        cache = getattr(self, '_t2s_cache', None)
-        if cache is not None and cache[0] is mapping:
-            return cache[1]
-        table = str.maketrans(mapping) if mapping else {}
-        self._t2s_cache = (mapping, table)
-        return table
-
     def _to_simplified(self, name):
-        """繁体 -> 简体字符级预转换（域内字符表，非完整 OpenCC）。
-
-        仅做逐字符映射，不做分词/词组；未命中的字符原样保留。表为空时原样返回。
-        """
-        if not name:
-            return name
-        table = self._t2s_table()
-        if not table:
-            return name
-        return str(name).translate(table)
+        return self._simplified.translate(name, self.cfg.channels) if name else name
 
     def normalize_channel(self, name):
         """发现层频道名 -> 目标频道键（channels.json 的 channels 之一）；未匹配返回 ''。

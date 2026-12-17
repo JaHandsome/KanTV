@@ -13,7 +13,6 @@ enum class HubEndpointError { EMPTY, INVALID_FORMAT, CLEARTEXT_PUBLIC_HOST }
 object HubEndpointPolicy {
     const val SUBSCRIPTION_PATH = "/api/hub/v1/subscription"
     const val FEEDBACK_PATH = "/api/hub/v1/feedback"
-    const val FEEDBACK_SUMMARY_PATH = "/api/hub/v1/feedback/summary"
 
     /** 只接受干净的绝对地址：http(s)、有 host、无 userinfo/query/fragment、端口合法。 */
     fun validEndpoint(value: String?): Boolean {
