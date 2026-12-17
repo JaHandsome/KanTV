@@ -55,7 +55,7 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 
 将 `YOUR_TEST_DEVICE_SERIAL` 替换为 `adb devices` 中自己的测试设备序列号。客户端包名为 `com.kantv.app`，开发签名与既有正式签名可能不同。已有正式安装遇到签名或降级冲突时，保留原应用与数据，换独立测试环境；不要通过卸载、清空数据或覆盖稳定入口来强行安装候选。
 
-首次启动无内置频道，可在居中欢迎页或「管理 → 家庭服务」配对自己的局域网 / HTTPS 服务，或在「管理 → 高级管理」中导入以 `#EXTM3U` 开头的 M3U 播放列表与本地文件。客户端默认没有 Hub、更新和诊断配对，不要求提供 NAS。
+首次启动无内置频道，可在居中欢迎页或「管理 → 家庭服务」配对自己的局域网 / HTTPS 服务，或在「管理 → 高级管理」中导入以 `#EXTM3U` 开头的 M3U 播放列表与本地文件。客户端默认没有 Hub 和更新配对，不要求提供 NAS。
 
 若已部署自己的列表服务，在 KanTV 或其他 M3U 播放器中导入 `http://你的服务地址:8420/live.m3u`，无需重新编译客户端（旧版 TVBox 专用 `/live.txt` 与 `/tvbox_lives_snippet.json` 已退役）。
 
@@ -66,7 +66,6 @@ adb -s YOUR_TEST_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
 | `KANTV_HUB_ENDPOINT` | 自己的 Hub 基地址；空值关闭 Hub 默认订阅与回流 |
 | `KANTV_HUB_FEEDBACK_TOKEN` | 自己服务端的回流凭据；未配置时不上传回流 |
 | `KANTV_UPDATE_ENDPOINT` / `KANTV_UPDATE_TOKEN` | 自己的更新清单与认证；两者配对后才启用 |
-| `KANTV_DIAGNOSTIC_ENDPOINT` / `KANTV_DIAGNOSTIC_TOKEN` | 保留的诊断默认字段；正式 `release` 包始终保持 `KANTV_DIAGNOSTICS=false` 且默认值为空 |
 | `KANTV_RELEASE_KEYSTORE_FILE` / `KANTV_RELEASE_KEYSTORE_PASSWORD` / `KANTV_RELEASE_KEY_ALIAS` / `KANTV_RELEASE_KEY_PASSWORD` | 自己的正式签名材料；需要签名时四项同时提供 |
 
 构建环境变量用于提供默认配对端点；通用版本同样可在应用「管理 → 家庭服务」中运行期配对（回流密钥经本机 Keystore 加密保存），且没有有效构建端点时不会误启用历史家庭偏好，也不删除用户已导入的 M3U 订阅。不要把令牌、私钥或密码写入项目文件、命令历史、CI 日志或示例。
@@ -79,7 +78,7 @@ KANTV_HUB_ENDPOINT=http://example.invalid:8420 ./gradlew :app:assembleDebug
 
 这里使用不可达的示例域名；部署时替换为自己的 LAN 地址。令牌由凭据工具直接注入进程环境，不在终端输出。
 
-Hub 需先在自己的服务端启用并配置，反馈凭据与普通列表订阅分开处理。更新与诊断上传也各自使用自己的配对；开发构建带诊断能力，正式 `release` 包始终保持 `KANTV_DIAGNOSTICS=false`。不要将嵌入 APK 的 token 当作公网访问控制的唯一边界。
+Hub 需先在自己的服务端启用并配置，反馈凭据与普通列表订阅分开处理；更新服务也使用独立配对。重型调试诊断能力已彻底移除（由 `ReleaseDiagnosticsContractTest.kt` 守卫防止回归）。不要将嵌入 APK 的 token 当作公网访问控制的唯一边界。
 
 需要自己的 release 包时，先按 [Android 应用签名说明](https://developer.android.com/studio/publish/app-signing) 准备并安全保管自己的签名身份，通过可信工具将四项签名变量交给构建进程，再运行 `./gradlew :app:assembleRelease`。未配置签名时生成的 release 产物未签名，不能直接安装；设置了部分签名字段时配置会被拒绝。构建 release 不会上传或发布 APK。
 
