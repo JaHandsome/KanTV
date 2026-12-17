@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """db 单测：建表/迁移幂等/去重/清理（临时目录，离线）。"""
+import datetime
 import os
 import shutil
 import sqlite3
@@ -13,11 +14,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.db import Database, utcnow  # noqa: E402
-from app.schema import SCHEMA_VERSION  # noqa: E402
+from app.config import Config
+from app.db import Database, utcnow
+from app.schema import SCHEMA_VERSION
+from offline_fixtures import ServerCase, insert_source, migrated_db, write_test_config
+
 
 EXPECTED_TABLES = {'meta', 'sources', 'repos', 'verifications',
                    'health_checks', 'health_events', 'lineups'}
+
+
+def ago(days):
+    return (datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 class TestDb(unittest.TestCase):
@@ -29,9 +38,7 @@ class TestDb(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _db(self):
-        db = Database(self.path)
-        db.migrate()
-        return db
+        return migrated_db(self.path)
 
     def test_read_then_write_waits_for_concurrent_writer_before_snapshot(self):
         db = self._db()
@@ -148,8 +155,7 @@ class TestDb(unittest.TestCase):
             (now, now))
         db.close()
         # 模拟重启：再次 migrate
-        db2 = Database(self.path)
-        db2.migrate()
+        db2 = migrated_db(self.path)
         row = db2.query_one("SELECT * FROM sources WHERE url_hash='h1'")
         self.assertIsNotNone(row)
         self.assertEqual(row['channel_key'], 'CCTV1')
@@ -171,11 +177,8 @@ class TestDb(unittest.TestCase):
         db = self._db()
         now = utcnow()
         old = '2020-01-01T00:00:00Z'
-        db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " score, first_seen, last_seen) VALUES ('http://a/1','h1','n','CCTV1','','active',10,?,?)",
-            (now, now))
-        sid = db.query_one("SELECT id FROM sources WHERE url_hash='h1'")['id']
+        sid = insert_source(db, 'http://a/1', url_hash='h1', channel_name='n',
+                            origin='', status='active', first_seen=now)
         db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)', (sid, old))
         db.execute('INSERT INTO health_events(source_id, ts, event) VALUES (?,?,?)',
                    (sid, old, 'offline'))
@@ -191,19 +194,10 @@ class TestDb(unittest.TestCase):
 
     def test_cleanup_checks_retention_independent(self):
         """P1-I：health_checks 独立保留期（7 天），不再与 90 天历史保留期共用。"""
-        import datetime
-
-        def ago(days):
-            return (datetime.datetime.now(datetime.timezone.utc)
-                    - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
-
         db = self._db()
         now = utcnow()
-        db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " score, first_seen, last_seen) VALUES ('http://a/1','h1','n','CCTV1','','active',10,?,?)",
-            (now, now))
-        sid = db.query_one("SELECT id FROM sources WHERE url_hash='h1'")['id']
+        sid = insert_source(db, 'http://a/1', url_hash='h1', channel_name='n',
+                            origin='', status='active', first_seen=now)
         db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
                    (sid, ago(3)))
         db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,1)',
@@ -217,12 +211,6 @@ class TestDb(unittest.TestCase):
 
     def test_cleanup_orphan_sources(self):
         """P1-J：channel_key 为空的孤儿源按 orphan_retention_days 回收。"""
-        import datetime
-
-        def ago(days):
-            return (datetime.datetime.now(datetime.timezone.utc)
-                    - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
-
         db = self._db()
         rows = [
             ('h1', '', 'candidate', ago(40)),     # 孤儿 + 陈旧 -> 删
@@ -243,12 +231,6 @@ class TestDb(unittest.TestCase):
     def test_cleanup_hub_tables_retention(self):
         """ARCH P2-6：playback_reports / hub_notices 的 90 天裁剪（cleanup 的 c6/c7 分支）
         此前从未实跑过，本测试钉死：超期行删除、未超期行保留。"""
-        import datetime
-
-        def ago(days):
-            return (datetime.datetime.now(datetime.timezone.utc)
-                    - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
-
         db = self._db()
         db.execute('INSERT INTO playback_reports(reported_at, client) VALUES (?,?)',
                    (ago(100), 'kantv'))
@@ -268,11 +250,8 @@ class TestDb(unittest.TestCase):
     def test_lineups_pk(self):
         db = self._db()
         now = utcnow()
-        db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " score, first_seen, last_seen) VALUES ('http://a/1','h1','n','CCTV1','','active',10,?,?)",
-            (now, now))
-        sid = db.query_one("SELECT id FROM sources WHERE url_hash='h1'")['id']
+        sid = insert_source(db, 'http://a/1', url_hash='h1', channel_name='n',
+                            origin='', status='active', first_seen=now)
         db.execute('INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,0,?)',
                    ('CCTV1', sid, now))
         with self.assertRaises(Exception):
@@ -307,6 +286,106 @@ class TestDb(unittest.TestCase):
         self.assertIsNone(db.get_meta('dirty_exec'))
         self.assertIsNotNone(db.change_token())
         db.close()
+
+
+class TestTransactionAndPragma(ServerCase):
+    """P0-4（db 侧）：原子事务 + synchronous=NORMAL。"""
+
+    def test_synchronous_normal(self):
+        self.assertEqual(self.db.query_one('PRAGMA synchronous')['synchronous'], 1)
+
+    def test_transaction_rollback_atomic(self):
+        self.db.execute("INSERT INTO meta(key, value) VALUES ('k1', 'v1')")
+        with self.assertRaises(Exception):
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE meta SET value='v2' WHERE key='k1'")
+                conn.execute('INSERT INTO not_exist_table VALUES (1)')
+        self.assertEqual(
+            self.db.query_one("SELECT value FROM meta WHERE key='k1'")['value'], 'v1')
+
+    def test_transaction_commit(self):
+        with self.db.transaction() as conn:
+            conn.execute("INSERT INTO meta(key, value) VALUES ('k1', 'v1')")
+            conn.execute("INSERT INTO meta(key, value) VALUES ('k2', 'v2')")
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) c FROM meta WHERE key LIKE 'k%'")['c'], 2)
+
+
+class TestDeadSourceCleanup(ServerCase):
+    """P1-H：dead 且 last_seen 超期删除（CASCADE 联动历史表）；其他状态保留。"""
+
+    def test_cleanup_removes_expired_dead_sources(self):
+        old = '2020-01-01T00:00:00Z'
+        now = utcnow()
+        dead_old = insert_source(self.db, 'http://x/dead-old', status='dead',
+                                 first_seen=old, last_seen=old)
+        dead_recent = insert_source(self.db, 'http://x/dead-new', status='dead')
+        active_old = insert_source(self.db, 'http://x/active-old', status='active',
+                                   first_seen=old, last_seen=old)
+        self.db.execute('INSERT INTO health_checks(source_id, ts, alive) VALUES (?,?,0)',
+                        (dead_old, old))
+        self.db.cleanup(retention_days=90, dead_retention_days=30)
+        urls = {r['url'] for r in self.db.query('SELECT url FROM sources')}
+        self.assertNotIn('http://x/dead-old', urls)      # 过期 dead 已删
+        self.assertIn('http://x/dead-new', urls)          # 未到期 dead 保留
+        self.assertIn('http://x/active-old', urls)        # active 不受 dead 清理影响
+        # CASCADE：过期 dead 的探活历史一并删除
+        self.assertEqual(self.db.query_one(
+            'SELECT COUNT(*) AS c FROM health_checks WHERE source_id=?', (dead_old,))['c'], 0)
+        self.assertGreater(self.db.query_one(
+            'SELECT COUNT(*) AS c FROM sources')['c'], 0)
+
+    def test_cleanup_zero_dead_retention_disables(self):
+        old = '2020-01-01T00:00:00Z'
+        insert_source(self.db, 'http://x/dead-old', status='dead',
+                      first_seen=old, last_seen=old)
+        self.db.cleanup(retention_days=90, dead_retention_days=0)
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 1)
+
+
+class TestV5ToV6MigrationSynthetic(unittest.TestCase):
+    def test_v5_to_v6_preserves_rows_indexes_drm_key_null(self):
+        from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, _apply_ddl_v5,
+                                _post_migrate_v5)
+        tmp = tempfile.mkdtemp(prefix='qa2-v56-')
+        write_test_config(tmp)
+        cfg = Config(tmp)
+        db = Database(os.path.join(tmp, 'data', 't.db'))
+        for stmt in DDL_V1 + DDL_V2 + DDL_V3 + DDL_V4:
+            db.conn.execute(stmt)
+        _apply_ddl_v5(db.conn)
+        _post_migrate_v5(db.conn, cfg.settings)
+        db.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('schema_version','5')")
+        db.conn.commit()
+        now = utcnow()
+        for i in range(5):
+            db.execute('INSERT INTO sources(url,url_hash,url_key,channel_name,channel_key,'
+                       'origin,status,score,first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                       ('http://h/%d.m3u8' % i, 'h%d' % i, 'k%d' % i, 'n', 'CCTV1',
+                        't', 'active', 10, now, now))
+        pre_rows = db.query_one('SELECT COUNT(*) c FROM sources')['c']
+        pre_cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
+        db.migrate(cfg.settings)                       # v5 -> v6
+        cols = [r['name'] for r in db.query('PRAGMA table_info(sources)')]
+        self.assertEqual(len(pre_cols), 26)
+        self.assertEqual(len(cols), 46)
+        self.assertEqual([c for c in cols if c not in pre_cols], [
+            'drm_key', 'base_score', 'width', 'height', 'fps', 'bitrate_kbps', 'video_codec',
+            'audio_codec', 'has_audio', 'quality_label', 'quality_tier', 'ttfb_ms',
+            'media_verified_at', 'dead_since', 'dead_backoff_until', 'startup_ms', 'interlaced',
+            'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'])
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))  # v9（含 v7 playback_reports）
+        self.assertEqual(db.query_one('SELECT COUNT(*) c FROM sources')['c'], pre_rows)
+        self.assertEqual(db.query_one(
+            'SELECT COUNT(*) c FROM sources WHERE drm_key IS NULL')['c'], pre_rows)
+        idx = {r['name'] for r in db.query(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='sources'")}
+        self.assertIn('uq_sources_url_key', idx)
+        self.assertIn('uq_sources_url', idx)
+        db.migrate(cfg.settings)                       # 幂等
+        self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
+        self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 46)
+        db.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':

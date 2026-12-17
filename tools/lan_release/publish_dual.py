@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import io
 import os
@@ -46,21 +47,48 @@ REMOTE_BOOTSTRAP = (
 )
 
 
-def _atomic_write_manifest(path, text, mode):
-    """原子替换稳定清单，并在替换前保留原有读取权限。"""
-    directory = os.path.dirname(path) or "."
-    descriptor, temporary = tempfile.mkstemp(prefix=".release-", suffix=".tmp", dir=directory)
+@contextmanager
+def _release_lock(target):
+    fd = os.open(target / '.release.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _switch_manifests(target, read_new, originals, original_modes, failure_message):
+    """先切 v7a，再切 legacy。失败时两份清单各自恢复原文和原模式。"""
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        release._fsync_directory(directory)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        for name in reversed(MANIFEST_NAMES):
+            release.atomic_write_text(str(target / name), read_new(name), 0o644)
+    except BaseException:
+        failures = []
+        for name in MANIFEST_NAMES:
+            try:
+                release.atomic_write_text(str(target / name), originals[name], original_modes[name])
+            except OSError:
+                failures.append(name)
+        if failures:
+            raise release.ManifestError('ROLLBACK_FAILED', failure_message)
+        raise
+
+
+def _checked_manifest(path, directory, abi, application_id, cert, *, rollback=False):
+    manifest = release.load_manifest_file(str(path))
+    identity = '回滚清单' if rollback else '远端'
+    if manifest['applicationId'] != application_id:
+        raise release.ManifestError(release.REASON_IDENTITY_MISMATCH, identity + '包名不符')
+    if manifest['signingCertSha256'] != cert:
+        raise release.ManifestError(release.REASON_CERT, identity + '证书不符')
+    apk = Path(directory) / manifest['apkPath']
+    label = '回滚目标 APK ' if rollback else '回滚/候选 APK '
+    if apk.is_symlink() or not apk.is_file():
+        raise release.ManifestError(release.REASON_APK_MISSING, label + '缺失或为链接')
+    if apk.stat().st_size != manifest['size']:
+        raise release.ManifestError(release.REASON_SIZE, label + '大小不符')
+    if release.sha256_file(str(apk)) != manifest['sha256']:
+        raise release.ManifestError(release.REASON_HASH, label + '哈希不符')
+    release._check_apk_abi(str(apk), abi, strict=True)
+    return manifest
 
 
 def _validate_candidate_dir_name(candidate_dir):
@@ -81,20 +109,7 @@ def checked_directory(directory, application_id, cert):
         path = Path(directory) / name
         if path.is_symlink():
             raise release.ManifestError('MANIFEST_INVALID', '清单不能是符号链接')
-        manifest = release.load_manifest_file(str(path))
-        if manifest['applicationId'] != application_id:
-            raise release.ManifestError(release.REASON_IDENTITY_MISMATCH, '远端包名不符')
-        if manifest['signingCertSha256'] != cert:
-            raise release.ManifestError(release.REASON_CERT, '远端证书不符')
-        apk = Path(directory) / manifest['apkPath']
-        if apk.is_symlink() or not apk.is_file():
-            raise release.ManifestError(release.REASON_APK_MISSING, '回滚/候选 APK 缺失或为链接')
-        if apk.stat().st_size != manifest['size']:
-            raise release.ManifestError(release.REASON_SIZE, '回滚/候选 APK 大小不符')
-        if release.sha256_file(str(apk)) != manifest['sha256']:
-            raise release.ManifestError(release.REASON_HASH, '回滚/候选 APK 哈希不符')
-        release._check_apk_abi(str(apk), abi, strict=True)
-        manifests[abi] = manifest
+        manifests[abi] = _checked_manifest(path, directory, abi, application_id, cert)
     # 既有两个通道可以来自不同历史版本；候选则由本地 verify-dual 强制同版。
     return manifests
 
@@ -102,13 +117,10 @@ def checked_directory(directory, application_id, cert):
 def apply_candidate(staging, target, application_id, cert, activate=False):
     """同一目录锁保护门禁与切换；所有本工具写入者必须遵守该锁。"""
     target = Path(target)
-    lock_fd = os.open(target / '.release.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock_fd, 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _release_lock(target):
         current = checked_directory(target, application_id, cert)
         candidate = checked_directory(staging, application_id, cert)
-        identities = {tuple(m[field] for field in ('applicationId', 'versionCode', 'versionName',
-                                                  'signingCertSha256')) for m in candidate.values()}
+        identities = {tuple(m[field] for field in release.IDENTITY_FIELDS) for m in candidate.values()}
         if len(identities) != 1 or len({m['apkPath'] for m in candidate.values()}) != 2:
             raise release.ManifestError(release.REASON_IDENTITY_MISMATCH, '候选双通道身份不一致')
         version = candidate[release.LEGACY_ABI]['versionCode']
@@ -144,21 +156,10 @@ def apply_candidate(staging, target, application_id, cert, activate=False):
                 release.make_apk_readable(destination)
         release._fsync_directory(str(target))
         if activate:
-            try:
-                for name in reversed(MANIFEST_NAMES):
-                    _atomic_write_manifest(str(target / name), (saved / name).read_text(encoding='utf-8'),
-                                           0o644)
-            except BaseException:
-                # 保留候选和回滚快照；恢复失败必须上报，不能声称发布成功。
-                failures = []
-                for name in MANIFEST_NAMES:
-                    try:
-                        _atomic_write_manifest(str(target / name), originals[name], original_modes[name])
-                    except OSError:
-                        failures.append(name)
-                if failures:
-                    raise release.ManifestError('ROLLBACK_FAILED', '清单恢复失败；保留的 rollback 快照需人工恢复')
-                raise
+            _switch_manifests(
+                target, lambda name: (saved / name).read_text(encoding='utf-8'), originals, original_modes,
+                '清单恢复失败；保留的 rollback 快照需人工恢复',
+            )
         return saved.name
 
 
@@ -169,9 +170,7 @@ def rollback_candidate(target, candidate_dir, application_id, cert):
     target = Path(target)
     if not target.is_dir() or target.is_symlink():
         raise release.ManifestError('MANIFEST_INVALID', '远端发布目录不存在或为链接')
-    lock_fd = os.open(target / '.release.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock_fd, 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _release_lock(target):
         candidates = target / 'candidates'
         if candidates.is_symlink() or not candidates.is_dir():
             raise release.ManifestError('MANIFEST_INVALID', '候选目录不存在或为符号链接')
@@ -192,34 +191,11 @@ def rollback_candidate(target, candidate_dir, application_id, cert):
             snap_path = saved / ('rollback-' + name)
             if snap_path.is_symlink() or not snap_path.is_file():
                 raise release.ManifestError('MANIFEST_INVALID', f'回滚快照缺失或为符号链接: {snap_path.name}')
-            manifest = release.load_manifest_file(str(snap_path))
-            if manifest['applicationId'] != application_id:
-                raise release.ManifestError(release.REASON_IDENTITY_MISMATCH, '回滚清单包名不符')
-            if manifest['signingCertSha256'] != cert:
-                raise release.ManifestError(release.REASON_CERT, '回滚清单证书不符')
-            apk = target / manifest['apkPath']
-            if apk.is_symlink() or not apk.is_file():
-                raise release.ManifestError(release.REASON_APK_MISSING, '回滚目标 APK 缺失或为链接')
-            if apk.stat().st_size != manifest['size']:
-                raise release.ManifestError(release.REASON_SIZE, '回滚目标 APK 大小不符')
-            if release.sha256_file(str(apk)) != manifest['sha256']:
-                raise release.ManifestError(release.REASON_HASH, '回滚目标 APK 哈希不符')
-            release._check_apk_abi(str(apk), abi, strict=True)
+            _checked_manifest(snap_path, target, abi, application_id, cert, rollback=True)
             rollback_texts[name] = snap_path.read_text(encoding='utf-8')
 
-        try:
-            for name in reversed(MANIFEST_NAMES):
-                _atomic_write_manifest(str(target / name), rollback_texts[name], 0o644)
-        except BaseException:
-            failures = []
-            for name in MANIFEST_NAMES:
-                try:
-                    _atomic_write_manifest(str(target / name), originals[name], original_modes[name])
-                except OSError:
-                    failures.append(name)
-            if failures:
-                raise release.ManifestError('ROLLBACK_FAILED', '回滚中途失败且恢复原清单失败；请人工核查')
-            raise
+        _switch_manifests(target, rollback_texts.__getitem__, originals, original_modes,
+                          '回滚中途失败且恢复原清单失败；请人工核查')
         return candidate_dir
 
 
@@ -299,14 +275,8 @@ def publish(staging, ssh_host, target, application_id, cert, expect_hostname, ac
             '--expect-nas-hostname', expect_hostname]
     if activate:
         args.append('--activate')
-    with subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '--', ssh_host, shlex.join(args)],
-                          stdin=subprocess.PIPE) as process:
-        with tarfile.open(fileobj=process.stdin, mode='w|') as archive:
-            _add_bootstrap_modules(archive)
-            for name in (*MANIFEST_NAMES, *(str(m['apkPath']) for m in manifests.values())):
-                archive.add(str(Path(staging) / name), arcname=name, recursive=False)
-    if process.returncode != 0:
-        raise release.ManifestError('REMOTE_FAILED', '远端候选准备/切换失败')
+    names = (*MANIFEST_NAMES, *(str(m['apkPath']) for m in manifests.values()))
+    _send_archive(ssh_host, args, '远端候选准备/切换失败', (Path(staging) / name for name in names))
 
 
 def rollback(candidate_dir, ssh_host, target, application_id, cert, expect_hostname):
@@ -314,12 +284,18 @@ def rollback(candidate_dir, ssh_host, target, application_id, cert, expect_hostn
     args = ['python3', '-c', REMOTE_BOOTSTRAP, '--receive-rollback', '--rollback', candidate_dir,
             '--release-dir', target, '--expect-application-id', application_id,
             '--expect-signing-cert-sha256', cert, '--expect-nas-hostname', expect_hostname]
+    _send_archive(ssh_host, args, '远端回滚失败')
+
+
+def _send_archive(ssh_host, args, failure_message, files=()):
     with subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '--', ssh_host, shlex.join(args)],
                           stdin=subprocess.PIPE) as process:
         with tarfile.open(fileobj=process.stdin, mode='w|') as archive:
             _add_bootstrap_modules(archive)
+            for path in files:
+                archive.add(str(path), arcname=path.name, recursive=False)
     if process.returncode != 0:
-        raise release.ManifestError('REMOTE_FAILED', '远端回滚失败')
+        raise release.ManifestError('REMOTE_FAILED', failure_message)
 
 
 def _build_parser():

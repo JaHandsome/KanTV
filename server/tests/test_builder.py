@@ -4,46 +4,31 @@ import json
 import os
 import shutil
 import sys
-import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.builder import OutputBuilder  # noqa: E402
-from offline_fixtures import make_config  # noqa: E402
-from app.db import Database, utcnow    # noqa: E402
+from app import main as app_main
+from app.builder import MEDIA3_SCHEMA_VERSION, OutputBuilder
+from app.config import Config
+from app.db import utcnow
+from app.discovery import SourceDiscovery
+from app.hub import Hub
+from offline_fixtures import ConfigCase, OutputCase, insert_source, make_root, migrated_db
 
 
-class TestBuilder(unittest.TestCase):
+class TestBuilder(OutputCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-nas-build-')
-        cfg = make_config()
-        cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
-        cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
-        cfg.settings['http']['port'] = 8420
-        cfg.settings['limits']['max_lines_per_channel'] = 3
-        self.cfg = cfg
-        self.db = Database(cfg.db_path)
-        self.db.migrate()
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        super().setUp()
+        self.cfg.settings['http']['port'] = 8420
 
     def _add_source(self, url, h, key, status='active', av='video', score=10):
-        now = utcnow()
-        self.db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (url, h, key, key, 'test', status, av, score, now, now))
-        return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (h,))['id']
-
-    def _add_lineup(self, key, sid, rank):
-        self.db.execute(
-            'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
-            (key, sid, rank, utcnow()))
+        return insert_source(self.db, url, key, url_hash=h, status=status, av=av, score=score)
 
     def test_dead_lineup_slot_still_fills_a_direct_backup(self):
         """死线占满 direct 名额时，补上快照外的直链，已入选的直链仍在前面。"""
@@ -60,8 +45,8 @@ class TestBuilder(unittest.TestCase):
         dead = add('http://x/dead', 'dead', 99, 'dead')
         low = add('http://x/low', 'low', 5)
         add('http://x/live', 'live', 50)
-        self._add_lineup('CCTV1', dead, 0)
-        self._add_lineup('CCTV1', low, 1)
+        self._lineup('CCTV1', dead, 0)
+        self._lineup('CCTV1', low, 1)
         builder = OutputBuilder(self.cfg, self.db)
         items = builder._collect_items()
         self.assertEqual(items[0]['urls'], ['http://x/low', 'http://x/live'])
@@ -86,8 +71,8 @@ class TestBuilder(unittest.TestCase):
         blocked = add('http://x/need.mpd', 'need', 99, 'need-key')
         low = add('http://x/low', 'low', 5)
         add('http://x/high', 'high', 50)
-        self._add_lineup('CCTV1', blocked, 0)
-        self._add_lineup('CCTV1', low, 1)
+        self._lineup('CCTV1', blocked, 0)
+        self._lineup('CCTV1', low, 1)
         builder = OutputBuilder(self.cfg, self.db)
         items = builder._collect_items()
         self.assertEqual(items[0]['urls'], ['http://x/low', 'http://x/high'])
@@ -102,11 +87,11 @@ class TestBuilder(unittest.TestCase):
         # CCTV1: 2 条线路（rank 顺序即 '#' 拼接顺序）
         s1 = self._add_source('http://h80/cctv1', 'h1', 'CCTV1', score=80)
         s2 = self._add_source('http://h70/cctv1', 'h2', 'CCTV1', score=70)
-        self._add_lineup('CCTV1', s2, 0)
-        self._add_lineup('CCTV1', s1, 1)
+        self._lineup('CCTV1', s2, 0)
+        self._lineup('CCTV1', s1, 1)
         # TVB翡翠台: 1 条线路（EPG 名映射为 翡翠台）
         s3 = self._add_source('http://x/fct', 'h3', 'TVB翡翠台', score=70)
-        self._add_lineup('TVB翡翠台', s3, 0)
+        self._lineup('TVB翡翠台', s3, 0)
 
         result = OutputBuilder(self.cfg, self.db).build()
         self.assertEqual(result['channels'], 2)
@@ -156,9 +141,9 @@ class TestBuilder(unittest.TestCase):
         sd = self._add_source('http://x/dead', 'f1', 'CCTV1', status='dead', score=99)
         sa = self._add_source('http://x/aud', 'f2', 'CCTV1', av='audio(AAC音频)', score=98)
         sok = self._add_source('http://x/ok', 'f3', 'CCTV1', score=10)
-        self._add_lineup('CCTV1', sd, 0)
-        self._add_lineup('CCTV1', sa, 1)
-        self._add_lineup('CCTV1', sok, 2)
+        self._lineup('CCTV1', sd, 0)
+        self._lineup('CCTV1', sa, 1)
+        self._lineup('CCTV1', sok, 2)
 
         OutputBuilder(self.cfg, self.db).build()
         with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
@@ -172,8 +157,8 @@ class TestBuilder(unittest.TestCase):
         必须回退 sources（同口径谓词），把仍 active+video 的源写进 live.m3u。"""
         sd = self._add_source('http://x/dead', 'g1', 'CCTV1', status='dead', score=99)
         sa = self._add_source('http://x/aud', 'g2', 'CCTV1', av='audio(AAC音频)', score=98)
-        self._add_lineup('CCTV1', sd, 0)
-        self._add_lineup('CCTV1', sa, 1)
+        self._lineup('CCTV1', sd, 0)
+        self._lineup('CCTV1', sa, 1)
         self._add_source('http://x/live', 'g3', 'CCTV1', score=10)
 
         OutputBuilder(self.cfg, self.db).build()
@@ -241,7 +226,7 @@ class TestBuilder(unittest.TestCase):
         """
         self.cfg.settings['limits']['max_lines_per_channel'] = 2
         kept = self._add_source('http://x/kept', 'k1', 'CCTV1', score=1)
-        self._add_lineup('CCTV1', kept, 0)
+        self._lineup('CCTV1', kept, 0)
         self._add_source('http://x/hn-low', 'hn1', '湖南卫视', score=10)
         self._add_source('http://x/hn-mid-a', 'hn2', '湖南卫视', score=30)
         self._add_source('http://x/hn-hi', 'hn3', '湖南卫视', score=50)
@@ -285,7 +270,7 @@ class TestBuilder(unittest.TestCase):
         """max_lines_per_channel 限制每频道线路数。"""
         for i in range(5):
             sid = self._add_source('http://x/cctv1-%d' % i, 'm%d' % i, 'CCTV1', score=100 - i)
-            self._add_lineup('CCTV1', sid, i)
+            self._lineup('CCTV1', sid, i)
         builder = OutputBuilder(self.cfg, self.db)
         items = builder._collect_items()
         self.assertEqual(len(items[0]['urls']), 3)
@@ -298,7 +283,7 @@ class TestBuilder(unittest.TestCase):
     def test_empty_logo_and_nonpositive_limit_keep_valid_m3u(self):
         builder = OutputBuilder(self.cfg, self.db)
         sid = self._add_source('http://x/one.m3u8', 'one', 'CCTV1')
-        self._add_lineup('CCTV1', sid, 0)
+        self._lineup('CCTV1', sid, 0)
         items = builder._collect_items()
         for logo in (None, ''):
             self.cfg.channels['logo_template'] = logo
@@ -345,7 +330,7 @@ class TestBuilder(unittest.TestCase):
         from unittest import mock
         from app.hub import Hub
         s1 = self._add_source('http://x/stable-1.m3u8', 's1', 'CCTV1', score=50)
-        self._add_lineup('CCTV1', s1, 0)
+        self._lineup('CCTV1', s1, 0)
         b = OutputBuilder(self.cfg, self.db)
         r1 = b.build()
         self.assertTrue(r1['changed'])
@@ -376,6 +361,407 @@ class TestBuilder(unittest.TestCase):
         seq3, _ = hub._seq_and_generated_at()
         self.assertGreater(seq3, seq1)
         self.assertEqual(hub.subscription_response('hls-ts', if_none_match=h1['ETag'])[0], 200)
+
+
+LICENSE_J = ('{"keys": [{"kty": "oct", "k": "22Q4E0SDl+0TWap5BmJG3Q", '
+             '"kid": "VmA7Zfodc4O27w5zua5p+g"}], "type": "temporary"}')
+
+
+BAD_JSON = '{oops not json'
+
+
+WN_MPD = 'http://fixture-40.example.invalid/__cl/slocalr43/__c/ott_C_hevc/__f/index.mpd?sig=a'
+
+
+WN_DIRECT = 'http://x/wn-direct.m3u8'
+
+
+TVBP_MPD = 'http://fixture-40.example.invalid/__cl/slocalr87/__c/ott_B_hevc/__f/index.mpd?sig=b'
+
+
+NULLKEY_MPD = 'http://x/nullkey.mpd'
+
+
+BADKEY_MPD = 'http://x/badkey.mpd'
+
+
+class TestMedia3Clearkey(OutputCase):
+    def setUp(self):
+        super().setUp()
+        self.set_channels('无线新闻', 'TVB Plus', 'CCTV1')
+        self.cfg.channels['epg_names'] = {}
+        # 无线新闻：一条 direct + 一条 clearkey(合法 JSON) —— 用于隔离验证
+        self._lineup('无线新闻', self._add(WN_DIRECT, '无线新闻', profile='direct'), 0)
+        self._lineup('无线新闻', self._add(
+            WN_MPD, '无线新闻', profile='media3-json', container='dash',
+            encryption='cenc', drm='clearkey',
+            keyformat='urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e',
+            kid='e2367e20a72375639adadea499c55ce6', drm_key=LICENSE_J), 1)
+        # TVB Plus：仅 media3-json —— 用于"整体缺席"
+        self._lineup('TVB Plus', self._add(
+            TVBP_MPD, 'TVB Plus', profile='media3-json', container='dash',
+            encryption='cenc', drm='clearkey', kid='56603b65fa1d7383b6ef0e73b9ae69fa',
+            drm_key=LICENSE_J), 0)
+        # CCTV1：drm_key=NULL 与 drm_key=坏 JSON —— 用于健壮性
+        self._lineup('CCTV1', self._add(
+            NULLKEY_MPD, 'CCTV1', profile='media3-json', container='dash',
+            encryption='cenc', drm='clearkey', drm_key=None), 0)
+        self._lineup('CCTV1', self._add(
+            BADKEY_MPD, 'CCTV1', profile='media3-json', container='dash',
+            encryption='cenc', drm='clearkey', drm_key=BAD_JSON), 1)
+        self.result = OutputBuilder(self.cfg, self.db).build()
+
+    def _media3(self):
+        return json.loads(self._read('live.media3.json'))
+
+    def _line_by_url(self, url):
+        for ch in self._media3()['channels']:
+            for ln in ch['lines']:
+                if ln['url'] == url:
+                    return ln
+        return None
+
+    # 1
+    def test_schema_version_is_2(self):
+        obj = self._media3()
+        self.assertEqual(obj['schema_version'], 2)
+        self.assertEqual(MEDIA3_SCHEMA_VERSION, 2)
+
+    # 2 + 3
+    def test_clearkey_object_bytes_preserved(self):
+        ln = self._line_by_url(WN_MPD)
+        self.assertIsNotNone(ln)
+        self.assertEqual(ln['drm'], 'clearkey')
+        expected = json.loads(LICENSE_J)
+        self.assertEqual(ln['clearkey'], expected)
+        # base64url 逐字节相同（未被改写）
+        self.assertEqual(ln['clearkey']['keys'][0]['k'], '22Q4E0SDl+0TWap5BmJG3Q')
+        self.assertEqual(ln['clearkey']['keys'][0]['kid'], 'VmA7Zfodc4O27w5zua5p+g')
+        self.assertEqual(ln['clearkey']['type'], 'temporary')
+        # 3
+        self.assertTrue(ln['key_present'])
+        self.assertIsNone(ln['key_uri'])
+        self.assertIsNone(ln['license_uri'])
+
+    def test_key_present_requires_valid_pair(self):
+        row = {'drm': 'clearkey', 'drm_key': '{"keys":[]}'}
+        self.assertFalse(OutputBuilder._media3_line(row, 0)['key_present'])
+        row['drm_key'] = json.dumps({'k': '12' * 16, 'kid': 'ab' * 16})
+        self.assertTrue(OutputBuilder._media3_line(row, 0)['key_present'])
+
+    def test_invalid_keys_excluded_from_media3(self):
+        self.assertIsNone(self._line_by_url(NULLKEY_MPD))
+        self.assertIsNone(self._line_by_url(BADKEY_MPD))
+
+    # 4
+    def test_null_drm_key_yields_none(self):
+        ln = OutputBuilder._media3_line(self.db.query_one(
+            'SELECT * FROM sources WHERE url=?', (NULLKEY_MPD,)), 0)
+        self.assertIsNotNone(ln)
+        self.assertIsNone(ln['clearkey'])
+        self.assertFalse(ln['key_present'])
+
+    # 5
+    def test_bad_json_drm_key_yields_none_no_raise(self):
+        ln = OutputBuilder._media3_line(self.db.query_one(
+            'SELECT * FROM sources WHERE url=?', (BADKEY_MPD,)), 0)
+        self.assertIsNotNone(ln)
+        self.assertIsNone(ln['clearkey'])
+        self.assertFalse(ln['key_present'])
+
+    # 6
+    def test_isolation_drm_url_absent_from_m3u(self):
+        m3u = self._read('live.m3u')
+        self.assertIn(WN_DIRECT, m3u)                 # direct 正常出现
+        self.assertNotIn(WN_MPD, m3u)                 # DRM 线路零次出现
+        self.assertNotIn(TVBP_MPD, m3u)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
+
+    # 7
+    def test_channel_only_media3_absent_from_m3u_present_in_media3(self):
+        m3u = self._read('live.m3u')
+        self.assertNotIn('TVB Plus', m3u)                                # 频道名不出现
+        keys = {c['key'] for c in self._media3()['channels']}
+        self.assertIn('TVB Plus', keys)                                  # media3 内含该频道
+
+
+class TestMedia3RouteExclusion(OutputCase):
+    """路由集合漂移回归：Builder 两路均须在 max_lines 截断前过滤无效 route。
+
+    已确认缺陷：旧 `_collect_media3_items` 只按 DELIVERABLE_PROFILES 过滤，会把
+    route_of=None 的 HLS DRM / Widevine / sample-aes / 未知容器及已禁用的 FLV
+    写进 live.media3.json。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.set_channels('A', 'B', 'C')
+        self.cfg.channels['epg_names'] = {}
+        # A：lineups 主路径，高分无效 route 排在有效 route 之前
+        self._lineup('A', self._add('http://x/a.flv', 'A', profile='direct',
+                                    container='flv', score=99), 0)
+        self._lineup('A', self._add('http://x/a-wn.mpd', 'A', profile='media3-json',
+                                    container='dash', encryption='cenc',
+                                    drm='widevine', score=98), 1)
+        self._lineup('A', self._add('http://x/a-sample.m3u8', 'A',
+                                    profile='media3-json', encryption='sample-aes',
+                                    score=97), 2)
+        self._lineup('A', self._add('http://x/a-ok.m3u8', 'A', profile='direct',
+                                    score=10), 3)
+        # B：无 lineups -> fallback，3 条高分无效 FLV > max_lines，不得遮挡低分有效源
+        for i in range(3):
+            self._add('http://x/b-bad%d.flv' % i, 'B', profile='direct',
+                      container='flv', score=99 - i)
+        self._add('http://x/b-ok.m3u8', 'B', profile='direct', score=10)
+        # C：lineups 中仅有无效 route，且无其它源 -> 整体缺席
+        self._lineup('C', self._add('http://x/c-only.flv', 'C', profile='direct',
+                                    container='flv', score=50), 0)
+        self.result = OutputBuilder(self.cfg, self.db).build()
+
+    def _media3_urls(self):
+        obj = json.loads(self._read('live.media3.json'))
+        return {ln['url'] for c in obj['channels'] for ln in c['lines']}
+
+    def test_lineups路径排除无效route(self):
+        urls = self._media3_urls()
+        self.assertIn('http://x/a-ok.m3u8', urls)
+        for bad in ('http://x/a.flv', 'http://x/a-wn.mpd', 'http://x/a-sample.m3u8'):
+            self.assertNotIn(bad, urls)
+
+    def test_fallback高分无效route不遮挡低分有效源(self):
+        urls = self._media3_urls()
+        self.assertIn('http://x/b-ok.m3u8', urls)
+        self.assertFalse(any(u.endswith('.flv') for u in urls))
+
+    def test_仅无效route的频道整体缺席media3(self):
+        obj = json.loads(self._read('live.media3.json'))
+        self.assertNotIn('C', {c['key'] for c in obj['channels']})
+        self.assertNotIn('http://x/c-only.flv', self._media3_urls())
+
+    def test_direct_m3u_rejects_flv_in_lineups_and_fallback(self):
+        m3u = self._read('live.m3u')
+        self.assertNotIn('.flv', m3u)
+        self.assertIn('http://x/a-ok.m3u8', m3u)
+        self.assertIn('http://x/b-ok.m3u8', m3u)
+        # 非 direct 的 DRM 源仍被 live.m3u 物理隔离（与改动前一致）
+        self.assertNotIn('http://x/a-wn.mpd', m3u)
+        self.assertNotIn('http://x/a-sample.m3u8', m3u)
+
+
+class DeadNet(object):
+    """外网全挂的假网络（探活/拉取全部失败）。"""
+
+    ua = 'qa-test-ua'
+
+    @staticmethod
+    def enc(url):
+        return url
+
+    def fetch(self, url, ua=None, limit=393216, timeout=None):
+        raise OSError('network unreachable (QA simulated)')
+
+    def jsdelivr_url(self, repo, branch, path):
+        return 'https://cdn.jsdelivr.net/gh/%s@%s/%s' % (repo, branch, path)
+
+    def ghproxy_url(self, repo, branch, path):
+        return 'https://gh-proxy.com/https://raw.githubusercontent.com/%s/%s/%s' % (
+            repo, branch, path)
+
+
+def seeded_root():
+    """临时项目根：公开配置与虚构种子，db/output/seed 均在临时目录。"""
+    tmp = make_root()
+    cfg = Config(tmp)
+    cfg.settings['paths']['db'] = os.path.join(tmp, 'data', 'iptv.db')
+    cfg.settings['paths']['output_dir'] = os.path.join(tmp, 'data', 'output')
+    seed_dir = os.path.join(tmp, 'data', 'seed')
+    os.makedirs(seed_dir)
+    cfg.settings['paths']['seed_dir'] = seed_dir
+    # 保留规模、已验证线路与黑名单路径的回归覆盖；所有 URL 均为虚构值。
+    seeds = {'CCTV1': {'all': [
+        ['https://seed.example.invalid/%d.m3u8' % i, 'ok' if i < 8 else 'fail']
+        for i in range(501)]}}
+    with open(os.path.join(seed_dir, '全国频道实测结果.json'), 'w', encoding='utf-8') as f:
+        json.dump(seeds, f)
+    with open(os.path.join(seed_dir, 'preverified.json'), 'w', encoding='utf-8') as f:
+        json.dump({'CCTV2': 'https://preverified.example.invalid/live.m3u8'}, f)
+    cfg.rules['blacklist_domains'].append('blocked.example.invalid')
+    with open(os.path.join(seed_dir, 'gateway_map.json'), 'w', encoding='utf-8') as f:
+        json.dump({'CCTV1': ['https://blocked.example.invalid/live.m3u8']}, f)
+    return tmp, cfg
+
+
+class TestColdStart(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.cfg = seeded_root()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_cold_start_offline_full_chain(self):
+        """空库 + 外网全挂：种子仅进候选，未验证时输出为空。"""
+        db = migrated_db(self.cfg.db_path)
+        self.assertEqual(db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 0)
+
+        # main.seed_if_empty 等价链路（外网挂时 run() 内部吞掉仓库拉取失败）
+        app_main.seed_if_empty(self.cfg, db, DeadNet())
+
+        total = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
+        active = db.query_one("SELECT COUNT(*) AS c FROM sources WHERE status='active'")['c']
+        self.assertGreater(total, 500)        # 合成账本 + 网关图 + 预验证
+        self.assertEqual(active, 0)
+        self.assertGreater(db.query_one("SELECT COUNT(*) c FROM sources WHERE status='candidate'")['c'], 5)
+        self.assertEqual(db.get_meta('seed_imported') is not None, True)
+
+        # 黑名单规则在种子阶段已生效（合成网关域名被拦截）
+        bl = db.query_one("SELECT COUNT(*) AS c FROM sources WHERE status='blacklisted'")['c']
+        self.assertGreater(bl, 0)
+
+        result = OutputBuilder(self.cfg, db).build()
+        self.assertEqual(result['channels'], 0)
+        live = os.path.join(self.cfg.output_dir, 'live.m3u')
+        self.assertTrue(os.path.isfile(live))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
+        with open(live, encoding='utf-8') as f:
+            content = f.read()
+        self.assertTrue(content.startswith('#EXTM3U\n'))
+        self.assertNotIn('#EXTINF', content)
+        self.assertTrue(content.endswith('\n'))
+        db.close()
+
+    def test_seed_import_idempotent(self):
+        """第二轮发现轮：seed_imported 已置位 -> 不重复导入（新增 0）。"""
+        db = migrated_db(self.cfg.db_path)
+        disc = SourceDiscovery(self.cfg, db, DeadNet())
+        disc.run()
+        first = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
+        stats = disc.run()   # 第二轮
+        self.assertEqual(stats['new'], 0)
+        self.assertEqual(db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], first)
+        db.close()
+
+    def test_seed_if_empty_skips_nonempty(self):
+        """非空库不再触发种子导入。"""
+        db = migrated_db(self.cfg.db_path)
+        now = db.query_one('SELECT COUNT(*) AS c FROM sources')  # noqa: F841
+        from app.db import utcnow
+        db.execute(
+            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
+            " score, first_seen, last_seen) VALUES ('http://x','h','n','','qa','candidate',"
+            "10,?,?)", (utcnow(), utcnow()))
+        before = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
+        app_main.seed_if_empty(self.cfg, db, DeadNet())
+        after = db.query_one('SELECT COUNT(*) AS c FROM sources')['c']
+        self.assertEqual(before, after)     # 只有预置的 1 条，种子未导入
+        db.close()
+
+    def test_seed_if_empty_makes_zero_network_calls(self):
+        """HTTP 绑定前的 seed_if_empty 只导入本地种子与 repos 表，严禁任何网络拉取。"""
+        class CountingNet(DeadNet):
+            def __init__(self):
+                self.calls = []
+
+            def fetch(self, url, ua=None, limit=393216, timeout=None):
+                self.calls.append(('fetch', url))
+                raise AssertionError('seed_if_empty 不得触发网络请求: ' + url)
+
+            def fetch_retry(self, url, **_kw):
+                self.calls.append(('fetch_retry', url))
+                raise AssertionError('seed_if_empty 不得触发网络请求: ' + url)
+
+        db = migrated_db(self.cfg.db_path)
+        net = CountingNet()
+        app_main.seed_if_empty(self.cfg, db, net)
+        self.assertEqual(net.calls, [])
+        self.assertGreater(db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 500)
+        db.close()
+
+
+class TestAtomicBuildIntegrity(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.settings['paths'].update(output_dir=os.path.join(self.tmp, 'output'),
+                                          db=os.path.join(self.tmp, 'test.db'))
+        self.db = migrated_db(self.cfg.db_path)
+        self.addCleanup(self.db.close)
+        insert_source(self.db, 'http://x/c1', 'CCTV1', url_hash='h1', origin='qa', status='active', av='video')
+        self.builder = OutputBuilder(self.cfg, self.db)
+        self.builder.build()
+
+    def _live_m3u(self):
+        p = os.path.join(self.cfg.output_dir, 'live.m3u')
+        if not os.path.isfile(p):
+            return None
+        with open(p, encoding='utf-8') as f:
+            return f.read()
+
+    def test_interrupted_render_keeps_old_file_intact(self):
+        """渲染中途崩溃（live.media3.json 渲染抛异常）-> live.m3u 保持上一版完整内容。"""
+        old_m3u = self._live_m3u()
+        self.assertIn('CCTV1', old_m3u)
+
+        with mock.patch.object(self.builder, 'render_media3_json', side_effect=RuntimeError('render boom')):
+            with self.assertRaises(RuntimeError):
+                self.builder.build()
+        # live.m3u 未被破坏（上一版完好，而不是空/半截）
+        self.assertEqual(self._live_m3u(), old_m3u)
+        # 没有残留 .tmp
+        self.assertEqual([f for f in os.listdir(self.cfg.output_dir) if f.endswith('.tmp')], [])
+
+    def test_crash_before_replace_keeps_old_file(self):
+        """os.replace 前一刻崩溃 -> 目标文件仍是旧内容（读者永远看不到半截）。"""
+        old_m3u = self._live_m3u()
+        # 变更内容确保触发原子写，验证 os.replace 崩溃不损坏旧产物
+        insert_source(self.db, 'http://x/c2', 'CCTV2', url_hash='h2', origin='qa',
+                      status='active', av='video', score=20)
+        with mock.patch('app.builder.os.replace', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.builder.build()
+        self.assertEqual(self._live_m3u(), old_m3u)
+
+    def test_concurrent_read_never_partial(self):
+        """重建期间并发读取：读到的永远是完整合法内容（原子性验收 P0-5②）。"""
+        valid = set()
+        stop = threading.Event()
+        read_errors = []
+        replace_errors = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    with open(os.path.join(self.cfg.output_dir, 'live.m3u'),
+                              encoding='utf-8') as f:
+                        content = f.read()
+                    if content:
+                        valid.add(content)
+                except (OSError, UnicodeDecodeError) as e:
+                    read_errors.append(e)
+                time.sleep(0.001)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for i in range(30):
+                self.db.execute(
+                    "UPDATE sources SET url=? WHERE url_hash='h1'",
+                    ('http://x/c1?r=%d' % i,))
+                try:
+                    self.builder.build()
+                except PermissionError as e:   # Windows 并发读占用
+                    replace_errors.append(e)
+        finally:
+            stop.set()
+            t.join(timeout=5)
+        # 无论哪个平台：读到的永远是完整版本（有头有尾、以换行结束），绝不残缺
+        self.assertTrue(valid)
+        for c in valid:
+            self.assertTrue(c.startswith('#EXTM3U\n'))
+            self.assertTrue(c.endswith('\n'))
+        if os.name == 'posix':
+            self.assertEqual(read_errors, [])
+            self.assertEqual(replace_errors, [])
+        else:
+            self.assertTrue(valid, '应至少成功读到一次完整内容')
 
 
 if __name__ == '__main__':

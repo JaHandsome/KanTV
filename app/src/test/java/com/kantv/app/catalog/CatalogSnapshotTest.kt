@@ -32,6 +32,9 @@ class CatalogSnapshotTest {
 
     private val box = CountingBox()
 
+    private fun parseSubscription(payload: String) =
+        (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+
     private fun source(tag: String, vararg owners: String, official: Boolean = false) =
         CatalogSource("https://fixture.invalid/$tag", emptyMap(), official, owners.toSet())
 
@@ -49,7 +52,7 @@ class CatalogSnapshotTest {
     }.also { box.encryptions = 0 }
 
     @Test fun roomSnapshotOnlyContainsPlayableNativeHubRoutes() {
-        val payload = """
+        val subscription = parseSubscription("""
             {"hub_schema":2,"channels":[{"channel_id":"news","routes":[
               {"route":"dash-clearkey","url":"https://fixture.invalid/missing"},
               {"route":"dash-clearkey","url":"https://fixture.invalid/bad","clearkey":{"k":"ff","kid":"!"}},
@@ -62,8 +65,7 @@ class CatalogSnapshotTest {
                "clearkey":{"keys":[{"kty":"oct","k":"_-7dzLuqmYh3ZlVEMyIRAA","kid":"ABEiM0RVZneImaq7zN3u_w"}]}},
               {"route":"hls-ts","url":"https://fixture.invalid/free"}
             ]}]}
-        """.trimIndent()
-        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        """.trimIndent())
         val (changes, result) = box.snapshot(emptyList()).applyHubSubscription(subscription)
         val saved = CatalogSourceCodec.decode(box.decrypt(changes.saved.values.single().encryptedRequest))
         assertEquals(listOf("flat", "jwk", "free"), saved.map { it.url.substringAfterLast('/') })
@@ -127,11 +129,10 @@ class CatalogSnapshotTest {
     }
 
     @Test fun lastRouteLossHidesTheChannelAndNextLiveSnapshotRestoresItsId() {
-        val payload = """
+        val live = parseSubscription("""
             {"hub_schema":2,"channels":[{"channel_id":"jade","routes":[
               {"route":"hls-ts","url":"https://fixture.invalid/jade.m3u8"}]}]}
-        """.trimIndent()
-        val live = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        """.trimIndent())
         val missing = live.copy(channels = listOf(live.channels.single().copy(
             coverage = HubCoverage.MISSING, routes = emptyList(),
         )))
@@ -153,14 +154,13 @@ class CatalogSnapshotTest {
     }
 
     @Test fun returningHubStationReclaimsServerOrderWithoutMovingLocalChannels() {
-        val payload = """
+        val live = parseSubscription("""
             {"hub_schema":2,"channels":[
               {"channel_id":"a","routes":[{"route":"hls-ts","url":"https://fixture.invalid/a"}]},
               {"channel_id":"b","routes":[{"route":"hls-ts","url":"https://fixture.invalid/b"}]},
               {"channel_id":"c","routes":[{"route":"hls-ts","url":"https://fixture.invalid/c"}]}
             ]}
-        """.trimIndent()
-        val live = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        """.trimIndent())
         val missing = live.copy(channels = live.channels.map {
             if (it.channelId == "b") it.copy(coverage = HubCoverage.MISSING, routes = emptyList()) else it
         })
@@ -221,15 +221,14 @@ class CatalogSnapshotTest {
     }
 
     @Test fun missingUnsupportedAndWebOnlyHubChannelsNeverEnterTheCatalog() {
-        val payload = """
+        val subscription = parseSubscription("""
             {"hub_schema":2,"seq":1,"channels":[
               {"channel_id":"missing","coverage":"missing","routes":[]},
               {"channel_id":"unsupported","coverage":"unsupported_for_client",
                "routes":[{"route":"other","url":"https://fixture.invalid/unknown"}]},
               {"channel_id":"web","routes":[{"route":"web-embed","url":"https://fixture.invalid/web"}]}
             ]}
-        """.trimIndent()
-        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        """.trimIndent())
         val (initial, result) = box.snapshot(emptyList()).applyHubSubscription(subscription)
         assertEquals(0, result.channelCount)
         assertEquals(0, result.sourceCount)
@@ -324,7 +323,7 @@ class CatalogSnapshotTest {
         """.trimIndent()
         val store = HubSubscriptionStore()
         val registry = HubRouteRegistry(store)
-        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        val subscription = parseSubscription(payload)
         val (synced, _) = box.snapshot(listOf(saved)).applyHubSubscription(subscription)
         store.recordSuccess(payload, "v1", 1L, 100L, applied = true)
         val channel = synced.saved.values.single()
@@ -350,7 +349,7 @@ class CatalogSnapshotTest {
             {"hub_schema":2,"seq":1,"channels":[{"channel_id":"east","display":"东区电视","routes":[]}],
              "aliases":[{"name":"东区台","channel_id":"east"}]}
         """.trimIndent()
-        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        val subscription = parseSubscription(payload)
         val (changes, result) = snapshot.applyHubSubscription(subscription)
         assertEquals(1, result.channelCount)
         assertEquals(0, result.sourceCount)
@@ -368,7 +367,7 @@ class CatalogSnapshotTest {
             row("old", 2, source("old", "hub-subscription")).copy(name = "CCTV-5 体育", identityKey = "hub:old"),
         )
         val payload = """{"hub_schema":2,"channels":[{"channel_id":"other","routes":[]}]}"""
-        val subscription = (HubSubscriptionParser.parse(payload) as HubParseOutcome.Parsed).subscription
+        val subscription = parseSubscription(payload)
         val (changes, _) = box.snapshot(rows).applyHubSubscription(subscription)
         assertSame(rows.first(), changes.saved.values.single())
         assertEquals(listOf("old"), changes.removedIds)

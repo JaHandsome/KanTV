@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit
 class HubRefreshPolicyTest {
     @get:Rule val folder = TemporaryFolder()
 
+    private val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+    private val sink = RecordingSink()
     private val client = HubClientIdentity(client = "kantv", app = "0.1.8", device = "tcl-q10m-pro")
 
     // ---------- 纯策略 ----------
@@ -183,7 +185,6 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `a stale response cannot overwrite a newer result`() = runBlocking {
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val old = store.recordAttempt(4_000L)
         val current = store.recordAttempt(5_000L)
         store.complete(current) {
@@ -199,9 +200,7 @@ class HubRefreshPolicyTest {
     // ---------- 端到端决策链（假传输 + 假落库） ----------
 
     @Test fun `applied subscription rebuilds the catalog and stores the alias table`() = runBlocking {
-        val transport = FakeTransport(HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()))
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("v1"))
         val aliasCache = ChannelAliasCache(InMemoryChannelAliasPersistence())
         val outcome = coordinator(transport, sink, store, aliasCache).refresh(force = true, nowMs = 1_000L)
         assertTrue(outcome is HubRefreshOutcome.Applied)
@@ -212,9 +211,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `failed fetch leaves catalog and store untouched`() = runBlocking {
-        val transport = FakeTransport(HubHttpResponse(code = 503))
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(HubHttpResponse(code = 503))
         val outcome = coordinator(transport, sink, store).refresh(force = true, nowMs = 2_000L)
         assertEquals(HubRefreshOutcome.Failed(HubSubscriptionStatus.http(503)), outcome)
         assertTrue(sink.applied.isEmpty())
@@ -223,9 +220,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `304 does not rebuild the catalog`() = runBlocking {
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val transport = FakeTransport(HubHttpResponse(code = 304))
+        val transport = ScriptedHubTransport(HubHttpResponse(code = 304))
         val outcome = coordinator(transport, sink, store).refresh(force = true, nowMs = 3_000L)
         assertEquals(HubRefreshOutcome.Unchanged, outcome)
         assertTrue(sink.applied.isEmpty())
@@ -233,10 +228,8 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `if none match is sent only after a successful subscription`() = runBlocking {
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+        val transport = ScriptedHubTransport(
+            jsonResponse("v2"),
             HubHttpResponse(code = 304),
         )
         val coordinator = coordinator(transport, sink, store)
@@ -259,10 +252,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `stale payload omits if-none-match so the server must answer 200`() = runBlocking {
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v3\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-        )
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("v3"))
         store.recordSuccess(PAYLOAD, "\"v1\"", seq = 41L, nowMs = 1_000L, applied = true)
 
         val outcome = coordinator(transport, RecordingSink(), store)
@@ -274,8 +264,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `fresh payload still sends the stored etag and 304 handling is unchanged`() = runBlocking {
-        val transport = FakeTransport(HubHttpResponse(code = 304))
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(HubHttpResponse(code = 304))
         store.recordSuccess(PAYLOAD, "\"v1\"", seq = 41L, nowMs = 1_000L, applied = true)
 
         val outcome = coordinator(transport, RecordingSink(), store)
@@ -289,11 +278,7 @@ class HubRefreshPolicyTest {
     @Test fun `higher schema is rejected without touching the catalog`() = runBlocking {
         // 本机支持值=2，服务端回 3 → 拒绝应用（§5.2 高于自身支持值即拒绝）
         val higherSchema = PAYLOAD.replace("\"hub_schema\": 2", "\"hub_schema\": 3")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v9\"", contentType = "application/json", body = higherSchema.toByteArray()),
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("v9", higherSchema))
         val notes = mutableListOf<HubNotice>()
         val outcome = coordinator(transport, sink, store, onNote = notes::add).refresh(force = true, nowMs = 4_000L)
         assertEquals(HubRefreshOutcome.SchemaUnsupported(3), outcome)
@@ -307,11 +292,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `subscription fetched during playback applies silently without pending lag`() = runBlocking {
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v3\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("v3"))
         val aliasCache = ChannelAliasCache(InMemoryChannelAliasPersistence())
         val coordinator = coordinator(transport, sink, store, aliasCache)
 
@@ -326,10 +307,8 @@ class HubRefreshPolicyTest {
 
     @Test fun `legacy pending payload with changed etag and same seq promotes cleanly`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C").replace("\"无线新闻\"", "\"新别名\"")
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val aliases = ChannelAliasCache(InMemoryChannelAliasPersistence())
-        val coordinator = coordinator(FakeTransport(), sink, store, aliases)
+        val coordinator = coordinator(ScriptedHubTransport(), sink, store, aliases)
         val registry = HubRouteRegistry(store)
         val id = HubChannelIdentity.internalId("無線新聞台")
 
@@ -360,8 +339,7 @@ class HubRefreshPolicyTest {
         val file = folder.root.resolve("subscription.json")
         val store = HubSubscriptionStore(SharedPreferencesHubSubscriptionPersistence(prefs, file))
         assertNull(HubRouteRegistry(store).subscription())
-        val sink = RecordingSink()
-        val transport = FakeTransport()
+        val transport = ScriptedHubTransport()
         val coordinator = coordinator(transport, sink, store)
 
         assertTrue(coordinator.applyDeferredIfAny(2_000L) { false } is HubRefreshOutcome.Applied)
@@ -376,9 +354,7 @@ class HubRefreshPolicyTest {
 
     @Test fun `not-due refresh promotes any legacy pending payload without touching network`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport()
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport()
         val coordinator = coordinator(transport, sink, store)
 
         store.recordAttempt(1_000L)
@@ -398,9 +374,7 @@ class HubRefreshPolicyTest {
 
     @Test fun `304 promotes legacy pending payload without re-fetching`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val transport = FakeTransport(HubHttpResponse(code = 304))
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(HubHttpResponse(code = 304))
         val coordinator = coordinator(transport, sink, store)
 
         store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
@@ -418,13 +392,11 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `failed refresh preserves last-good snapshot and honors 503 retry-after`() = runBlocking {
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+        val transport = ScriptedHubTransport(
+            jsonResponse("v1"),
             HubHttpResponse(code = 503, retryAfterSeconds = 60L),
             HubHttpResponse(code = 304),
         )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
         assertTrue(coordinator.forceSync(nowMs = 1_000L) is HubRefreshOutcome.Applied)
@@ -454,14 +426,12 @@ class HubRefreshPolicyTest {
 
     @Test fun `syncForPlaybackRecovery throttles 20s and returns true only on newer applied payload`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=HEALED")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+        val transport = ScriptedHubTransport(
+            jsonResponse("v1"),
             HubHttpResponse(code = 304),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
+            jsonResponse("v2", updated),
+            jsonResponse("v2", updated),
         )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
         // Initial apply.
@@ -496,12 +466,10 @@ class HubRefreshPolicyTest {
 
     @Test fun `syncOnPlaybackFailed honors 15s debounce and applies updated lineup`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=FRESH")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
+        val transport = ScriptedHubTransport(
+            jsonResponse("v1"),
+            jsonResponse("v2", updated),
         )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val coordinator = coordinator(transport, sink, store)
 
         assertTrue(coordinator.forceSync(nowMs = 1_000L) is HubRefreshOutcome.Applied)
@@ -518,18 +486,14 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `invalid payload is treated as a failure and keeps the previous result`() = runBlocking {
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"bad\"", contentType = "application/json", body = "not json".toByteArray()),
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("bad", "not json"))
         val outcome = coordinator(transport, sink, store).refresh(force = true, nowMs = 7_000L)
         assertEquals(HubRefreshOutcome.Failed(HubSubscriptionStatus.INVALID_PAYLOAD), outcome)
         assertTrue(sink.applied.isEmpty())
     }
 
     @Test fun `wrong content type is rejected`() = runBlocking {
-        val transport = FakeTransport(
+        val transport = ScriptedHubTransport(
             HubHttpResponse(code = 200, contentType = "text/html", body = PAYLOAD.toByteArray()),
         )
         val outcome = coordinator(transport, RecordingSink(), HubSubscriptionStore(InMemoryHubSubscriptionPersistence()))
@@ -541,17 +505,14 @@ class HubRefreshPolicyTest {
         val updated = PAYLOAD.replace("token=B", "token=C")
         val entered = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
-        val slow = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+        val slow = ScriptedHubTransport(
+            jsonResponse("v1"),
             onRequest = {
                 entered.complete(Unit)
                 assertTrue(release.await(5, TimeUnit.SECONDS))
             },
         )
-        val fast = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v2\"", contentType = "application/json", body = updated.toByteArray()),
-        )
-        val sink = RecordingSink()
+        val fast = ScriptedHubTransport(jsonResponse("v2", updated))
         val store = HubSubscriptionStore()
         val first = async { coordinator(slow, sink, store).refresh(force = true, nowMs = 5_000L) }
         try {
@@ -575,12 +536,10 @@ class HubRefreshPolicyTest {
 
     @Test fun `playback state changes during fetch still apply cleanly under B1`() = runBlocking {
         var playing = false
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v1\"", contentType = "application/json", body = PAYLOAD.toByteArray()),
+        val transport = ScriptedHubTransport(
+            jsonResponse("v1"),
             onRequest = { playing = true },
         )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
         val outcome = coordinator(transport, sink, store).refresh(
             force = true,
             playbackActive = { playing },
@@ -594,11 +553,7 @@ class HubRefreshPolicyTest {
     @Test fun `applying a legacy deferred payload does not discard the refresh already in flight`() = runBlocking {
         val pending = PAYLOAD.replace("token=B", "token=C")
         val latest = PAYLOAD.replace("token=B", "token=D")
-        val transport = FakeTransport(
-            HubHttpResponse(code = 200, etag = "\"v3\"", contentType = "application/json", body = latest.toByteArray()),
-        )
-        val sink = RecordingSink()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport(jsonResponse("v3", latest))
         val coordinator = coordinator(transport, sink, store)
 
         store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
@@ -626,8 +581,7 @@ class HubRefreshPolicyTest {
         val v2 = PAYLOAD.replace("token=B", "token=C").replace("\"seq\": 42", "\"seq\": 43")
         val store = HubSubscriptionStore()
         val registry = HubRouteRegistry(store)
-        val sink = RecordingSink()
-        val coordinator = coordinator(FakeTransport(), sink, store)
+        val coordinator = coordinator(ScriptedHubTransport(), sink, store)
         store.recordSuccess(PAYLOAD, "\"v1\"", seq = 42L, nowMs = 1_000L, applied = true)
         store.recordSuccess(v2, "\"v2\"", seq = 43L, nowMs = 2_000L, applied = false)
         assertEquals(42L, registry.subscription()?.seq)
@@ -654,8 +608,7 @@ class HubRefreshPolicyTest {
 
     @Test fun `deferred apply does not restart the payload freshness clock`() = runBlocking {
         val updated = PAYLOAD.replace("token=B", "token=C")
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
-        val coordinator = coordinator(FakeTransport(), RecordingSink(), store)
+        val coordinator = coordinator(ScriptedHubTransport(), RecordingSink(), store)
         val fetchedAt = 2_000L
         val applyAt = fetchedAt + 90 * 60 * 1_000L
 
@@ -672,8 +625,7 @@ class HubRefreshPolicyTest {
     }
 
     @Test fun `not due refresh never touches the network`() = runBlocking {
-        val transport = FakeTransport()
-        val store = HubSubscriptionStore(InMemoryHubSubscriptionPersistence())
+        val transport = ScriptedHubTransport()
         store.recordAttempt(1_000L)
         val outcome = coordinator(transport, RecordingSink(), store).refresh(force = false, nowMs = 1_500L)
         assertEquals(HubRefreshOutcome.Skipped("NOT_DUE"), outcome)
@@ -681,6 +633,9 @@ class HubRefreshPolicyTest {
     }
 
     // ---------- 辅助 ----------
+
+    private fun jsonResponse(tag: String, payload: String = PAYLOAD) =
+        HubHttpResponse(200, etag = "\"$tag\"", contentType = "application/json", body = payload.toByteArray())
 
     private fun fetched(schema: Int): HubFetchOutcome {
         val payload = PAYLOAD.replace("\"hub_schema\": 2", "\"hub_schema\": $schema")
@@ -706,23 +661,6 @@ class HubRefreshPolicyTest {
         supportedSchema = 2,
         onProtocolNote = onNote,
     )
-
-    private class FakeTransport(
-        private vararg val responses: HubHttpResponse,
-        private val onRequest: () -> Unit = {},
-    ) : HubHttpTransport {
-        val observedIfNoneMatch = mutableListOf<String?>()
-        var calls = 0
-            private set
-
-        override fun get(uri: String, ifNoneMatch: String?): HubHttpResponse {
-            onRequest()
-            observedIfNoneMatch += ifNoneMatch
-            val response = responses.getOrElse(calls) { responses.lastOrNull() ?: HubHttpResponse(500) }
-            calls++
-            return response
-        }
-    }
 
     private class RecordingSink : HubCatalogSink {
         val applied = mutableListOf<HubSubscription>()
@@ -774,5 +712,22 @@ class HubRefreshPolicyTest {
               "aliases": [ { "name": "无线新闻", "channel_id": "無線新聞台" } ]
             }
         """.trimIndent()
+    }
+}
+
+internal class ScriptedHubTransport(
+    private vararg val responses: HubHttpResponse,
+    private val onRequest: () -> Unit = {},
+) : HubHttpTransport {
+    val observedIfNoneMatch = mutableListOf<String?>()
+    var calls = 0
+        private set
+
+    override fun get(uri: String, ifNoneMatch: String?): HubHttpResponse {
+        onRequest()
+        observedIfNoneMatch += ifNoneMatch
+        val response = responses.getOrElse(calls) { responses.lastOrNull() ?: HubHttpResponse(500) }
+        calls++
+        return response
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """发布回归全部使用临时目录、假 APK 和本机进程代替 SSH，不读凭据。"""
 import io
+import shlex
 from pathlib import Path
 import socket
 import subprocess
@@ -27,13 +28,34 @@ class PublishTests(_Harness):
         self.original = self.snapshot()
 
     def write_dual(self, folder, version, payload):
-        import zipfile
         for abi, name in zip(release.SUPPORTED_ABIS, publish.MANIFEST_NAMES):
             apk = folder / f'com.kantv.app-v{version}-{abi}.apk'
-            with zipfile.ZipFile(apk, 'w') as archive:
-                archive.writestr(f'lib/{abi}/libtest.so', payload)
+            self.write_zip(apk, [(f'lib/{abi}/libtest.so', payload)])
             manifest = self.manifest_for(str(apk), versionCode=version, versionName=f'v{version}')
             (folder / name).write_text(release.render_manifest_json(manifest))
+
+    def fail_legacy_write(self, version):
+        original_write = release.atomic_write_text
+
+        def write(path, text, mode=0o644):
+            if Path(path) == self.target / 'latest.json' and f'"versionCode": {version}' in text:
+                raise OSError('injected second manifest replacement failure')
+            return original_write(path, text, mode)
+
+        return mock.patch.object(release, 'atomic_write_text', side_effect=write)
+
+    def local_ssh(self):
+        popen = subprocess.Popen
+
+        def run_locally(args, **kwargs):
+            return popen(shlex.split(args[-1]), **kwargs)
+
+        return mock.patch.object(publish.subprocess, 'Popen', side_effect=run_locally)
+
+    def assert_short_command(self, ssh):
+        args = ssh.call_args_list[0].args[0]
+        self.assertEqual('ssh', args[0])
+        self.assertLess(len(args[-1].encode('utf-8')), 1024)
 
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.target.iterdir() if p.is_file() and p.name != '.release.lock'}
@@ -147,16 +169,10 @@ class PublishTests(_Harness):
         self.assert_preserved()
 
     def test_second_manifest_switch_failure_restores_both_exactly(self):
-        original_write = publish._atomic_write_manifest
         for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
             (self.target / name).chmod(mode)
-        def fail_legacy_once(path, text, mode):
-            if Path(path) == self.target / 'latest.json' and '"versionCode": 54' in text:
-                raise OSError('injected second manifest replacement failure')
-            return original_write(path, text, mode)
-        with mock.patch.object(publish, '_atomic_write_manifest', side_effect=fail_legacy_once):
-            with self.assertRaises(OSError):
-                self.apply(True)
+        with self.fail_legacy_write(54), self.assertRaises(OSError):
+            self.apply(True)
         self.assert_preserved()
         for name, mode in zip(publish.MANIFEST_NAMES, (0o644, 0o640)):
             self.assertEqual(mode, (self.target / name).stat().st_mode & 0o777)
@@ -192,21 +208,13 @@ class PublishTests(_Harness):
         self.assertEqual(self.original, self.snapshot())
 
     def test_ssh_adapter_executes_real_bootstrap_and_stream_without_ssh(self):
-        popen = subprocess.Popen
-        calls = []
-        def fake_ssh(args, **kwargs):
-            import shlex
-            calls.append(args)
-            return popen(shlex.split(args[-1]), **kwargs)
-        with mock.patch.object(publish.subprocess, 'Popen', side_effect=fake_ssh), \
+        with self.local_ssh() as ssh, \
                 mock.patch.object(release, 'extract_signing_cert_sha256', return_value=_FAKE_CERT), \
                 mock.patch.object(release, 'read_apk_metadata', return_value={
                     'applicationId': 'com.kantv.app', 'versionCode': 54, 'versionName': 'v54'}):
             publish.publish(str(self.staging), 'fake-host.invalid', str(self.target),
                             'com.kantv.app', _FAKE_CERT, socket.gethostname())
-        self.assertEqual('ssh', calls[0][0])
-        # Receiver modules travel inside the stdin tar stream; remote argv stays < 1 KB (no E2BIG cliff).
-        self.assertLess(len(calls[0][-1].encode('utf-8')), 1024)
+        self.assert_short_command(ssh)
         self.assert_preserved()
 
     def test_rollback_restores_readable_manifests_preserving_apks(self):
@@ -250,34 +258,17 @@ class PublishTests(_Harness):
     def test_rollback_second_manifest_failure_restores_pre_rollback_state(self):
         saved_name = self.apply(activate=True)
         v54_snapshot = {name: (self.target / name).read_text(encoding='utf-8') for name in publish.MANIFEST_NAMES}
-        original_write = publish._atomic_write_manifest
-
-        def fail_legacy_once(path, text, mode):
-            if Path(path) == self.target / 'latest.json' and '"versionCode": 53' in text:
-                raise OSError('injected second rollback manifest failure')
-            return original_write(path, text, mode)
-
-        with mock.patch.object(publish, '_atomic_write_manifest', side_effect=fail_legacy_once):
-            with self.assertRaises(OSError):
-                publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
+        with self.fail_legacy_write(53), self.assertRaises(OSError):
+            publish.rollback_candidate(self.target, saved_name, 'com.kantv.app', _FAKE_CERT)
         for name, expected in v54_snapshot.items():
             self.assertEqual(expected, (self.target / name).read_text(encoding='utf-8'))
 
     def test_ssh_rollback_adapter_uses_small_argv_and_restores_manifests(self):
         saved_name = self.apply(activate=True)
-        popen = subprocess.Popen
-        calls = []
-
-        def fake_ssh(args, **kwargs):
-            import shlex
-            calls.append(args)
-            return popen(shlex.split(args[-1]), **kwargs)
-
-        with mock.patch.object(publish.subprocess, 'Popen', side_effect=fake_ssh):
+        with self.local_ssh() as ssh:
             publish.rollback(saved_name, 'fake-host.invalid', str(self.target),
                              'com.kantv.app', _FAKE_CERT, socket.gethostname())
-        self.assertEqual('ssh', calls[0][0])
-        self.assertLess(len(calls[0][-1].encode('utf-8')), 1024)
+        self.assert_short_command(ssh)
         self.assert_preserved()
 
     def test_cli_rejects_conflicting_rollback_and_staging_or_activate(self):

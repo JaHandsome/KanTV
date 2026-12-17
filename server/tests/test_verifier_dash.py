@@ -4,23 +4,23 @@
 全部离线：用内联 MPD 文本 + 计数/记录型假网络，零网络依赖。
 """
 import os
-import shutil
 import sys
-import tempfile
 import unittest
+from urllib.parse import urljoin
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import app.verifier as V                                       # noqa: E402
-from offline_fixtures import write_test_config  # noqa: E402
-from offline_fixtures import HD_MEDIA
-from app.config import Config                                  # noqa: E402
-from app.db import Database, utcnow                            # noqa: E402
-from app.verifier import (CLEARKEY_KEYFORMAT, _fetch_ex,        # noqa: E402
-                          classify_verdict, probe, probe_dash,
-                          probe_m3u8, Verifier)
+import app.verifier as V
+from app.db import utcnow
+from app.verifier import (
+    CLEARKEY_KEYFORMAT, Verifier, _fetch_ex, classify_verdict, probe, probe_dash, probe_m3u8,
+)
+from offline_fixtures import (
+    ConfigCase, HD_MEDIA, KID_HEX, LICENSE, RecordingNet, insert_source, migrated_db,
+)
+
 
 GOOD_KID_UUID = 'c1ce80ff-bae2-0972-c279-64491e9fc2c6'
 GOOD_KID_HEX = 'c1ce80ffbae20972c27964491e9fc2c6'
@@ -96,33 +96,16 @@ def fragment(index):
             + box(b'mdat', bytes([index]) * 80000))
 
 
-class DashNet(object):
-    """记录 + 可重定向的假网络：fetch_ex 暴露 final_map 中的最终 URL。"""
-
+class DashNet(RecordingNet):
     ua = 'test-ua'
 
     def __init__(self, responses, final_map=None):
-        self.responses = responses
-        self.final_map = final_map or {}
-        self.requested = []
+        super().__init__(responses, final_map)
         self.limits = []
 
-    @staticmethod
-    def enc(url):
-        return url
-
     def fetch_ex(self, url, ua=None, limit=None, timeout=None):
-        self.requested.append(url)
         self.limits.append(limit)
-        if url not in self.responses:
-            raise KeyError(url)
-        st, body, ct = self.responses[url]
-        lim = 393216 if limit is None else limit
-        return st, body[:lim], ct, self.final_map.get(url, url)
-
-    def fetch(self, url, ua=None, limit=393216, timeout=None):
-        st, body, ct, _ = self.fetch_ex(url, ua, limit, timeout)
-        return st, body, ct
+        return super().fetch_ex(url, ua, limit, timeout)
 
 
 def _dash_net(mpd=MPD_DYN):
@@ -383,35 +366,26 @@ class TestProbeRouting(unittest.TestCase):
 
 
 # --------------------------- record() 不清空清单 DRM ---------------------------
-def _make_root():
-    tmp = tempfile.mkdtemp(prefix='iptv-t3-')
-    write_test_config(tmp)
-    return tmp
 
 
-class TestRecordKeepsManifestDrm(unittest.TestCase):
+class DashRecordCase(ConfigCase):
+    def seed_drm(self, url, digest, name, channel, kid, license_json, **fields):
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
+        self.addCleanup(self.db.close)
+        self.sid = insert_source(
+            self.db, url, channel, channel_name=name, url_hash=digest, origin='urllist:tvb',
+            container='dash', encryption='cenc', drm='clearkey', keyformat=CLEARKEY_KEYFORMAT,
+            kid=kid, drm_key=license_json, **fields,
+        )
+
+
+class TestRecordKeepsManifestDrm(DashRecordCase):
     """record() 不得用 MPD 声明覆盖清单 drm，也不得把 drm_key 写成 NULL（§5.3/§7.2）。"""
 
     def setUp(self):
-        self.tmp = _make_root()
-        self.cfg = Config(self.tmp)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
+        super().setUp()
+        self.seed_drm('http://x/v.mpd?sig=1', 'h', '無線新聞台', '无线新闻', GOOD_KID_HEX, LICENSE_J)
         self.v = Verifier(self.cfg, self.db, DashNet({}))
-        now = utcnow()
-        self.db.execute(
-            'INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status, av, '
-            'score, first_seen, last_seen, container, encryption, drm, keyformat, kid, drm_key) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            ('http://x/v.mpd?sig=1', 'h', '無線新聞台', '无线新闻', 'urllist:tvb',
-             'candidate', None, 10, now, now, 'dash', 'cenc', 'clearkey',
-             CLEARKEY_KEYFORMAT, GOOD_KID_HEX, LICENSE_J))
-        self.sid = self.db.query_one(
-            'SELECT * FROM sources WHERE url_hash=?', ('h',))['id']
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_invalid_inline_key_cannot_activate_even_with_probe_kid_or_caps_change(self):
         result = probe_dash(_dash_net(), 'http://x/v.mpd', None,
@@ -440,6 +414,141 @@ class TestRecordKeepsManifestDrm(unittest.TestCase):
         self.assertEqual(after['kid'], GOOD_KID_HEX)
         self.assertEqual(after['status'], 'active')
         self.assertEqual(after['profile'], 'media3-json')
+
+
+FMP4 = b'\x00\x00\x00\x20ftypisom' + b'\x00' * 8 + b'hvcC\x01\x02\x03'
+
+
+M3U_MEDIA = b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg1.ts\n'
+
+
+class TestRedirectBaseEquivalence(unittest.TestCase):
+    def test_non_redirect_is_byte_identical_to_old_logic(self):
+        """不重定向：新逻辑 base=final_url 与旧逻辑 base=请求URL 产生的分片 URL 相同。"""
+        req = 'http://h/dir/index.m3u8'
+        net = RecordingNet({req: (200, M3U_MEDIA, 'application/vnd.apple.mpegurl'),
+                            'http://h/dir/seg1.ts': (200, FMP4 * 200, 'video/mp2t')})
+        # final_map 为空 -> fetch_ex 返回 final==req（等价于"无重定向"）
+        r = probe_m3u8(net, req, None)
+        self.assertTrue(r['alive'])
+        old_logic = urljoin(req, 'seg1.ts')          # 改动前：以请求 URL 为 base
+        new_logic = urljoin(req, 'seg1.ts')
+        self.assertEqual(old_logic, new_logic)
+        self.assertIn(old_logic, net.requested)
+        self.assertNotIn('http://h/seg1.ts', net.requested)
+
+    def test_redirect_uses_final_url(self):
+        req = 'http://h/gw.m3u8'
+        final = 'http://h/sess/xyz/index.m3u8'
+        net = RecordingNet({req: (200, M3U_MEDIA, 'application/vnd.apple.mpegurl'),
+                            'http://h/sess/xyz/seg1.ts': (200, FMP4 * 200, 'video/mp2t')},
+                           final_map={req: final})
+        r = probe_m3u8(net, req, None)
+        self.assertTrue(r['alive'])
+        self.assertIn('http://h/sess/xyz/seg1.ts', net.requested)
+        self.assertNotIn('http://h/seg1.ts', net.requested)
+
+
+class TestRecordTransientFailureKeepsManifestDrm(DashRecordCase):
+    """B：单次瞬时网络失败后，record() 不得清空清单 drm/kid。
+
+    失败即缺陷：probe_dash 失败结果不带 drm/kid，record() 的 fail/abnormal 分支
+    仍无条件 UPDATE drm/kid 列为 ''，于是清单 provenance 丢失；下一轮
+    _select_batch 用 expect_drm='' 重探 -> MPD 的 Widevine 节点使分类漂移为
+    widevine/need-key，源被永久踢出 media3-json 投递。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.seed_drm('http://x/transient.mpd', 'h1', '翡翠台', 'TVB翡翠台', KID_HEX, LICENSE,
+                      url_key='k1', profile='direct')
+
+    def test_transient_failure_preserves_drm_and_kid(self):
+        row = self.db.query_one('SELECT * FROM sources WHERE id=?', (self.sid,))
+        net = RecordingNet(responses={}, fail={'http://x/transient.mpd'})
+        res = probe(net, row['url'], 'qa', expect_drm=row['drm'], expect_kid=row['kid'])
+        self.assertFalse(res['alive'])
+        Verifier(self.cfg, self.db, net).record(row, res, 1)
+        after = self.db.query_one('SELECT drm, kid FROM sources WHERE id=?', (self.sid,))
+        self.assertEqual(after['drm'], 'clearkey',
+                         '瞬时失败后 drm 被清空 -> 下一轮 expect_drm 丢失，分类漂移')
+        self.assertEqual(after['kid'], KID_HEX,
+                         '瞬时失败后 kid 被清空')
+
+
+OTHER_KID_HEX = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
+
+URL = 'http://fixture-40.example.invalid/__cl/slocalr43/__c/ott_J_hevc/__f/index.mpd'
+
+
+class TestRecordDrmProvenance(DashRecordCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.settings['verify_cache_hours'] = -1  # cutoff in the future for _select_batch
+        self.seed_drm(URL, 'h1', '無線新聞台', '无线新闻', KID_HEX, LICENSE,
+                      url_key='k1', profile='direct')
+        self.v = Verifier(self.cfg, self.db, None)
+
+    def _row(self):
+        return self.db.query_one('SELECT * FROM sources WHERE id=?', (self.sid,))
+
+    def test_transient_failure_preserves_manifest_drm_and_kid(self):
+        """瞬时失败结果不含 drm/kid -> record 后库中清单身份原值保留。"""
+        res = {'alive': False, 'why': 'OSError', 'container': 'dash', 'type': 'DASH'}
+        verdict = self.v.record(self._row(), res, 1)
+        self.assertEqual(verdict, 'fail')
+        after = self._row()
+        self.assertEqual(after['drm'], 'clearkey')
+        self.assertEqual(after['kid'], KID_HEX)
+        self.assertEqual(after['drm_key'], LICENSE)      # drm_key 任何分支都不写
+        # 下一轮：_select_batch 取到的行 expect_drm 仍为 clearkey（不漂移成 widevine）
+        batch = self.v._select_batch(50)
+        hit = [r for r in batch if r['id'] == self.sid]
+        self.assertEqual(len(hit), 1, '该源应仍在 _select_batch 中')
+        self.assertEqual(hit[0]['drm'], 'clearkey')
+        self.assertEqual(hit[0]['kid'], KID_HEX)
+
+    def test_abnormal_kid_mismatch_keeps_manifest_identity(self):
+        """kid_mismatch（结果带 MPD 的 kid）不得用 MPD kid 覆盖清单 kid。"""
+        res = {'alive': False, 'why': 'kid不一致', 'verdict_reason': 'kid_mismatch',
+               'container': 'dash', 'type': 'DASH', 'encryption': 'cenc', 'kid': OTHER_KID_HEX}
+        self.v.record(self._row(), res, 1)
+        after = self._row()
+        self.assertEqual(after['drm'], 'clearkey')       # 保留清单 drm
+        self.assertEqual(after['kid'], KID_HEX)          # 不被 MPD 的 kid 篡改
+        self.assertEqual(after['drm_key'], LICENSE)
+
+    def test_static_vod_preserves_identity(self):
+        """static(点播) 的 abnormal 结果不带 drm -> 清单身份保留。"""
+        res = {'alive': False, 'why': '点播(static)', 'verdict_reason': 'vod(static)',
+               'container': 'dash', 'type': 'DASH'}
+        self.v.record(self._row(), res, 1)
+        after = self._row()
+        self.assertEqual(after['drm'], 'clearkey')
+        self.assertEqual(after['kid'], KID_HEX)
+
+    def test_fail_preserves_container_encryption_keyformat(self):
+        """同类面：container/encryption/keyformat 也不被空结果覆盖。"""
+        res = {'alive': False, 'why': 'URLError', 'type': 'DASH'}
+        self.v.record(self._row(), res, 1)
+        after = self._row()
+        self.assertEqual(after['container'], 'dash')
+        self.assertEqual(after['encryption'], 'cenc')
+        self.assertEqual(after['keyformat'], CLEARKEY_KEYFORMAT)
+
+    def test_ok_branch_still_writes_probe_values(self):
+        """ok 分支照常写探测值（result 优先）。"""
+        res = {**HD_MEDIA, 'alive': True, 'container': 'dash', 'type': 'DASH', 'encryption': 'cenc',
+               'drm': 'clearkey', 'keyformat': CLEARKEY_KEYFORMAT, 'kid': KID_HEX,
+               'key_present': True, 'av': 'video'}
+        verdict = self.v.record(self._row(), res, 1)
+        self.assertEqual(verdict, 'ok')
+        after = self._row()
+        self.assertEqual(after['drm'], 'clearkey')
+        self.assertEqual(after['kid'], KID_HEX)
+        self.assertEqual(after['profile'], 'media3-json')
+        self.assertEqual(after['drm_key'], LICENSE)
 
 
 if __name__ == '__main__':

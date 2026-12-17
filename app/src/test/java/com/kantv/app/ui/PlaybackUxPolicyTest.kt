@@ -7,6 +7,10 @@ import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.PlaybackUiState
 import com.kantv.app.playback.RouteSourceKind
+import com.kantv.app.ui.PlaybackUxPolicy.CatalogUpdateAction
+import com.kantv.app.ui.PlaybackUxPolicy.FailureAction
+import com.kantv.app.ui.PlaybackUxPolicy.PostFailureHubSyncAction
+import com.kantv.app.ui.PlaybackUxPolicy.ResumePostStopAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,38 +19,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackUxPolicyTest {
+    private val terminal = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null)
+    private val cooldown = PlaybackUiState.Failed("c2", PlaybackErrorKind.TEMPORARY_NETWORK, autoRetryInMs = 30_000L)
+
 
     // ---- Cold-start first-key swallow fix ----
 
     @Test fun coldStartThawNeverSwallowsKeyInFullscreenOrWhenCatalogUnchanged() {
-        assertFalse(
-            PlaybackUxPolicy.shouldConsumeStartupThawKey(
-                isBrowseListScreen = false,
-                hasPendingCatalogUpdate = true,
-                isNavigationKey = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldConsumeStartupThawKey(
-                isBrowseListScreen = true,
-                hasPendingCatalogUpdate = false,
-                isNavigationKey = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldConsumeStartupThawKey(
-                isBrowseListScreen = true,
-                hasPendingCatalogUpdate = true,
-                isNavigationKey = false,
-            ),
-        )
-        assertTrue(
-            PlaybackUxPolicy.shouldConsumeStartupThawKey(
-                isBrowseListScreen = true,
-                hasPendingCatalogUpdate = true,
-                isNavigationKey = true,
-            ),
-        )
+        fun consumes(browsing: Boolean = true, pending: Boolean = true, navigation: Boolean = true) =
+            PlaybackUxPolicy.shouldConsumeStartupThawKey(browsing, pending, navigation)
+
+        assertFalse(consumes(browsing = false))
+        assertFalse(consumes(pending = false))
+        assertFalse(consumes(navigation = false))
+        assertTrue(consumes())
     }
 
     // ---- PlaybackActivityFlag lifecycle onStart resume ----
@@ -70,52 +56,17 @@ class PlaybackUxPolicyTest {
     // ---- Selecting already-playing channel dismisses instead of restarting ----
 
     @Test fun selectingAlreadyPlayingChannelWithoutSourceOverrideDismisses() {
-        assertTrue(
+        fun dismiss(state: PlaybackUiState = PlaybackUiState.Ready("c1"), id: String = "c1", manual: Boolean = false) =
             PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Ready("c1"),
-                hasActiveSession = true,
-            ),
-        )
-        assertTrue(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Loading("c1"),
-                hasActiveSession = true,
-            ),
-        )
-        // Explicit source switch, failed/idle state, or different channel must start/restart.
-        assertFalse(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = true,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Ready("c1"),
-                hasActiveSession = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c1",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Failed("c1", PlaybackErrorKind.OFFLINE),
-                hasActiveSession = true,
-            ),
-        )
-        assertFalse(
-            PlaybackUxPolicy.shouldDismissInsteadOfRestart(
-                requestedChannelId = "c2",
-                hasManualSource = false,
-                activeChannelId = "c1",
-                playbackState = PlaybackUiState.Ready("c1"),
-                hasActiveSession = true,
-            ),
-        )
+                requestedChannelId = id, hasManualSource = manual, activeChannelId = "c1",
+                playbackState = state, hasActiveSession = true,
+            )
+
+        assertTrue(dismiss())
+        assertTrue(dismiss(PlaybackUiState.Loading("c1")))
+        assertFalse(dismiss(manual = true))
+        assertFalse(dismiss(PlaybackUiState.Failed("c1", PlaybackErrorKind.OFFLINE)))
+        assertFalse(dismiss(id = "c2"))
     }
 
     @Test fun pairedHubNeverAutoImportsDefaultNasM3u() {
@@ -126,46 +77,24 @@ class PlaybackUxPolicyTest {
     // ---- Failure Hub sync -> retry once -> terminal fallback ----
 
     @Test fun failureSyncsHubOnceBeforeFallingBackOrWaiting() {
-        val terminal = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null)
-        val transient = PlaybackUiState.Failed("c2", PlaybackErrorKind.TEMPORARY_NETWORK, autoRetryInMs = 30_000L)
+        fun action(state: PlaybackUiState.Failed, tried: Boolean = false, hub: Boolean = true) =
+            PlaybackUxPolicy.decideFailureAction(state, hubConfigured = hub, alreadyTriedHubSyncRetry = tried)
 
-        assertEquals(
-            PlaybackUxPolicy.FailureAction.SYNC_HUB_FIRST,
-            PlaybackUxPolicy.decideFailureAction(terminal, hubConfigured = true, alreadyTriedHubSyncRetry = false),
-        )
-        assertEquals(
-            PlaybackUxPolicy.FailureAction.SYNC_HUB_FIRST,
-            PlaybackUxPolicy.decideFailureAction(transient, hubConfigured = true, alreadyTriedHubSyncRetry = false),
-        )
-        assertEquals(
-            PlaybackUxPolicy.FailureAction.TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decideFailureAction(terminal, hubConfigured = true, alreadyTriedHubSyncRetry = true),
-        )
-        assertEquals(
-            PlaybackUxPolicy.FailureAction.WAIT_FOR_AUTO_RETRY,
-            PlaybackUxPolicy.decideFailureAction(transient, hubConfigured = true, alreadyTriedHubSyncRetry = true),
-        )
-        assertEquals(
-            PlaybackUxPolicy.FailureAction.TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decideFailureAction(terminal, hubConfigured = false, alreadyTriedHubSyncRetry = false),
-        )
+        for (failure in listOf(terminal, cooldown)) {
+            assertEquals(FailureAction.SYNC_HUB_FIRST, action(failure))
+        }
+        assertEquals(FailureAction.TERMINAL_FALLBACK, action(terminal, tried = true))
+        assertEquals(FailureAction.WAIT_FOR_AUTO_RETRY, action(cooldown, tried = true))
+        assertEquals(FailureAction.TERMINAL_FALLBACK, action(terminal, hub = false))
 
-        assertEquals(
-            PlaybackUxPolicy.PostFailureHubSyncAction.RETRY_ONCE,
-            PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload = true, autoRetryInMs = null),
-        )
-        assertEquals(
-            PlaybackUxPolicy.PostFailureHubSyncAction.RETRY_ONCE,
-            PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload = true, autoRetryInMs = 30_000L),
-        )
-        assertEquals(
-            PlaybackUxPolicy.PostFailureHubSyncAction.TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload = false, autoRetryInMs = null),
-        )
-        assertEquals(
-            PlaybackUxPolicy.PostFailureHubSyncAction.WAIT_FOR_AUTO_RETRY,
-            PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload = false, autoRetryInMs = 30_000L),
-        )
+        fun afterSync(applied: Boolean, retryMs: Long?) =
+            PlaybackUxPolicy.decidePostFailureHubSyncAction(appliedNewerPayload = applied, autoRetryInMs = retryMs)
+
+        for (delay in listOf(null, 30_000L)) {
+            assertEquals(PostFailureHubSyncAction.RETRY_ONCE, afterSync(true, delay))
+        }
+        assertEquals(PostFailureHubSyncAction.TERMINAL_FALLBACK, afterSync(false, null))
+        assertEquals(PostFailureHubSyncAction.WAIT_FOR_AUTO_RETRY, afterSync(false, 30_000L))
     }
 
     @Test fun terminalFallbackPrefersPreviousChannelThenBrowseThenSettings() {
@@ -189,67 +118,16 @@ class PlaybackUxPolicyTest {
     }
 
     @Test fun resumePostStopRecoversInterruptedFallbackOrFailureStatusCleanly() {
-        // Interrupted during empty-source fallback delay (currentPlaybackState == Idle)
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = true,
-                state = PlaybackUiState.Idle,
-            ),
-        )
-        // Interrupted while failure Hub sync was in flight on terminal Failed
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = false,
-                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null),
-            ),
-        )
-        // Interrupted while failure Hub sync was in flight on cooldown Failed -> re-render cooldown status
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = false,
-                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.TEMPORARY_NETWORK, autoRetryInMs = 30_000L),
-            ),
-        )
-        // Loading / Buffering / Recovering re-render calm spinner after onStop hid statusView
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = false,
-                state = PlaybackUiState.Loading("c1"),
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = false,
-                state = PlaybackUiState.Recovering("c1", 1),
-            ),
-        )
-        // Ready / Idle without pending fallback or non-fullscreen overlays do nothing
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.NONE,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = true,
-                hasPendingTerminalFallback = false,
-                state = PlaybackUiState.Ready("c1"),
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.NONE,
-            PlaybackUxPolicy.decideResumePostStopAction(
-                isFullscreen = false,
-                hasPendingTerminalFallback = true,
-                state = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null),
-            ),
-        )
+        fun resume(state: PlaybackUiState, pending: Boolean = false, fullscreen: Boolean = true) =
+            PlaybackUxPolicy.decideResumePostStopAction(fullscreen, pending, state)
+
+        assertEquals(ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK, resume(PlaybackUiState.Idle, pending = true))
+        assertEquals(ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED, resume(terminal))
+        for (state in listOf(cooldown, PlaybackUiState.Loading("c1"), PlaybackUiState.Recovering("c1", 1))) {
+            assertEquals(state.toString(), ResumePostStopAction.RENDER_CURRENT_STATE, resume(state))
+        }
+        assertEquals(ResumePostStopAction.NONE, resume(PlaybackUiState.Ready("c1")))
+        assertEquals(ResumePostStopAction.NONE, resume(terminal, pending = true, fullscreen = false))
     }
 
     // ---- Unified Native status copy (PlaybackStatusCopy) ----
@@ -329,61 +207,18 @@ class PlaybackUxPolicyTest {
     // ---- Finding 1: Preserve pending terminal fallback across temporary overlays ----
 
     @Test fun returningToFullscreenFromOverlayResumesPausedTerminalFallbackAndIgnoresStaleOnes() {
-        val terminalFailed = PlaybackUiState.Failed("c2", PlaybackErrorKind.AUTHORIZATION, autoRetryInMs = null)
-        val cooldownFailed = PlaybackUiState.Failed("c2", PlaybackErrorKind.TEMPORARY_NETWORK, autoRetryInMs = 30_000L)
+        fun resume(state: PlaybackUiState, pending: String? = "c2") =
+            PlaybackUxPolicy.decideFullscreenReturnAction(pending, "c2", state)
 
-        // Overlay opened during 1.2s terminal failure delay -> returning to fullscreen resumes fallback
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decideFullscreenReturnAction(
-                pendingFallbackChannelId = "c2",
-                activeChannelId = "c2",
-                state = terminalFailed,
-            ),
-        )
-        // Overlay opened during 1.2s empty-source delay (state == Idle) -> returning to fullscreen resumes fallback
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK,
-            PlaybackUxPolicy.decideFullscreenReturnAction(
-                pendingFallbackChannelId = "c2",
-                activeChannelId = "c2",
-                state = PlaybackUiState.Idle,
-            ),
-        )
-        // Overlay interrupted failureHubSyncJob on terminal Failed (no pending fallback yet) -> still triggers fallback
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED,
-            PlaybackUxPolicy.decideFullscreenReturnAction(
-                pendingFallbackChannelId = null,
-                activeChannelId = "c2",
-                state = terminalFailed,
-            ),
-        )
-        // Cooldown failure must render cooldown status rather than triggering stale pending fallback
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.RENDER_CURRENT_STATE,
-            PlaybackUxPolicy.decideFullscreenReturnAction(
-                pendingFallbackChannelId = "c2",
-                activeChannelId = "c2",
-                state = cooldownFailed,
-            ),
-        )
-        // Channel switched or playback recovered -> stale pending fallback is ignored
-        assertFalse(
-            PlaybackUxPolicy.shouldResumePendingTerminalFallback(
-                pendingChannelId = "c2",
-                activeChannelId = "c3",
-                state = PlaybackUiState.Idle,
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.ResumePostStopAction.NONE,
-            PlaybackUxPolicy.decideFullscreenReturnAction(
-                pendingFallbackChannelId = "c2",
-                activeChannelId = "c2",
-                state = PlaybackUiState.Ready("c2"),
-            ),
-        )
+        for (state in listOf(terminal, PlaybackUiState.Idle)) {
+            assertEquals(state.toString(), ResumePostStopAction.RUN_PENDING_TERMINAL_FALLBACK, resume(state))
+        }
+        assertEquals(ResumePostStopAction.RUN_TERMINAL_FALLBACK_FOR_FAILED, resume(terminal, pending = null))
+        assertEquals(ResumePostStopAction.RENDER_CURRENT_STATE, resume(cooldown))
+        assertFalse(PlaybackUxPolicy.shouldResumePendingTerminalFallback(
+            pendingChannelId = "c2", activeChannelId = "c3", state = PlaybackUiState.Idle,
+        ))
+        assertEquals(ResumePostStopAction.NONE, resume(PlaybackUiState.Ready("c2")))
     }
 
     // ---- Finding 2: Refuse self-fallback by channel ID or equivalent identity ----
@@ -425,61 +260,21 @@ class PlaybackUxPolicyTest {
 
         val attempted = PlaybackUxPolicy.routeSnapshots(listOf(route1, route2))
 
-        // Identical lineup + not applied -> no redundant retry
-        assertFalse(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1, route2)),
-            ),
+        fun retry(vararg routes: PlaybackRequest) = PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
+            appliedNewerPayload = false,
+            attemptedRoutes = attempted,
+            latestRoutes = PlaybackUxPolicy.routeSnapshots(routes.toList()),
         )
-        // Subset of already-failed routes -> no redundant retry
-        assertFalse(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1)),
-            ),
-        )
-        // Empty catalog -> never retry
-        assertFalse(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = true,
-                attemptedRoutes = attempted,
-                latestRoutes = emptyList(),
-            ),
-        )
-        // Heartbeat already added route3 (syncOnPlaybackFailed returned Skipped/304) -> retry once!
-        assertTrue(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1, route3)),
-            ),
-        )
-        // Heartbeat rotated signed token on route1 -> retry once!
-        assertTrue(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1Refreshed, route2)),
-            ),
-        )
-        // Updated headers or DRM key -> retry once!
-        assertTrue(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1NewHeader, route2)),
-            ),
-        )
-        assertTrue(
-            PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
-                appliedNewerPayload = false,
-                attemptedRoutes = attempted,
-                latestRoutes = PlaybackUxPolicy.routeSnapshots(listOf(route1NewDrm, route2)),
-            ),
-        )
+
+        assertFalse(retry(route1, route2))
+        assertFalse(retry(route1))
+        assertFalse(PlaybackUxPolicy.shouldRetryAfterFailureHubSync(
+            appliedNewerPayload = true, attemptedRoutes = attempted, latestRoutes = emptyList(),
+        ))
+        assertTrue(retry(route1, route3))
+        for (changed in listOf(route1Refreshed, route1NewHeader, route1NewDrm)) {
+            assertTrue(retry(changed, route2))
+        }
     }
 
     // ---- Finding 4: Bind manual source selection to stable route identity ----
@@ -529,100 +324,26 @@ class PlaybackUxPolicyTest {
     // ---- Finding 5: Background catalog updates must not hijack Settings when activeChannelId == null ----
 
     @Test fun backgroundCatalogUpdatesNeverKickUserOutOfSettingsAfterInitialRestore() {
-        // First emission with channels -> initial restore runs once
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.INITIAL_RESTORE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = false,
-                initialRestoreCompleted = false,
-                hasChannels = true,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = true,
-                screenIsChannels = false,
-            ),
+        fun update(
+            bootstrapped: Boolean = true,
+            restored: Boolean = false,
+            hasChannels: Boolean = true,
+            prepared: Boolean = true,
+            fullscreen: Boolean = true,
+            inChannels: Boolean = false,
+        ) = PlaybackUxPolicy.decideCatalogUpdateAction(
+            bootstrapped = bootstrapped, initialRestoreCompleted = restored,
+            hasChannels = hasChannels, importing = false, catalogPrepared = prepared,
+            hasDevPlaylistUrl = false, screenIsFullscreen = fullscreen, screenIsChannels = inChannels,
         )
-        // First install: user has activeChannelId == null and opened Settings -> Hub sync emits channels -> NONE!
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.NONE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = true,
-                hasChannels = true,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = false,
-                screenIsChannels = false,
-            ),
-        )
-        // First install delayed startup: emission 1 empty -> NONE; emission 2 on FULLSCREEN -> INITIAL_RESTORE
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.NONE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = false,
-                initialRestoreCompleted = false,
-                hasChannels = false,
-                importing = false,
-                catalogPrepared = false,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = true,
-                screenIsChannels = false,
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.INITIAL_RESTORE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = false,
-                hasChannels = true,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = true,
-                screenIsChannels = false,
-            ),
-        )
-        // If user already opened Settings before delayed startup finished -> do NOT hijack!
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.NONE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = false,
-                hasChannels = true,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = false,
-                screenIsChannels = false,
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.SHOW_EMPTY_BROWSE,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = false,
-                initialRestoreCompleted = false,
-                hasChannels = false,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = true,
-                screenIsChannels = false,
-            ),
-        )
-        assertEquals(
-            PlaybackUxPolicy.CatalogUpdateAction.UPDATE_CHANNELS,
-            PlaybackUxPolicy.decideCatalogUpdateAction(
-                bootstrapped = true,
-                initialRestoreCompleted = true,
-                hasChannels = true,
-                importing = false,
-                catalogPrepared = true,
-                hasDevPlaylistUrl = false,
-                screenIsFullscreen = false,
-                screenIsChannels = true,
-            ),
-        )
+
+        assertEquals(CatalogUpdateAction.INITIAL_RESTORE, update(bootstrapped = false))
+        assertEquals(CatalogUpdateAction.NONE, update(restored = true, fullscreen = false))
+        // An empty first emission can precede a delayed restore. Settings must stay open.
+        assertEquals(CatalogUpdateAction.NONE, update(bootstrapped = false, hasChannels = false, prepared = false))
+        assertEquals(CatalogUpdateAction.INITIAL_RESTORE, update())
+        assertEquals(CatalogUpdateAction.NONE, update(fullscreen = false))
+        assertEquals(CatalogUpdateAction.SHOW_EMPTY_BROWSE, update(bootstrapped = false, hasChannels = false))
+        assertEquals(CatalogUpdateAction.UPDATE_CHANNELS, update(restored = true, fullscreen = false, inChannels = true))
     }
 }

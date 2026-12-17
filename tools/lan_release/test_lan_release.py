@@ -60,14 +60,15 @@ class _Harness(unittest.TestCase):
             handle.write(payload)
         return path
 
-    def make_zip_apk(self, name: str, *abis: str) -> str:
-        """构造带 ``lib/<abi>/`` 的真实 zip，用于 ABI 核对路径。"""
-
-        path = os.path.join(self.dir, name)
+    def write_zip(self, path, entries):
         with zipfile.ZipFile(path, "w") as archive:
-            for abi in abis:
-                archive.writestr(f"lib/{abi}/libkantv.so", b"\x7fELF")
-            archive.writestr("classes.dex", b"dex")
+            for name, data in entries:
+                archive.writestr(name, data)
+
+    def make_zip_apk(self, name: str, *abis: str) -> str:
+        path = os.path.join(self.dir, name)
+        libs = [(f"lib/{abi}/libkantv.so", b"\x7fELF") for abi in abis]
+        self.write_zip(path, [*libs, ("classes.dex", b"dex")])
         return path
 
     def manifest_for(self, apk_path: str, **overrides):
@@ -115,46 +116,37 @@ class ManifestParsingTests(_Harness):
         self.assertEqual(list(parsed.keys()), list(lan_release.MANIFEST_FIELDS))
         self.assertEqual(parsed["versionCode"], 9)
 
-    def test_unknown_field_is_rejected(self):
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(self._valid_pairs() + [("extraField", "x")]))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_UNKNOWN_FIELD)
+    def test_invalid_fields(self):
+        invalid = lan_release.REASON_MANIFEST_INVALID
+        pairs = self._valid_pairs()
+        for case, fields, expected in (
+            ("unknown", pairs + [("extraField", "x")], lan_release.REASON_MANIFEST_UNKNOWN_FIELD),
+            ("duplicate", pairs + [("applicationId", "com.kantv.app")], invalid),
+            ("missing", [p for p in pairs if p[0] != "publishedAt"], invalid),
+        ):
+            with self.subTest(case=case):
+                self.assert_rejected(fields, expected)
 
-    def test_duplicate_field_is_rejected(self):
-        pairs = self._valid_pairs() + [("applicationId", "com.kantv.app")]
+    def assert_rejected(self, pairs, expected):
         with self.assertRaises(lan_release.ManifestError) as ctx:
             lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
+        self.assertEqual(ctx.exception.code, expected)
 
-    def test_missing_field_is_rejected(self):
-        pairs = [p for p in self._valid_pairs() if p[0] != "publishedAt"]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
-    def test_bad_published_at_format_is_rejected(self):
-        pairs = [("publishedAt", "2026-09-11 12:00:00") if k == "publishedAt" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
-    def test_impossible_published_at_is_rejected(self):
-        pairs = [("publishedAt", "2026-13-40T12:00:00Z") if k == "publishedAt" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
-    def test_apk_path_with_directory_is_rejected(self):
-        pairs = [("apkPath", "sub/dir.apk") if k == "apkPath" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_APK_PATH)
-
-    def test_apk_path_with_dotdot_is_rejected(self):
-        pairs = [("apkPath", "a..b.apk") if k == "apkPath" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_APK_PATH)
+    def test_invalid_values(self):
+        invalid = lan_release.REASON_MANIFEST_INVALID
+        for key, value, expected in (
+            ("publishedAt", "2026-09-11 12:00:00", invalid),
+            ("publishedAt", "2026-13-40T12:00:00Z", invalid),
+            ("apkPath", "sub/dir.apk", lan_release.REASON_APK_PATH),
+            ("apkPath", "a..b.apk", lan_release.REASON_APK_PATH),
+            ("sha256", "A" * 64, invalid),
+            ("versionCode", 99999999999999999999999999, invalid),
+            ("versionCode", 0, invalid),
+            ("versionCode", -5, invalid),
+        ):
+            with self.subTest(key=key, value=value):
+                pairs = [(k, value if k == key else v) for k, v in self._valid_pairs()]
+                self.assert_rejected(pairs, expected)
 
     def test_non_scalar_value_is_rejected(self):
         with self.assertRaises(lan_release.ManifestError) as ctx:
@@ -165,22 +157,6 @@ class ManifestParsingTests(_Harness):
             )
         self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
 
-    def test_sha256_with_uppercase_is_rejected(self):
-        pairs = [("sha256", "A" * 64) if k == "sha256" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
-    def test_version_code_above_long_max_is_rejected(self):
-        # 客户端用 Kotlin toLong() 会拒绝超范围值；工具必须同样 fail-closed。
-        pairs = [
-            ("versionCode", 99999999999999999999999999) if k == "versionCode" else (k, v)
-            for k, v in self._valid_pairs()
-        ]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
     def test_version_code_at_long_max_is_accepted(self):
         pairs = [
             ("versionCode", lan_release.MAX_VERSION_CODE) if k == "versionCode" else (k, v)
@@ -188,18 +164,6 @@ class ManifestParsingTests(_Harness):
         ]
         parsed = lan_release.parse_manifest_text(_render_pairs(pairs))
         self.assertEqual(parsed["versionCode"], lan_release.MAX_VERSION_CODE)
-
-    def test_version_code_zero_is_rejected(self):
-        pairs = [("versionCode", 0) if k == "versionCode" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
-
-    def test_version_code_negative_is_rejected(self):
-        pairs = [("versionCode", -5) if k == "versionCode" else (k, v) for k, v in self._valid_pairs()]
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            lan_release.parse_manifest_text(_render_pairs(pairs))
-        self.assertEqual(ctx.exception.code, lan_release.REASON_MANIFEST_INVALID)
 
 
 # ---------------------------------------------------------------------------
@@ -246,50 +210,21 @@ class VerifyRejectionTests(_Harness):
     def _verify(self, **kwargs):
         return lan_release.run_verify(self.dir, **kwargs)
 
-    def test_sha256_one_char_wrong_is_hash(self):
+    def test_manifest_and_identity_rejections(self):
         apk = self.make_fake_apk()
-        manifest = self.manifest_for(apk, sha256="f" + lan_release.sha256_file(apk)[1:])
-        self.write_manifest(manifest)
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify()
-        self.assertEqual(ctx.exception.code, lan_release.REASON_HASH)
-
-    def test_size_off_by_one_is_size(self):
-        apk = self.make_fake_apk()
-        manifest = self.manifest_for(apk, size=os.path.getsize(apk) + 1)
-        self.write_manifest(manifest)
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify()
-        self.assertEqual(ctx.exception.code, lan_release.REASON_SIZE)
-
-    def test_missing_apk_is_apk_missing(self):
-        self.make_fake_apk()
-        manifest = self.manifest_for(os.path.join(self.dir, "kantv-release.apk"), apkPath="missing.apk")
-        self.write_manifest(manifest)
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify()
-        self.assertEqual(ctx.exception.code, lan_release.REASON_APK_MISSING)
-
-    def test_version_not_newer_rejected(self):
-        apk = self.make_fake_apk()
-        self.write_manifest(self.manifest_for(apk, versionCode=9))
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify(installed_version_code=9)
-        self.assertEqual(ctx.exception.code, lan_release.REASON_NOT_NEWER)
-
-    def test_application_id_mismatch_rejected(self):
-        apk = self.make_fake_apk()
-        self.write_manifest(self.manifest_for(apk))
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify(expect_application_id="com.kantv.app.acceptance")
-        self.assertEqual(ctx.exception.code, lan_release.REASON_IDENTITY_MISMATCH)
-
-    def test_signature_cert_mismatch_rejected(self):
-        apk = self.make_fake_apk()
-        self.write_manifest(self.manifest_for(apk))
-        with self.assertRaises(lan_release.ManifestError) as ctx:
-            self._verify(expect_signing_cert_sha256=_FAKE_CERT_ALT)
-        self.assertEqual(ctx.exception.code, lan_release.REASON_CERT)
+        for reason, overrides, options in (
+            (lan_release.REASON_HASH, dict(sha256="f" + lan_release.sha256_file(apk)[1:]), {}),
+            (lan_release.REASON_SIZE, dict(size=os.path.getsize(apk) + 1), {}),
+            (lan_release.REASON_APK_MISSING, dict(apkPath="missing.apk"), {}),
+            (lan_release.REASON_NOT_NEWER, dict(versionCode=9), dict(installed_version_code=9)),
+            (lan_release.REASON_IDENTITY_MISMATCH, {}, dict(expect_application_id="com.kantv.app.acceptance")),
+            (lan_release.REASON_CERT, {}, dict(expect_signing_cert_sha256=_FAKE_CERT_ALT)),
+        ):
+            with self.subTest(reason=reason):
+                self.write_manifest(self.manifest_for(apk, **overrides))
+                with self.assertRaises(lan_release.ManifestError) as ctx:
+                    self._verify(**options)
+                self.assertEqual(ctx.exception.code, reason)
 
     def test_apk_too_large_rejected(self):
         apk = self.make_fake_apk()

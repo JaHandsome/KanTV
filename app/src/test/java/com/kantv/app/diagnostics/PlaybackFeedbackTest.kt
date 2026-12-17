@@ -29,6 +29,13 @@ import org.junit.Test
  * 契约 §4 的回流：序列化正确性、节流、以及**脱敏**（上报体不含原始 URL）。
  */
 class PlaybackFeedbackTest {
+    private val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
+
+    private fun playing(firstFrameMs: Long = 1_000L) = PlaybackFeedbackCollector(nowMs = { 0L }).apply {
+        begin(session(), nowMs = 0L)
+        onFirstFrame(nowMs = firstFrameMs)
+    }
+
     private val identity = HubClientIdentity(client = "kantv", app = "0.1.8", device = "tcl-q10m-pro")
     private val urlKey = "0123456789abcdef0123456789abcdef01234567"
 
@@ -240,9 +247,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `stalls without failure are reported as partial`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         collector.onStallStarted(nowMs = 10_000L)
         collector.onStallEnded(nowMs = 13_000L)
         val result = requireNotNull(collector.finish(nowMs = 60_000L))
@@ -256,9 +261,7 @@ class PlaybackFeedbackTest {
     // 因此既没有恢复动作（stalls=0），单段也够不到 6 秒冻结阈值。
 
     @Test fun `repeated short rebuffers are never reported as ok`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 2_000L)
+        val collector = playing(firstFrameMs = 2_000L)
         var t = 2_000L
         while (t < 600_000L) {            // 10 分钟：约 35 次 2 秒级缓冲
             collector.onRebufferCounted(2_000L)
@@ -271,9 +274,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `rebuffer count alone can make the outcome partial`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         repeat(PlaybackFeedbackCollector.REBUFFER_COUNT_LIMIT - 1) { collector.onRebufferCounted(1_000L) }
         assertEquals(
             "第 5 次之前不该改判",
@@ -289,9 +290,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `rebuffer duration alone can make the outcome partial`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         // 次数没到门槛，累计时长到了：4 × 6 秒 = 24 秒 ≥ 20 秒
         repeat(4) { collector.onRebufferCounted(6_000L) }
         val result = requireNotNull(collector.finish(nowMs = 300_000L))
@@ -299,18 +298,14 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `a few isolated rebuffers stay ok`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         repeat(3) { collector.onRebufferCounted(2_000L) }     // 3 次、共 6 秒
         val result = requireNotNull(collector.finish(nowMs = 1_800_000L))
         assertEquals(FeedbackOutcome.OK, result.outcome)
     }
 
     @Test fun `repeated rebuffers add no new wire fields and leave the stall counters alone`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         repeat(9) { collector.onRebufferCounted(2_000L) }
         val result = requireNotNull(collector.finish(nowMs = 200_000L))
         assertEquals(FeedbackOutcome.PARTIAL, result.outcome)
@@ -327,9 +322,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `a failure outranks a rebuffering session`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         repeat(8) { collector.onRebufferCounted(2_000L) }
         collector.onFailure(FeedbackFailReason.NETWORK, nowMs = 100_000L)
         val result = requireNotNull(collector.finish(nowMs = 100_000L))
@@ -338,9 +331,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `rebuffer counters belong to one attachment only`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 0L)
+        val collector = playing(firstFrameMs = 0L)
         repeat(5) { collector.onRebufferCounted(4_000L) }      // 5 次、共 20 秒 → 两条门槛都到
         assertEquals(FeedbackOutcome.PARTIAL, requireNotNull(collector.finish(nowMs = 60_000L)).outcome)
 
@@ -376,9 +367,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `finish is idempotent`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 500L)
+        val collector = playing(firstFrameMs = 500L)
         assertEquals(1, listOfNotNull(collector.finish(nowMs = 1_000L)).size)
         assertNull(collector.finish(nowMs = 2_000L))
     }
@@ -392,16 +381,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `payload matches the contract field names`() {
-        val body = FeedbackPayloadEncoder.encode(
-            session = "11111111-2222-3333-4444-555555555555",
-            client = identity.client,
-            app = identity.app,
-            deviceModel = identity.device,
-            androidApi = 30,
-            abi = "arm64-v8a",
-            reportedAt = "2026-09-11T19:05:00+08:00",
-            results = listOf(result()),
-        )
+        val body = encodeResult(session = "11111111-2222-3333-4444-555555555555", reportedAt = "2026-09-11T19:05:00+08:00")
         listOf(
             "\"hub_schema\":${FeedbackPayloadEncoder.HUB_SCHEMA}", "\"client\":\"kantv\"", "\"app\":\"0.1.8\"",
             "\"model\":\"tcl-q10m-pro\"", "\"android_api\":30", "\"abi\":\"arm64-v8a\"",
@@ -415,40 +395,18 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `payload never contains a raw url, headers or credentials`() {
-        val body = FeedbackPayloadEncoder.encode(
-            session = "s",
-            client = identity.client,
-            app = identity.app,
-            deviceModel = identity.device,
-            androidApi = 30,
-            abi = "arm64-v8a",
-            reportedAt = "2026-09-11T19:05:00+08:00",
-            results = listOf(result()),
-        )
-        assertFalse(body.contains("http://"))
-        assertFalse(body.contains("https://"))
-        assertFalse(body.contains(".m3u8"))
-        assertFalse(body.contains(".mpd"))
-        assertFalse(body.contains("token"))
-        assertFalse(body.contains("Authorization"))
-        assertFalse(body.contains("Bearer"))
-        assertFalse(body.contains("Referer"))
-        assertFalse(body.contains("User-Agent"))
+        val body = encodeResult(reportedAt = "2026-09-11T19:05:00+08:00")
+        for (forbidden in listOf(
+            "http://", "https://", ".m3u8", ".mpd", "token", "Authorization", "Bearer", "Referer", "User-Agent",
+        )) {
+            assertFalse(forbidden, body.contains(forbidden))
+        }
         // url_key 是唯一与线路有关的字段，且必须是 40 位小写十六进制哈希
         assertTrue(body.contains(urlKey))
     }
 
     @Test fun `fail reason uses the contract vocabulary`() {
-        val body = FeedbackPayloadEncoder.encode(
-            session = "s",
-            client = identity.client,
-            app = identity.app,
-            deviceModel = identity.device,
-            androidApi = 30,
-            abi = "arm64-v8a",
-            reportedAt = "now",
-            results = listOf(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.HTTP_403)),
-        )
+        val body = encodeResult(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.HTTP_403))
         assertTrue(body.contains("\"outcome\":\"fail\""))
         assertTrue(body.contains("\"fail_reason\":\"http_403\""))
     }
@@ -484,7 +442,6 @@ class PlaybackFeedbackTest {
     // ---------- 队列与上报 ----------
 
     @Test fun `queue round trips and flags failures`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result())
         queue.enqueue(result().copy(outcome = FeedbackOutcome.FAIL, failReason = FeedbackFailReason.NETWORK))
         assertEquals(2, queue.size())
@@ -504,7 +461,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `invalid token skips the upload and keeps the queue`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result())
         val transport = RecordingTransport(202)
         val outcome = uploader(transport, token = "short").flush(queue, force = true)
@@ -514,7 +470,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `accepted response drains the batch`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result())
         queue.enqueue(result())
         val transport = RecordingTransport(202)
@@ -524,7 +479,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `rejected response keeps the batch for retry`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result())
         val transport = RecordingTransport(500)
         val outcome = uploader(transport, token = VALID_TOKEN).flush(queue, force = true)
@@ -533,7 +487,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `throttled upload does not touch the network`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result())
         val transport = RecordingTransport(202)
         val outcome = uploader(transport, token = VALID_TOKEN, lastFlushAtMs = { 1_000L })
@@ -544,7 +497,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `batch never exceeds the configured maximum`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         repeat(FeedbackThrottlePolicy.BATCH_MAX_RESULTS + 3) { queue.enqueue(result()) }
         val transport = RecordingTransport(202)
         val outcome = uploader(transport, token = VALID_TOKEN).flush(queue, force = true)
@@ -575,21 +527,11 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `notices are omitted when there are none so v1 servers stay compatible`() {
-        val body = FeedbackPayloadEncoder.encode(
-            session = "s",
-            client = identity.client,
-            app = identity.app,
-            deviceModel = identity.device,
-            androidApi = 30,
-            abi = "arm64-v8a",
-            reportedAt = "now",
-            results = listOf(result()),
-        )
+        val body = encodeResult()
         assertFalse(body.contains("notices"))
     }
 
     @Test fun `a notice alone is uploaded even without any result`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         val notices = FeedbackNoticeQueue(InMemoryFeedbackNoticePersistence())
         notices.enqueue(
             com.kantv.app.catalog.HubNotice(com.kantv.app.catalog.HubNotice.CODE_SCHEMA_UNSUPPORTED, "1 vs 2"),
@@ -602,7 +544,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `notices flush immediately without waiting for the batch interval`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         val notices = FeedbackNoticeQueue(InMemoryFeedbackNoticePersistence())
         notices.enqueue(com.kantv.app.catalog.HubNotice(com.kantv.app.catalog.HubNotice.CODE_OTHER, "x"))
         val transport = RecordingTransport(202)
@@ -776,9 +717,7 @@ class PlaybackFeedbackTest {
     // ---------- 冻结口径（契约两端冻结：阈值 6 秒；段长按"画面恢复推进"计） ----------
 
     @Test fun `steady picture reports no freeze`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 0L)
+        val collector = playing(firstFrameMs = 0L)
         for (t in 0L..30_000L step 1_000L) collector.onPictureProgress(nowMs = t)
         val result = requireNotNull(collector.finish(nowMs = 30_000L))
         assertEquals(0L, result.freezeSeconds)
@@ -791,9 +730,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `gap below the threshold is discarded entirely`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 0L)
+        val collector = playing(firstFrameMs = 0L)
         collector.onPictureProgress(nowMs = 1_000L)
         collector.onPictureProgress(nowMs = 5_500L)   // 4.5 秒 < 6 秒阈值 → 整段丢弃
         val result = requireNotNull(collector.finish(nowMs = 6_000L))
@@ -802,9 +739,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `freeze segment is measured until the picture actually resumes`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         collector.onPictureProgress(nowMs = 1_000L)
         // 约 13 分钟没有任何画面推进（期间恢复动作会不断触发，但都不结束这一段）。
         collector.onPictureProgress(nowMs = 793_000L)
@@ -816,9 +751,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `freeze that never resumes counts up to the end of the attachment`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 10_000L)
+        val collector = playing(firstFrameMs = 10_000L)
         collector.onPictureProgress(nowMs = 10_000L)
         val result = requireNotNull(collector.finish(nowMs = 70_000L))
         assertEquals(60L, result.freezeSeconds)
@@ -841,9 +774,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `time while nobody is watching is never counted as freeze`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         collector.onPictureProgress(nowMs = 1_000L)
         collector.onWatchingStopped(nowMs = 3_000L)    // 熄屏/切后台
         collector.onWatchingStarted(nowMs = 60_000L)   // 回来继续看
@@ -931,9 +862,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `each attachment carries its own freeze totals`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         collector.onPictureProgress(nowMs = 1_000L)
         val first = requireNotNull(collector.finish(nowMs = 31_000L))
         collector.begin(session().copy(urlKey = "aa" + urlKey.drop(2)), nowMs = 31_000L)
@@ -947,9 +876,7 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `freeze invariants hold on a mixed session`() {
-        val collector = PlaybackFeedbackCollector(nowMs = { 0L })
-        collector.begin(session(), nowMs = 0L)
-        collector.onFirstFrame(nowMs = 1_000L)
+        val collector = playing()
         collector.onPictureProgress(nowMs = 1_000L)
         collector.onPictureProgress(nowMs = 2_000L)
         collector.onPictureProgress(nowMs = 60_000L)     // 58 秒冻结（达到 45 秒档）
@@ -1008,7 +935,6 @@ class PlaybackFeedbackTest {
     }
 
     @Test fun `uploaded outcome carries the server freeze counters`() {
-        val queue = PlaybackFeedbackQueue(InMemoryFeedbackQueuePersistence())
         queue.enqueue(result().copy(freezeMeasured = true))
         val transport = RecordingTransport(
             code = 202,
@@ -1065,6 +991,15 @@ class PlaybackFeedbackTest {
             return FeedbackHttpResponse(code, responseBody)
         }
     }
+
+    private fun encodeResult(
+        item: PlaybackFeedbackResult = result(),
+        session: String = "s",
+        reportedAt: String = "now",
+    ) = FeedbackPayloadEncoder.encode(
+        session = session, client = identity.client, app = identity.app, deviceModel = identity.device,
+        androidApi = 30, abi = "arm64-v8a", reportedAt = reportedAt, results = listOf(item),
+    )
 
     private fun session() = FeedbackSessionKey(
         channelId = "無線新聞台",

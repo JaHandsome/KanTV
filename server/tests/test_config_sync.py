@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -14,14 +15,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app import main
-from app import urlkey  # noqa: E402
-from app.config import Config, _DOMAINS
-from app.db import Database, utcnow
+import app.logutil as logutil
+from app import __version__, main, urlkey
+from app.config import Config, DEFAULT_RULES, DEFAULT_SETTINGS, _DOMAINS, _deep_merge, _load_json
+from app.db import utcnow
 from app.hub import Hub
 from app.parser import ChannelParser
 from app.scheduler import Scheduler, TASK_ORDER
 from app.status import StatusProvider
+from offline_fixtures import make_root, migrated_db
 
 
 class TestConfigSync(unittest.TestCase):
@@ -59,8 +61,7 @@ class TestConfigSync(unittest.TestCase):
 
     def assemble(self):
         cfg = Config(self.root)
-        db = Database(cfg.db_path)
-        db.migrate(cfg.settings)
+        db = migrated_db(cfg.db_path, cfg.settings)
         self.addCleanup(db.close)
         return cfg, Hub(cfg, db), StatusProvider(cfg, db)
 
@@ -341,6 +342,180 @@ class TestConfigSync(unittest.TestCase):
         self.assertEqual(counts['unknown_channel'], 0)
         self.assertEqual([row['channel_id'] for row in hub.db.query(
             'SELECT channel_id FROM playback_reports ORDER BY id')], ['测试一台', '测试一台'])
+
+
+class TestLogRotationExpansion(unittest.TestCase):
+    """P1-A：轮转扩容到 20MB x 5 = 100MB（P0-6 上限内翻倍）。"""
+
+    def test_rotation_capacity(self):
+        self.assertEqual(logutil._MAX_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(logutil._BACKUP_COUNT, 5)
+        # 当前文件 + 5 个轮转副本 = 96MB 物理上限，守住 P0-6 的 100MB 红线
+        self.assertLessEqual(logutil._MAX_BYTES * (logutil._BACKUP_COUNT + 1),
+                             100 * 1024 * 1024)
+        self.assertGreater(logutil._MAX_BYTES, 10 * 1024 * 1024)   # 确认相对 P0 已扩容
+
+    def test_version_bumped(self):
+        # P2 供给扩容升 1.2.0; P3 挖矿形态扩展(主页/镜像/限额)升 1.3.0
+        self.assertGreaterEqual([int(x) for x in __version__.split('.')],
+                                [1, 2, 0])
+
+
+class TestConfigFaultTolerance(unittest.TestCase):
+    def setUp(self):
+        self.tmp = make_root()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _write(self, name, content):
+        with open(os.path.join(self.tmp, 'config', name), 'w', encoding='utf-8') as f:
+            f.write(content)
+
+    def test_reload_keeps_old_on_corrupt(self):
+        cfg = Config(self.tmp)
+        self._write('settings.json', json.dumps({'http': {'port': 9999}}, ensure_ascii=False))
+        cfg.reload()
+        self.assertEqual(cfg.settings['http']['port'], 9999)   # 合法变更生效
+        self._write('settings.json', '{ broken json !!')
+        cfg.reload()                                            # 损坏 -> 保留旧值
+        self.assertEqual(cfg.settings['http']['port'], 9999)
+        self.assertNotEqual(cfg.settings['http']['port'], 8420)  # 未漂移到默认值
+
+    def test_reload_wrong_schedule_keeps_live_settings(self):
+        """合法 JSON 的错误对象类型也不得替换正在使用的配置。"""
+        cfg = Config(self.tmp)
+        previous = cfg.settings
+        self._write('settings.json', json.dumps({'schedule': ['oops']}))   # 合法 JSON、非法类型
+        cfg.reload()
+        self.assertIs(cfg.settings, previous)
+        # 调度器对坏类型仍安全（P0 僵尸模式防御未被 B 项削弱）
+        from app.scheduler import Scheduler
+        s = Scheduler(self.tmp)
+        try:
+            self.assertEqual(s._period('probe'), 30 * 60.0)
+        finally:
+            s.db.close()
+
+    def test_reload_updates_when_valid(self):
+        cfg = Config(self.tmp)
+        self._write('settings.json', json.dumps({'http': {'port': 9001}}))
+        cfg.reload()
+        self.assertEqual(cfg.settings['http']['port'], 9001)
+
+    def test_partial_reload_keeps_broken_domain_only(self):
+        cfg = Config(self.tmp)
+        channels_path = os.path.join(self.tmp, 'config', 'channels.json')
+        with open(channels_path, 'r', encoding='utf-8') as f:
+            ch = json.load(f)
+        ch['channels'] = ['CCTV1', 'CCTV2']
+        with open(channels_path, 'w', encoding='utf-8') as f:
+            json.dump(ch, f, ensure_ascii=False)
+        self._write('settings.json', '{ broken !!')
+        cfg.reload()
+        # settings 损坏保留旧值，channels 正常更新（各域独立容错）
+        self.assertEqual(cfg.settings['http']['port'], 8420)    # 端口未漂移
+        self.assertEqual(cfg.channels['channels'], ['CCTV1', 'CCTV2'])
+
+    def test_first_load_corrupt_uses_defaults(self):
+        self._write('settings.json', '{ broken !!')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.settings['http']['port'], 8420)   # 默认值兜底
+        self.assertEqual(cfg.settings['http']['host'], '0.0.0.0')
+
+    def test_corrupted_settings_json_falls_back_to_defaults(self):
+        """settings.json 写坏（截断 JSON）-> 全部默认值，进程不崩。"""
+        self._write('settings.json', '{"http": {"port": 9999, "host"')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.settings['http']['port'], DEFAULT_SETTINGS['http']['port'])
+        self.assertEqual(cfg.settings['limits']['net_concurrency'], 16)
+        self.assertEqual(cfg.settings['schedule']['probe_minutes'], 30)
+
+    def test_required_maps_are_validated_before_publication(self):
+        for domain, text in (('settings', '{"limits":null}'), ('settings', '{"health":true}'),
+                             ('settings', '{"paths":[]}'), ('settings', '{"hub":"bad"}'),
+                             ('channels', '{"aliases":[]}'), ('channels', '{"epg_names":false}'),
+                             ('channels', '{"t2s_map":{"臺灣":"台"}}'),
+                             ('channels', '{"t2s_map":{"臺":"台湾"}}'),
+                             ('channels', '{"t2s_map":{"臺":null}}')):
+            with self.subTest(text=text):
+                cfg = Config(self.tmp)
+                previous = getattr(cfg, domain)
+                self._write(domain+'.json', text)
+                cfg.reload()
+                self.assertIs(getattr(cfg, domain), previous)
+                with self.assertRaises(ValueError):
+                    Config(self.tmp)
+                self._write(domain+'.json', '{}')
+
+    def test_root_not_object_falls_back(self):
+        """根节点是数组 -> 默认值（含 P0 新增 unsupported_schemes 默认段）。"""
+        self._write('rules.json', '["a", "b"]')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.rules, DEFAULT_RULES)
+
+    def test_missing_file_falls_back(self):
+        """文件被误删 -> 默认值。"""
+        os.remove(os.path.join(self.tmp, 'config', 'channels.json'))
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.channels['channels'], [])
+        self.assertIn('epg_template', cfg.channels)   # 默认模板仍在
+
+    def test_partial_fields_deep_merged(self):
+        """只写 2 个字段 -> 其余补默认；已写的值保留。"""
+        self._write('settings.json', '{"http": {"port": 9999}, "limits": {"timeout_s": 3}}')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.settings['http']['port'], 9999)          # 覆盖生效
+        self.assertEqual(cfg.settings['http']['host'], '0.0.0.0')     # 同级补齐
+        self.assertEqual(cfg.settings['limits']['timeout_s'], 3)
+        self.assertEqual(cfg.settings['limits']['net_concurrency'], 16)  # 同组其余补齐
+        self.assertEqual(cfg.settings['schedule']['probe_minutes'], 30)  # 其他组不受影响
+
+    def test_legacy_ratio_inherits_on_load_and_reload_unless_quality_is_explicit(self):
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.75}}')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .75)
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.8},'
+                    '"quality":{"max_deliverable_ratio":0.9}}')
+        cfg.reload()
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .9)
+        self.assertEqual(cfg.settings['health']['throughput_realtime_ratio'], .8)
+        self._write('settings.json', '{"health":{"throughput_realtime_ratio":0.85},"quality":{}}')
+        cfg.reload()
+        self.assertEqual(cfg.settings['quality']['max_deliverable_ratio'], .85)
+        self.assertEqual(cfg.settings['quality']['min_deliverable_height'], 1080)
+        self.assertEqual(DEFAULT_SETTINGS['quality']['max_deliverable_ratio'], .95)
+
+    def test_unicode_bom_or_garbage_falls_back(self):
+        """编码异常（二进制垃圾）-> 默认值不崩。"""
+        with open(os.path.join(self.tmp, 'config', 'repos.json'), 'wb') as f:
+            f.write(b'\xff\xfe\x00binary garbage')
+        cfg = Config(self.tmp)
+        self.assertEqual(cfg.repos['repos'], [])
+
+    def test_reload_replaces_domain_and_keeps_previous_reference(self):
+        """热加载完整替换域；并发读者手中的上一版本不会被清空或改变。"""
+        cfg = Config(self.tmp)
+        ref = cfg.settings
+        previous_port = ref['http']['port']
+        self._write('settings.json', '{"http": {"port": 7777}}')
+        cfg.reload()
+        self.assertIsNot(cfg.settings, ref)
+        self.assertEqual(ref['http']['port'], previous_port)
+        self.assertEqual(cfg.settings['http']['port'], 7777)
+
+    def test_path_resolution(self):
+        cfg = Config(self.tmp)
+        self.assertTrue(os.path.isabs(cfg.db_path))
+        self.assertEqual(cfg.db_path, os.path.join(self.tmp, 'data', 'iptv.db'))
+
+    def test_deep_merge_nested_dict(self):
+        base = {'a': {'x': 1, 'y': 2}, 'b': 1}
+        out = _deep_merge(base, {'a': {'y': 9}, 'c': 3})
+        self.assertEqual(out, {'a': {'x': 1, 'y': 9}, 'b': 1, 'c': 3})
+        self.assertEqual(base['a']['y'], 2)   # 不污染入参
+
+    def test_load_json_missing_returns_default(self):
+        d = _load_json(os.path.join(self.tmp, 'nope.json'), {'k': 1})
+        self.assertEqual(d, {'k': 1})
 
 
 if __name__ == '__main__':

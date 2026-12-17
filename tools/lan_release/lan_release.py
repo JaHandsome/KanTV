@@ -87,6 +87,7 @@ MANIFEST_FIELDS: Tuple[str, ...] = (
     "signingCertSha256",
     "publishedAt",
 )
+IDENTITY_FIELDS = ("applicationId", "versionCode", "versionName", "signingCertSha256")
 MANIFEST_FIELD_SET = frozenset(MANIFEST_FIELDS)
 
 #: 正式发布的单 ABI 词汇与通道清单文件名。legacy 通道沿用 ``latest.json``。
@@ -562,7 +563,7 @@ def _fsync_directory(directory: str) -> None:
         os.close(descriptor)
 
 
-def atomic_write_text(path: str, text: str) -> None:
+def atomic_write_text(path: str, text: str, mode: int = 0o644) -> None:
     """同目录写临时文件后 ``os.replace``，读者要么看到旧内容要么看到完整新内容。"""
 
     directory = os.path.dirname(path) or "."
@@ -571,7 +572,7 @@ def atomic_write_text(path: str, text: str) -> None:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
-            os.fchmod(handle.fileno(), 0o644)
+            os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         _fsync_directory(directory)
@@ -619,6 +620,11 @@ def atomic_copy_file(source: str, destination: str, *, replace: bool = False) ->
 # ---------------------------------------------------------------------------
 
 
+def _validate_abi(abi: Optional[str]) -> None:
+    if abi is not None and abi not in SUPPORTED_ABIS:
+        raise ManifestError(REASON_ABI, f"不支持的 --abi={abi}；可选 {list(SUPPORTED_ABIS)}")
+
+
 def run_verify(
     release_dir: str,
     expect_application_id: Optional[str] = None,
@@ -638,8 +644,7 @@ def run_verify(
     文件级 size / hash / 证书 / ABI / 包内身份校验。
     """
 
-    if abi is not None and abi not in SUPPORTED_ABIS:
-        raise ManifestError(REASON_ABI, f"不支持的 --abi={abi}；可选 {list(SUPPORTED_ABIS)}")
+    _validate_abi(abi)
 
     manifest_path = os.path.join(release_dir, manifest_name_for_abi(abi or LEGACY_ABI))
     if not os.path.isfile(manifest_path):
@@ -733,7 +738,7 @@ def run_verify_dual(
         )
     arm64 = manifests[LEGACY_ABI]
     v7a = manifests["armeabi-v7a"]
-    for field in ("applicationId", "versionCode", "versionName", "signingCertSha256"):
+    for field in IDENTITY_FIELDS:
         if arm64[field] != v7a[field]:
             raise ManifestError(
                 REASON_IDENTITY_MISMATCH,
@@ -761,6 +766,38 @@ def _versioned_apk_name(application_id: str, version_code: int, abi: str) -> str
 
 def _default_published_at() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime(_PUBLISHED_AT_STRPTIME)
+
+
+def _pack_manifest(apk, name, size, application_id, version_code, version_name, published_at, cert=None):
+    return validate_manifest_values({
+        "applicationId": application_id,
+        "versionCode": version_code,
+        "versionName": version_name,
+        "apkPath": name,
+        "size": size,
+        "sha256": sha256_file(apk),
+        "signingCertSha256": extract_signing_cert_sha256(apk) if cert is None else cert,
+        "publishedAt": published_at,
+    })
+
+
+def _prepare_release_dir(release_dir, manifest):
+    os.makedirs(release_dir, exist_ok=True)
+    existing = _highest_existing_version_code(release_dir)
+    if existing is not None and existing >= int(manifest["versionCode"]):
+        raise ManifestError(
+            REASON_NOT_NEWER,
+            f"发布目录已有 versionCode={existing}，不小于新清单的 {manifest['versionCode']}；拒绝覆盖",
+        )
+
+
+def _publish_apk(apk, release_dir, name):
+    destination = os.path.join(release_dir, name)
+    if os.path.realpath(apk) != os.path.realpath(destination):
+        atomic_copy_file(apk, destination)
+    else:
+        make_apk_readable(destination)
+    return destination
 
 
 def run_pack(
@@ -838,8 +875,7 @@ def run_pack(
             "无法从 APK 读取 versionName（缺少 aapt2），请显式传入 --version-name",
         )
 
-    if abi is not None and abi not in SUPPORTED_ABIS:
-        raise ManifestError(REASON_ABI, f"不支持的 --abi={abi}；可选 {list(SUPPORTED_ABIS)}")
+    _validate_abi(abi)
     channel_abi = abi or LEGACY_ABI
     _check_apk_abi(apk, channel_abi, strict=abi is not None)
 
@@ -852,36 +888,13 @@ def run_pack(
     else:
         resolved_apk_name = _default_apk_name(resolved_application_id)
 
-    manifest_fields: Dict[str, object] = {
-        "applicationId": resolved_application_id,
-        "versionCode": resolved_version_code,
-        "versionName": resolved_version_name,
-        "apkPath": resolved_apk_name,
-        "size": file_size,
-        "sha256": sha256_file(apk),
-        "signingCertSha256": extract_signing_cert_sha256(apk),
-        "publishedAt": resolved_published_at,
-    }
-
-    # 先自检，确保我们写出的清单一定能被客户端解析（否则等于制造故障）。
-    manifest = validate_manifest_values({name: manifest_fields[name] for name in MANIFEST_FIELDS})
-
-    os.makedirs(release_dir, exist_ok=True)
-
-    # 防降级：任一已知通道的现有清单都不允许被同版或降级覆盖。
-    existing_version_code = _highest_existing_version_code(release_dir)
-    if existing_version_code is not None and existing_version_code >= int(manifest["versionCode"]):
-        raise ManifestError(
-            REASON_NOT_NEWER,
-            f"发布目录已有 versionCode={existing_version_code}，不小于新清单的 {manifest['versionCode']}；拒绝覆盖",
-        )
-
+    manifest = _pack_manifest(
+        apk, resolved_apk_name, file_size, resolved_application_id, resolved_version_code,
+        resolved_version_name, resolved_published_at,
+    )
+    _prepare_release_dir(release_dir, manifest)
     manifest_path = os.path.join(release_dir, manifest_name_for_abi(channel_abi))
-    destination_apk = os.path.join(release_dir, str(manifest["apkPath"]))
-    if os.path.realpath(apk) != os.path.realpath(destination_apk):
-        atomic_copy_file(apk, destination_apk)
-    else:
-        make_apk_readable(destination_apk)
+    destination_apk = _publish_apk(apk, release_dir, str(manifest["apkPath"]))
     atomic_write_text(manifest_path, render_manifest_json(manifest))
 
     _print_pack_ok(manifest, release_dir, destination_apk, channel_abi)
@@ -988,37 +1001,17 @@ def run_pack_dual(
         for abi in SUPPORTED_ABIS
     }
 
-    manifests: Dict[str, Dict[str, object]] = {}
-    for abi in SUPPORTED_ABIS:
-        fields: Dict[str, object] = {
-            "applicationId": resolved_application_id,
-            "versionCode": resolved_version_code,
-            "versionName": resolved_version_name,
-            "apkPath": names[abi],
-            "size": sizes[abi],
-            "sha256": sha256_file(inputs[abi]),
-            "signingCertSha256": resolved_cert,
-            "publishedAt": resolved_published_at,
-        }
-        manifests[abi] = validate_manifest_values({name: fields[name] for name in MANIFEST_FIELDS})
-
-    os.makedirs(release_dir, exist_ok=True)
-    existing_version_code = _highest_existing_version_code(release_dir)
-    if existing_version_code is not None and existing_version_code >= int(manifests[LEGACY_ABI]["versionCode"]):
-        raise ManifestError(
-            REASON_NOT_NEWER,
-            f"发布目录已有 versionCode={existing_version_code}，不小于新清单的 {manifests[LEGACY_ABI]['versionCode']}；拒绝覆盖",
+    manifests = {
+        abi: _pack_manifest(
+            inputs[abi], names[abi], sizes[abi], resolved_application_id, resolved_version_code,
+            resolved_version_name, resolved_published_at, resolved_cert,
         )
+        for abi in SUPPORTED_ABIS
+    }
+    _prepare_release_dir(release_dir, manifests[LEGACY_ABI])
 
-    # 1) 先把不可变的 APK 全部落盘；2) 再切清单，legacy latest.json 最后切。
-    destinations: Dict[str, str] = {}
-    for abi in SUPPORTED_ABIS:
-        destination = os.path.join(release_dir, names[abi])
-        if os.path.realpath(inputs[abi]) != os.path.realpath(destination):
-            atomic_copy_file(inputs[abi], destination)
-        else:
-            make_apk_readable(destination)
-        destinations[abi] = destination
+    # 不可变 APK 全部落盘后，最后切 legacy 清单。
+    destinations = {abi: _publish_apk(inputs[abi], release_dir, names[abi]) for abi in SUPPORTED_ABIS}
     for abi in reversed(SUPPORTED_ABIS):  # armeabi-v7a 先、arm64-v8a(legacy latest.json) 最后
         atomic_write_text(
             os.path.join(release_dir, manifest_name_for_abi(abi)),

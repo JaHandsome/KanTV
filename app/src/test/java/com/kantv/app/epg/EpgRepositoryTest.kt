@@ -15,6 +15,9 @@ import org.junit.rules.TemporaryFolder
 import java.util.Properties
 
 class EpgRepositoryTest {
+    private val unmatched = EpgChannelRef("c-missing", "冷门频道", "冷门频道")
+    private val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
+    private val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
     @get:Rule val temporaryFolder = TemporaryFolder()
 
     @Test fun onlyUnambiguousHubAliasesRematchTheCachedFeed() = runTest {
@@ -62,7 +65,6 @@ class EpgRepositoryTest {
     @Test fun reusesMemoryAndFreshDiskWithoutAnotherRequest() = runTest {
         val client = FakeClient(mutableListOf(modified()))
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
         val first = repository(directory, client).load(listOf(channel), nowMs = 1_000)
         val cache = directory.resolve("epg")
         assertTrue(cache.listFiles().orEmpty().any { it.name.startsWith("source-") })
@@ -78,7 +80,6 @@ class EpgRepositoryTest {
     @Test fun memoryCacheDoesNotExtendFreshnessPastTheSourceSuccess() = runTest {
         val client = FakeClient(mutableListOf(modified(), modified()))
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
         val freshForMs = 1_000L
         repository(directory, client, freshForMs).load(listOf(channel), nowMs = 1_000)
 
@@ -95,7 +96,6 @@ class EpgRepositoryTest {
     @Test fun serialMemoryReuseAvoidsRepeatedFetchAnd304RenewsFreshness() = runTest {
         val client = FakeClient(mutableListOf(modified(), EpgHttpResult.NotModified))
         val repository = repository(temporaryFolder.newFolder(), client, freshForMs = 100)
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
 
         repository.load(listOf(channel), nowMs = 1_000)
         val validated = repository.load(listOf(channel), forceRefresh = true, nowMs = 2_000)
@@ -112,7 +112,6 @@ class EpgRepositoryTest {
             EpgHttpResult.Failed(EpgFailureCode.NETWORK), EpgHttpResult.Failed(EpgFailureCode.NETWORK),
         ))
         val repository = repository(temporaryFolder.newFolder(), client)
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
 
         val fallback = repository.load(listOf(channel), nowMs = 1_000)
         val stale = repository.load(listOf(channel), forceRefresh = true, nowMs = 2_000)
@@ -127,7 +126,6 @@ class EpgRepositoryTest {
 
     @Test fun removedSourceCannotKeepServingItsFreshCache() = runTest {
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
         repository(directory, FakeClient(mutableListOf(modified()))).load(listOf(channel), nowMs = 1_000)
         val replacementClient = FakeClient(mutableListOf(modified()))
         val replacement = DefaultEpgRepository(directory, sourceUrls = listOf("replacement"),
@@ -139,7 +137,6 @@ class EpgRepositoryTest {
 
     @Test fun backupFillsMissingChannelsWithoutOverwritingPrimaryAndKeepsIndependentValidators() = runTest {
         val directory = temporaryFolder.newFolder()
-        val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
         val cctv2 = EpgChannelRef("c2", "CCTV-2 财经", "CCTV-2 财经")
         val firstClient = FakeClient(mutableListOf(
             modified(xml("CCTV-2 财经", "主源财经"), "primary-etag"),
@@ -166,7 +163,6 @@ class EpgRepositoryTest {
 
     @Test fun corruptCacheValidatorIsNotResent() = runTest {
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV 1")
         repository(directory, FakeClient(mutableListOf(modified()))).load(listOf(channel), nowMs = 1_000)
         val metadata = directory.walkTopDown().first { it.name == "guide.properties" }
         val properties = Properties().apply { metadata.inputStream().use(::load) }
@@ -183,22 +179,13 @@ class EpgRepositoryTest {
 
     @Test fun unreachableFallbackDoesNotPoisonFreshPrimaryOrTriggerFiveMinuteStorms() = runTest {
         val directory = temporaryFolder.newFolder()
-        val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
-        val unmatched = EpgChannelRef("c-missing", "冷门频道", "冷门频道")
         val freshForMs = 6 * 60 * 60 * 1_000L
         val cooldownMs = 5 * 60 * 1_000L
         val client = FakeClient(mutableListOf(
             modified(xml("CCTV-1 综合", "主源新闻"), "primary-etag"),
             EpgHttpResult.Failed(EpgFailureCode.NETWORK),
         ))
-        val repo = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary", "fallback"),
-            client = client,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-            retryCooldownMs = cooldownMs,
-        )
+        val repo = fallbackRepository(directory, client, freshForMs, cooldownMs)
 
         val first = repo.load(listOf(cctv1, unmatched), nowMs = 1_000L)
         assertEquals(EpgSourceState.NETWORK, first.status.state)
@@ -215,9 +202,7 @@ class EpgRepositoryTest {
 
     @Test fun channelListChangeReusesParsedXmlWithoutRedownloadingOrReparsingAndHonorsPerSourceBackoff() = runTest {
         val directory = temporaryFolder.newFolder()
-        val cctv1 = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
         val cctv2 = EpgChannelRef("c2", "CCTV-2 财经", "CCTV-2 财经")
-        val unmatched = EpgChannelRef("c-missing", "冷门频道", "冷门频道")
         val freshForMs = 6 * 60 * 60 * 1_000L
         val cooldownMs = 5 * 60 * 1_000L
         val client = FakeClient(mutableListOf(
@@ -225,14 +210,7 @@ class EpgRepositoryTest {
             EpgHttpResult.Failed(EpgFailureCode.NETWORK),
             EpgHttpResult.Failed(EpgFailureCode.NETWORK),
         ))
-        val repo = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary", "fallback"),
-            client = client,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-            retryCooldownMs = cooldownMs,
-        )
+        val repo = fallbackRepository(directory, client, freshForMs, cooldownMs)
 
         val initial = repo.load(listOf(cctv1, unmatched), nowMs = 1_000L)
         assertEquals(1, initial.schedules.size)
@@ -270,23 +248,16 @@ class EpgRepositoryTest {
 
     @Test fun notModifiedDoesNotExtendStaleDiskCacheWhenNewerMemoryEntryFailedToPersist() = runTest {
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
         val freshForMs = 10_000L
         val client = FakeClient(mutableListOf(
             modified(xml("CCTV-1 综合", "旧节目A"), "etag-A"),
             modified(xml("CCTV-1 综合", "新节目B"), "etag-B"),
             EpgHttpResult.NotModified,
         ))
-        val repo = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary"),
-            client = client,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-        )
+        val repo = repository(directory, client, freshForMs, sources = listOf("primary"))
 
         // 1. Load A at t=1_000 -> persisted to disk with etag-A and lastSuccessAtMs=1_000
-        val first = repo.load(listOf(channel), nowMs = 1_000L)
+        val first = repo.load(listOf(cctv1), nowMs = 1_000L)
         assertEquals("旧节目A", first.schedules.getValue("c1").programmes.single().title)
         val sourceDir = directory.resolve("epg").listFiles().orEmpty().single { it.name.startsWith("source-") }
         val metadataFile = sourceDir.resolve("guide.properties")
@@ -294,7 +265,7 @@ class EpgRepositoryTest {
         blockerDir.resolve("lock").writeText("block")
 
         // 2. Load B at t=20_000 -> parses into memory with etag-B, but disk write fails leaving disk=A
-        val second = repo.load(listOf(channel), nowMs = 20_000L)
+        val second = repo.load(listOf(cctv1), nowMs = 20_000L)
         assertEquals("新节目B", second.schedules.getValue("c1").programmes.single().title)
         val afterFailedWrite = Properties().apply { metadataFile.inputStream().use(::load) }
         assertEquals("etag-A", afterFailedWrite.getProperty("etag"))
@@ -302,7 +273,7 @@ class EpgRepositoryTest {
 
         // 3. Remove disk write blocker; at t=40_000 client returns 304 for etag-B
         blockerDir.deleteRecursively()
-        val revalidated = repo.load(listOf(channel), nowMs = 40_000L)
+        val revalidated = repo.load(listOf(cctv1), nowMs = 40_000L)
         assertEquals("etag-B", client.calls[2].second)
         assertEquals(EpgSourceState.CACHE, revalidated.status.state)
         assertEquals("新节目B", revalidated.schedules.getValue("c1").programmes.single().title)
@@ -314,14 +285,8 @@ class EpgRepositoryTest {
 
         // 4. After restart at t=41_000 (within freshForMs of 40_000), stale disk A must NOT be served as fresh!
         val restartClient = FakeClient(mutableListOf(modified(xml("CCTV-1 综合", "重启拉取B"), "etag-B")))
-        val restarted = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary"),
-            client = restartClient,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-        )
-        val afterRestart = restarted.load(listOf(channel), nowMs = 41_000L)
+        val restarted = repository(directory, restartClient, freshForMs, sources = listOf("primary"))
+        val afterRestart = restarted.load(listOf(cctv1), nowMs = 41_000L)
         assertEquals(1, restartClient.calls.size)
         assertEquals("etag-A", restartClient.calls.single().second)
         assertEquals(EpgSourceState.NETWORK, afterRestart.status.state)
@@ -330,46 +295,41 @@ class EpgRepositoryTest {
 
     @Test fun notModifiedExtendsDiskCacheOnlyWhenDiskValidatorsMatchValidatedRequest() = runTest {
         val directory = temporaryFolder.newFolder()
-        val channel = EpgChannelRef("c1", "CCTV-1 综合", "CCTV-1 综合")
         val freshForMs = 10_000L
         val client = FakeClient(mutableListOf(
             modified(xml("CCTV-1 综合", "节目B"), "etag-B"),
             EpgHttpResult.NotModified,
         ))
-        val repo = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary"),
-            client = client,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-        )
+        val repo = repository(directory, client, freshForMs, sources = listOf("primary"))
 
-        repo.load(listOf(channel), nowMs = 1_000L)
-        repo.load(listOf(channel), nowMs = 20_000L)
+        repo.load(listOf(cctv1), nowMs = 1_000L)
+        repo.load(listOf(cctv1), nowMs = 20_000L)
 
         // Matching disk entry B was refreshed to t=20_000, so restarted repo at t=25_000 serves fresh disk without network
         val restartClient = FakeClient()
-        val restarted = DefaultEpgRepository(
-            cacheDir = directory,
-            sourceUrls = listOf("primary"),
-            client = restartClient,
-            ioDispatcher = Dispatchers.Unconfined,
-            freshForMs = freshForMs,
-        )
-        val hit = restarted.load(listOf(channel), nowMs = 25_000L)
+        val restarted = repository(directory, restartClient, freshForMs, sources = listOf("primary"))
+        val hit = restarted.load(listOf(cctv1), nowMs = 25_000L)
         assertEquals(0, restartClient.calls.size)
         assertEquals(EpgSourceState.CACHE, hit.status.state)
         assertEquals(20_000L, hit.status.lastSuccessAtMs)
         assertEquals("节目B", hit.schedules.getValue("c1").programmes.single().title)
     }
 
+    private fun fallbackRepository(directory: java.io.File, client: EpgHttpClient, freshForMs: Long, cooldownMs: Long) =
+        DefaultEpgRepository(
+            cacheDir = directory, sourceUrls = listOf("primary", "fallback"),
+            client = client, ioDispatcher = Dispatchers.Unconfined,
+            freshForMs = freshForMs, retryCooldownMs = cooldownMs,
+        )
+
     private fun repository(
         directory: java.io.File,
         client: EpgHttpClient,
         freshForMs: Long = 10_000,
+        sources: List<String> = listOf("primary", "fallback"),
     ) = DefaultEpgRepository(
         cacheDir = directory,
-        sourceUrls = listOf("primary", "fallback"),
+        sourceUrls = sources,
         client = client,
         ioDispatcher = Dispatchers.Unconfined,
         freshForMs = freshForMs,

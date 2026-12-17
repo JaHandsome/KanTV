@@ -5,6 +5,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChannelVariantMergerTest {
+    private fun plan(vararg rows: ChannelVariantInput) = ChannelVariantMerger.plan(rows.toList())
+
+    private val aliases = ChannelAliasTable.from(
+        aliases = listOf(ChannelAlias(name = "CCTV-5", channelId = "cctv5")),
+        channels = emptyList(),
+    )
+
+    private fun planWithAlias(vararg rows: ChannelVariantInput) = ChannelVariantMerger.plan(rows.toList()) { value ->
+        value.identityKey?.takeIf { HubChannelIdentity.isAuthoritative(it) }
+            ?: ChannelIdentity.resolveChannelId(value.name, aliases)?.let(HubChannelIdentity::identityKey)
+            ?: ChannelVariantMerger.defaultIdentity(value)
+    }
+
     private fun input(
         id: String,
         position: Int,
@@ -29,11 +42,9 @@ class ChannelVariantMergerTest {
 
     @Test fun `the same effective identity merges keeping earliest position and shortest name`() {
         // Both rows resolve to the same effective identity through ChannelIdentity.knownKey.
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("hub-cctv1", 0, "CCTV1综合", "http://a/1.m3u8", tvgId = "CCTV1", owners = setOf("hub")),
-                input("m3u-cctv1", 40, "CCTV-1", "http://b/1.m3u8", owners = setOf("sub-1")),
-            ),
+        val merges = plan(
+            input("hub-cctv1", 0, "CCTV1综合", "http://a/1.m3u8", tvgId = "CCTV1", owners = setOf("hub")),
+            input("m3u-cctv1", 40, "CCTV-1", "http://b/1.m3u8", owners = setOf("sub-1")),
         )
         assertEquals(1, merges.size)
         val merge = merges.single()
@@ -45,21 +56,17 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `distinct channels are never merged`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("cctv5", 0, "CCTV5", "http://a/5.m3u8"),
-                input("cctv5plus", 1, "CCTV5+", "http://a/5p.m3u8"),
-            ),
+        val merges = plan(
+            input("cctv5", 0, "CCTV5", "http://a/5.m3u8"),
+            input("cctv5plus", 1, "CCTV5+", "http://a/5p.m3u8"),
         )
         assertTrue(merges.isEmpty())
     }
 
     @Test fun `sources from both sides are unioned with owners preserved`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "翡翠台", "http://a/jade.m3u8", owners = setOf("hub")),
-                input("b", 9, "高清翡翠台", "http://b/jade-hd.m3u8", owners = setOf("sub-9")),
-            ),
+        val merges = plan(
+            input("a", 0, "翡翠台", "http://a/jade.m3u8", owners = setOf("hub")),
+            input("b", 9, "高清翡翠台", "http://b/jade-hd.m3u8", owners = setOf("sub-9")),
         )
         val keep = merges.single().keep
         assertEquals(2, keep.sources.size)
@@ -68,26 +75,22 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `unattributable short names stay untouched`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("x", 0, "·", "http://a/x.m3u8"),
-                input("y", 1, "·", "http://b/y.m3u8"),
-            ),
+        val merges = plan(
+            input("x", 0, "·", "http://a/x.m3u8"),
+            input("y", 1, "·", "http://b/y.m3u8"),
         )
         assertTrue(merges.isEmpty())
     }
 
     @Test fun `same hub identity converges even when the display names differ`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input(
-                    "hub-a", 0, "CCTV-1 综合", "http://a/1.m3u8",
-                    identityKey = "hub:cctv1", owners = setOf("hub"),
-                ),
-                input(
-                    "hub-b", 40, "CCTV1综合频道", "http://b/1.m3u8",
-                    identityKey = "hub:cctv1", owners = setOf("hub"),
-                ),
+        val merges = plan(
+            input(
+                "hub-a", 0, "CCTV-1 综合", "http://a/1.m3u8",
+                identityKey = "hub:cctv1", owners = setOf("hub"),
+            ),
+            input(
+                "hub-b", 40, "CCTV1综合频道", "http://b/1.m3u8",
+                identityKey = "hub:cctv1", owners = setOf("hub"),
             ),
         )
         assertEquals(1, merges.size)
@@ -99,11 +102,9 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `stored and derived known identities converge without changing storage format`() {
-        val merge = ChannelVariantMerger.plan(
-            listOf(
-                input("official", 0, "CCTV-5 体育", "http://a/official", identityKey = "cctv-5"),
-                input("legacy", 20, "CCTV5", "http://b/legacy"),
-            ),
+        val merge = plan(
+            input("official", 0, "CCTV-5 体育", "http://a/official", identityKey = "cctv-5"),
+            input("legacy", 20, "CCTV5", "http://b/legacy"),
         ).single()
 
         assertEquals("cctv-5", merge.keep.identityKey)
@@ -111,21 +112,17 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `different hub identities never merge even with the same display name`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
-                input("hub-b", 1, "CCTV5", "http://b/5.m3u8", identityKey = "hub:cctv5plus"),
-            ),
+        val merges = plan(
+            input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
+            input("hub-b", 1, "CCTV5", "http://b/5.m3u8", identityKey = "hub:cctv5plus"),
         )
         assertTrue(merges.isEmpty())
     }
 
     @Test fun `same name with different tvg ids stays separate`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "新闻", "http://a/news.m3u8", tvgId = "NEWS-A"),
-                input("b", 1, "新闻", "http://b/news.m3u8", tvgId = "NEWS-B"),
-            ),
+        val merges = plan(
+            input("a", 0, "新闻", "http://a/news.m3u8", tvgId = "NEWS-A"),
+            input("b", 1, "新闻", "http://b/news.m3u8", tvgId = "NEWS-B"),
         )
         assertTrue(merges.isEmpty())
     }
@@ -133,33 +130,17 @@ class ChannelVariantMergerTest {
     @Test fun `a hub identity and a legacy row with the same name stay separate`() {
         // `hub:cctv5` and `known:cctv-5` are different identities, so the rows must not converge on
         // display-name similarity. They may only converge through the explicit alias table.
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
-                input("legacy", 20, "CCTV-5", "http://b/5.m3u8"),
-            ),
+        val merges = plan(
+            input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
+            input("legacy", 20, "CCTV-5", "http://b/5.m3u8"),
         )
         assertTrue(merges.isEmpty())
     }
 
     @Test fun `the explicit alias table is the only way a hub row absorbs a legacy duplicate`() {
-        // Server-declared alias: "CCTV-5" belongs to server channel_id "cctv5".
-        val aliases = ChannelAliasTable.from(
-            aliases = listOf(ChannelAlias(name = "CCTV-5", channelId = "cctv5")),
-            channels = emptyList(),
-        )
-        val resolve = { value: ChannelVariantInput ->
-            value.identityKey?.takeIf { HubChannelIdentity.isAuthoritative(it) }
-                ?: ChannelIdentity.resolveChannelId(value.name, aliases)
-                    ?.let(HubChannelIdentity::identityKey)
-                ?: ChannelVariantMerger.defaultIdentity(value)
-        }
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
-                input("legacy", 20, "CCTV-5", "http://b/5.m3u8"),
-            ),
-            identityOf = resolve,
+        val merges = planWithAlias(
+            input("hub-a", 0, "CCTV5", "http://a/5.m3u8", identityKey = "hub:cctv5"),
+            input("legacy", 20, "CCTV-5", "http://b/5.m3u8"),
         )
 
         assertEquals(1, merges.size)
@@ -171,23 +152,9 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `a later authoritative hub row keeps its route id but inherits the earliest position`() {
-        val aliases = ChannelAliasTable.from(
-            aliases = listOf(ChannelAlias(name = "CCTV-5", channelId = "cctv5")),
-            channels = emptyList(),
-        )
-        val resolve = { value: ChannelVariantInput ->
-            value.identityKey?.takeIf { HubChannelIdentity.isAuthoritative(it) }
-                ?: ChannelIdentity.resolveChannelId(value.name, aliases)
-                    ?.let(HubChannelIdentity::identityKey)
-                ?: ChannelVariantMerger.defaultIdentity(value)
-        }
-
-        val merge = ChannelVariantMerger.plan(
-            listOf(
-                input("legacy", 3, "CCTV-5", "http://a/legacy"),
-                input(HubChannelIdentity.internalId("cctv5"), 30, "CCTV5", "http://b/hub", identityKey = "hub:cctv5"),
-            ),
-            identityOf = resolve,
+        val merge = planWithAlias(
+            input("legacy", 3, "CCTV-5", "http://a/legacy"),
+            input(HubChannelIdentity.internalId("cctv5"), 30, "CCTV5", "http://b/hub", identityKey = "hub:cctv5"),
         ).single()
 
         assertEquals(HubChannelIdentity.internalId("cctv5"), merge.keep.id)
@@ -229,11 +196,9 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `identity-less unknown rows never merge by name`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "某某频道", "http://a/x.m3u8"),
-                input("b", 1, "某某频道", "http://b/x.m3u8"),
-            ),
+        val merges = plan(
+            input("a", 0, "某某频道", "http://a/x.m3u8"),
+            input("b", 1, "某某频道", "http://b/x.m3u8"),
         )
         assertTrue("unknown identity must not merge on name similarity", merges.isEmpty())
     }
@@ -268,22 +233,18 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `eight k stays separate from its base channel`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "CCTV8", "http://a/8.m3u8"),
-                input("b", 1, "CCTV-8K", "http://a/8k.m3u8"),
-            ),
+        val merges = plan(
+            input("a", 0, "CCTV8", "http://a/8.m3u8"),
+            input("b", 1, "CCTV-8K", "http://a/8k.m3u8"),
         )
         assertTrue(merges.isEmpty())
     }
 
     @Test fun `ordinary decoration and hd variants still merge`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "CCTV-1 综合", "http://a/1.m3u8"),
-                input("b", 5, "CCTV1综合频道", "http://b/1.m3u8"),
-                input("c", 9, "CCTV1 高清", "http://c/1.m3u8"),
-            ),
+        val merges = plan(
+            input("a", 0, "CCTV-1 综合", "http://a/1.m3u8"),
+            input("b", 5, "CCTV1综合频道", "http://b/1.m3u8"),
+            input("c", 9, "CCTV1 高清", "http://c/1.m3u8"),
         )
         assertEquals(1, merges.size)
         val merge = merges.single()
@@ -293,11 +254,9 @@ class ChannelVariantMergerTest {
     }
 
     @Test fun `merge preserves every source and the earliest position, in original order`() {
-        val merges = ChannelVariantMerger.plan(
-            listOf(
-                input("a", 0, "CCTV-1 综合", "http://a/1.m3u8", official = false),
-                input("b", 5, "CCTV1综合频道", "http://b/official.m3u8", official = true),
-            ),
+        val merges = plan(
+            input("a", 0, "CCTV-1 综合", "http://a/1.m3u8", official = false),
+            input("b", 5, "CCTV1综合频道", "http://b/official.m3u8", official = true),
         )
         val keep = merges.single().keep
         // plan() preserves the union and the earliest position; the catalogue applies the order.

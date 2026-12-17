@@ -25,16 +25,20 @@ import java.util.concurrent.TimeUnit
  * 解析、持久化锚点与变化检测。客户端不新增本地 url_key 计算，指纹变化只留痕。
  */
 class HubSubscriptionCoordinatorTest {
+    private val store = HubSubscriptionStore()
+    private val aliases = ChannelAliasCache()
 
-    private class QueueTransport(private vararg val responses: HubHttpResponse) : HubHttpTransport {
-        var calls = 0
-            private set
-
-        override fun get(uri: String, ifNoneMatch: String?): HubHttpResponse {
-            calls++
-            return responses[(calls - 1).coerceIn(responses.indices)]
+    private fun afterPublication(action: suspend () -> Nothing) = object : HubCatalogSink {
+        override suspend fun applyHubSubscription(
+            subscription: HubSubscription,
+            startedAtMs: Long,
+            publish: () -> Unit,
+        ): CatalogImportResult {
+            publish()
+            action()
         }
     }
+
 
     private class NoopSink : HubCatalogSink {
         override suspend fun applyHubSubscription(
@@ -75,6 +79,8 @@ class HubSubscriptionCoordinatorTest {
         body = body.toByteArray(Charsets.UTF_8),
     )
 
+    private fun nextSubscription() = ScriptedHubTransport(response(payload(2, null)))
+
     private fun coordinator(
         transport: HubHttpTransport,
         store: HubSubscriptionStore = HubSubscriptionStore(),
@@ -94,19 +100,10 @@ class HubSubscriptionCoordinatorTest {
     )
 
     @Test fun preferenceFailureAfterCommitCannotRestoreOldRouteMetadata() = runBlocking {
-        val store = HubSubscriptionStore()
-        val aliases = ChannelAliasCache()
-        val sink = object : HubCatalogSink {
-            override suspend fun applyHubSubscription(
-                subscription: HubSubscription,
-                startedAtMs: Long,
-                publish: () -> Unit,
-            ): CatalogImportResult {
-                publish()
-                throw CatalogPostCommitException(IOException("preferences"))
-            }
+        val sink = afterPublication {
+            throw CatalogPostCommitException(IOException("preferences"))
         }
-        val sync = coordinator(QueueTransport(response(payload(2, null))), store, sink, aliases)
+        val sync = coordinator(nextSubscription(), store, sink, aliases)
         val error = runCatching { sync.forceSync(nowMs = 100) }.exceptionOrNull()
         assertTrue(error is CatalogPostCommitException)
         assertEquals(2L, HubRouteRegistry(store).subscription()?.seq)
@@ -114,7 +111,6 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun explicitTransportCancellationIsRethrownAfterRollingBackTheAttempt() = runBlocking {
-        val store = HubSubscriptionStore()
         val cancellation = CancellationException("stopped")
         val transport = object : HubHttpTransport {
             override fun get(uri: String, ifNoneMatch: String?): HubHttpResponse = throw cancellation
@@ -127,7 +123,6 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun clearWaitsForThePublicationAlreadyInsideTheMutationLock() = runBlocking {
-        val store = HubSubscriptionStore()
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val writer = launch {
@@ -207,7 +202,7 @@ class HubSubscriptionCoordinatorTest {
                 withTimeout(5_000L) { transport.entered.await() }
                 assertEquals(HubSubscriptionStatus.UPDATING, store.state().status)
                 if (overlap) {
-                    coordinator(QueueTransport(response(payload(2, null))), store).forceSync(nowMs = 20_000)
+                    coordinator(nextSubscription(), store).forceSync(nowMs = 20_000)
                 }
                 pending.cancel()
             } finally {
@@ -226,22 +221,13 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun cancellationInsideCatalogTransactionRestoresThePreviousSnapshot() = runBlocking {
-        val store = HubSubscriptionStore()
         val before = store.recordSuccess(payload(1, null), "v1", 1, 100, applied = true)
-        val aliases = ChannelAliasCache()
         val published = CompletableDeferred<Unit>()
-        val sink = object : HubCatalogSink {
-            override suspend fun applyHubSubscription(
-                subscription: HubSubscription,
-                startedAtMs: Long,
-                publish: () -> Unit,
-            ): CatalogImportResult {
-                publish()
-                published.complete(Unit)
-                awaitCancellation()
-            }
+        val sink = afterPublication {
+            published.complete(Unit)
+            awaitCancellation()
         }
-        val sync = coordinator(QueueTransport(response(payload(2, null))), store, sink, aliases)
+        val sync = coordinator(nextSubscription(), store, sink, aliases)
         val job = launch { sync.forceSync(nowMs = 200) }
         withTimeout(5_000L) { published.await() }
         assertFalse(aliases.current().isEmpty)
@@ -259,21 +245,13 @@ class HubSubscriptionCoordinatorTest {
                 backing.write(state)
             }
         })
-        val aliases = ChannelAliasCache()
         val original = aliases.current()
         val transactionFailure = IOException("commit failed")
-        val sink = object : HubCatalogSink {
-            override suspend fun applyHubSubscription(
-                subscription: HubSubscription,
-                startedAtMs: Long,
-                publish: () -> Unit,
-            ): CatalogImportResult {
-                publish()
-                assertFalse(aliases.current().isEmpty)
-                throw transactionFailure
-            }
+        val sink = afterPublication {
+            assertFalse(aliases.current().isEmpty)
+            throw transactionFailure
         }
-        val sync = coordinator(QueueTransport(response(payload(2, null))), store, sink, aliases)
+        val sync = coordinator(nextSubscription(), store, sink, aliases)
         val failure = runCatching { sync.forceSync(nowMs = 100) }.exceptionOrNull()
         assertTrue(failure is IOException)
         assertEquals(transactionFailure.message, failure?.message)
@@ -296,7 +274,6 @@ class HubSubscriptionCoordinatorTest {
         val old = payload(1, "original")
         backing.write(HubSubscriptionState(appliedPayload = old, lastAppliedSeq = 1, etag = "old"))
         val registry = HubRouteRegistry(store)
-        val aliases = ChannelAliasCache()
         val next = payload(2, "next").replace("ch1", "ch2")
         var committed = 0
         val sink = object : HubCatalogSink {
@@ -314,7 +291,7 @@ class HubSubscriptionCoordinatorTest {
                 return CatalogImportResult.Imported(ImportSummary(1, 0, emptySet()), 1, 1)
             }
         }
-        val sync = coordinator(QueueTransport(response(next)), store, sink, aliases)
+        val sync = coordinator(ScriptedHubTransport(response(next)), store, sink, aliases)
         assertEquals(HubRefreshOutcome.Failed(HubSubscriptionStatus.STORAGE_IO), sync.forceSync(nowMs = 100))
         assertEquals(0, committed)
         assertEquals(old, store.appliedPayload())
@@ -326,10 +303,9 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun `fingerprint change is detected and new anchor is persisted`() = runBlocking {
-        val store = HubSubscriptionStore()
         val seen = mutableListOf<Pair<String?, String>>()
         val coord = coordinator(
-            QueueTransport(response(payload(seq = 1, fingerprint = "aaa111")), response(payload(seq = 2, fingerprint = "bbb222"))),
+            ScriptedHubTransport(response(payload(seq = 1, fingerprint = "aaa111")), response(payload(seq = 2, fingerprint = "bbb222"))),
             store = store,
             onFingerprintChange = { previous, current -> seen.add(previous to current) },
         )
@@ -346,10 +322,9 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun `unchanged fingerprint does not fire callback`() = runBlocking {
-        val store = HubSubscriptionStore()
         var fired = 0
         val coord = coordinator(
-            QueueTransport(response(payload(seq = 1, fingerprint = "aaa111")), response(payload(seq = 2, fingerprint = "aaa111"))),
+            ScriptedHubTransport(response(payload(seq = 1, fingerprint = "aaa111")), response(payload(seq = 2, fingerprint = "aaa111"))),
             store = store,
             onFingerprintChange = { _, _ -> fired++ },
         )
@@ -359,10 +334,9 @@ class HubSubscriptionCoordinatorTest {
     }
 
     @Test fun `legacy server without fingerprint keeps anchor and stays silent`() = runBlocking {
-        val store = HubSubscriptionStore()
         var fired = 0
         val coord = coordinator(
-            QueueTransport(response(payload(seq = 1, fingerprint = null))),
+            ScriptedHubTransport(response(payload(seq = 1, fingerprint = null))),
             store = store,
             onFingerprintChange = { _, _ -> fired++ },
         )

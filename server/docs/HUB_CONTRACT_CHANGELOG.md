@@ -128,7 +128,7 @@
   锚点持久化，HubSubscriptionCoordinatorTest/HubSubscriptionParserTest）
 - 服务端同步状态：已实现（`urlkey.signed_params_fingerprint` 与
   `schema.ensure_url_keys_fresh` 的 meta 锚点同算法同源；hub.py 投递；
-  test_signed_params_fingerprint.py / test_hub.py F3）
+  test_url_key.py（TestFingerprint 等） / test_hub.py F3）
 - 备注：配套机制（不在契约内）：服务端启动与调度 tick 检测指纹变化即全表按当前
   名单重算 url_key（含撞键消解，复用 v5 裁定 4/5 策略）；ingest 查重增加
   url_hash 兜底匹配使陈旧 key 行就地自愈。部署后首次启动将触发一次全表重建
@@ -376,7 +376,7 @@ sha1 `79236cbbd59a1bd184312609bf5fb5f9b80c035c`，263 行 / 7364 字节。
      **违反只计数、绝不 4xx**；响应新增加法字段 `freeze_ok` / `freeze_violation` / `freeze_partial`；
   3. 聚合（`feedback_summary`）：按 `channel × url_key` 出冻结率、段数、最长段、契约违反计数，
      全局 `totals` 同步；**未上报的记录不进分子也不进分母**；
-  4. 单测 `tests/test_hub_freeze_fields.py`（18 例）+ 全量离线单测 547 例全绿；
+  4. 冻结字段单测（18 例，现归入 `tests/test_hub.py`）+ 全量离线单测 547 例全绿；
      迁移在**生产库副本**上预演过（19,408 sources / 27 reports / 211 lineups / 12,229 verifications
      全部无损，19 → 26 列，重复迁移幂等，历史行保持 NULL）。
   状态页 `render_html` 的冻结率**图形化展示：明确不做**（用户决定，2026-09-18）——

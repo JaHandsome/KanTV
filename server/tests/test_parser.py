@@ -2,15 +2,16 @@
 """parser 单测：解析/归一化/分类（全部离线，不依赖网络）。"""
 import os
 import sys
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from offline_fixtures import make_config  # noqa: E402
-from app import urlkey  # noqa: E402
-from app.parser import ChannelParser  # noqa: E402
+from app import urlkey
+from app.parser import ChannelParser, _strip_quality_suffix
+from offline_fixtures import make_config, minimal_config
 
 
 def make_parser():
@@ -71,95 +72,50 @@ class TestNormalizeChannel(unittest.TestCase):
     def setUp(self):
         self.p = make_parser()
 
-    def test_cctv_variants(self):
-        self.assertEqual(self.p.normalize_channel('CCTV-5'), 'CCTV5')
-        self.assertEqual(self.p.normalize_channel('CCTV5+'), 'CCTV5+')
-        self.assertEqual(self.p.normalize_channel('CCTV-5+'), 'CCTV5+')
-        self.assertEqual(self.p.normalize_channel('CCTV５＋'), 'CCTV5+')   # 全角
-        self.assertEqual(self.p.normalize_channel('CCTV-1综合'), 'CCTV1')
-        self.assertEqual(self.p.normalize_channel('CCTV17'), 'CCTV17')
+    def test_aliases_digits_and_quality_suffixes(self):
+        variants = {
+            'CCTV5': ('CCTV-5', 'CCTV5体育', 'CCTV５'),
+            'CCTV5+': ('CCTV5+', 'CCTV-5+', 'CCTV５＋', 'cctv5+'),
+            'CCTV1': ('CCTV-1综合',),
+            'CCTV17': ('CCTV17',),
+            'TVB翡翠台': ('TVB翡翠台', '翡翠台', '翡翠台[1920*1080]', 'TVB翡翠台（备用）', '翡翠台HD'),
+            'Viutv': ('Viutv', 'viutv'),
+            '湖南卫视': ('湖南卫视', '湖南卫视超清', '湖南卫视高清'),
+            '凤凰中文台': ('凤凰中文[1920*1080]', '凤凰中文 (720p)', '凤凰中文 (576p)'),
+            '凤凰资讯台': ('凤凰资讯[1920*1080]', '凤凰卫视资讯台'),
+            '凤凰香港台': ('凤凰香港[1920*1080]',),
+            'TVB明珠台': ('明珠台[1920*1080]', 'TVB明珠台HD'),
+            '东森电影': ('东森电影[1920*1080]',),
+            '无线新闻': ('无线新闻[1920*1080]', '无线新闻 FHD', 'TVB新闻'),
+            '第一财经': ('第一财经HD', '第一财经频道'),
+            '广东民生': ('广东民生HD[1920*1080][1920*1080]',),
+            '广东珠江': ('广东珠江[1920*1080][1920*1080]', '珠江台', '广东珠江超清', '广东珠江'),
+            'TVBS': ('TVBS新闻台[1280*720]', 'TVBS欢乐台', 'TVBS新闻台'),
+            'CCTV13': ('cctv13',),
+            '广东体育': ('广东体育频道',),
+            '深圳卫视': ('深圳卫视', '深圳卫视超清'),
+            '香港卫视': ('香港卫视',),
+        }
+        for expected, names in variants.items():
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertEqual(self.p.normalize_channel(name), expected)
+        translated = 'ＣＣＴＶ５'.translate(str.maketrans('ＣＣＴＶ', 'CCTV'))
+        self.assertEqual(self.p.normalize_channel(translated), 'CCTV5')
 
-    def test_cctv_out_of_range(self):
-        self.assertEqual(self.p.normalize_channel('CCTV18'), '')
-        self.assertEqual(self.p.normalize_channel('CCTV0'), '')
-
-    def test_exact_and_alias(self):
-        self.assertEqual(self.p.normalize_channel('TVB翡翠台'), 'TVB翡翠台')
-        self.assertEqual(self.p.normalize_channel('翡翠台'), 'TVB翡翠台')   # 别名
-        self.assertEqual(self.p.normalize_channel('Viutv'), 'Viutv')
-        self.assertEqual(self.p.normalize_channel('viutv'), 'Viutv')
-
-    def test_weishi_containment(self):
-        self.assertEqual(self.p.normalize_channel('湖南卫视'), '湖南卫视')
-        self.assertEqual(self.p.normalize_channel('湖南卫视超清'), '湖南卫视')   # len 容差 +3
-        self.assertEqual(self.p.normalize_channel('湖南卫视超清高清双语'), '')  # 超出容差
-
-    def test_removed_channels_and_aliases_are_not_claimed(self):
-        for name in ('北京文艺HD[1920*1080][1920*1080]', 'BTV文艺', '东方财经频道', '旅游卫视',
-                     '广州综合频道', '星影台', 'AstroAOD', '河北卫视高清'):
-            self.assertEqual(self.p.normalize_channel(name), '', name)
-
-    def test_unmatched(self):
-        self.assertEqual(self.p.normalize_channel('NewTV军事评论'), '')
-        self.assertEqual(self.p.normalize_channel(''), '')
-
-
-class TestQualitySuffixCleaning(unittest.TestCase):
-    """画质/备用后缀清洗（2026-09-10 P0）。
-
-    修复背景：`凤凰中文[1920*1080]`、`无线新闻 FHD`、`TVB翡翠台（备用）` 等名称
-    超出 alias 兜底的 len+4 容差 → 归一化返回 '' → channel_key 为空 →
-    verifier 永不消费 → 源被静默丢弃。用例取自线上库真实出现的名称。
-    """
-
-    def setUp(self):
-        self.p = make_parser()
-
-    def test_bracket_resolution(self):
-        self.assertEqual(self.p.normalize_channel('凤凰中文[1920*1080]'), '凤凰中文台')
-        self.assertEqual(self.p.normalize_channel('凤凰资讯[1920*1080]'), '凤凰资讯台')
-        self.assertEqual(self.p.normalize_channel('凤凰香港[1920*1080]'), '凤凰香港台')
-        self.assertEqual(self.p.normalize_channel('翡翠台[1920*1080]'), 'TVB翡翠台')
-        self.assertEqual(self.p.normalize_channel('明珠台[1920*1080]'), 'TVB明珠台')
-        self.assertEqual(self.p.normalize_channel('东森电影[1920*1080]'), '东森电影')
-        self.assertEqual(self.p.normalize_channel('无线新闻[1920*1080]'), '无线新闻')
-        self.assertEqual(self.p.normalize_channel('J2[1920*1080]'), '')
-
-    def test_paren_and_tail(self):
-        self.assertEqual(self.p.normalize_channel('凤凰中文 (720p)'), '凤凰中文台')
-        self.assertEqual(self.p.normalize_channel('凤凰中文 (576p)'), '凤凰中文台')
-        self.assertEqual(self.p.normalize_channel('无线新闻 FHD'), '无线新闻')
-        self.assertEqual(self.p.normalize_channel('TVB翡翠台（备用）'), 'TVB翡翠台')
-        self.assertEqual(self.p.normalize_channel('TVB明珠台HD'), 'TVB明珠台')
-        self.assertEqual(self.p.normalize_channel('第一财经HD'), '第一财经')
-
-    def test_multi_suffix_stacking(self):
-        self.assertEqual(self.p.normalize_channel('广东民生HD[1920*1080][1920*1080]'),
-                         '广东民生')
-        self.assertEqual(self.p.normalize_channel('广东珠江[1920*1080][1920*1080]'),
-                         '广东珠江')
-
-    def test_alias_fallback_still_works(self):
-        # 清洗后交由 alias 包含兜底（'TVBS新闻' in 'TVBS新闻台'）
-        self.assertEqual(self.p.normalize_channel('TVBS新闻台[1280*720]'), 'TVBS')
-
-    def test_no_false_positive(self):
-        # 语义不同的频道名不受影响（不得因清洗被错误并入目标频道）
-        self.assertEqual(self.p.normalize_channel('翡翠剧集台(北美)'), '')
-        self.assertEqual(self.p.normalize_channel('明珠剧集台(北美)'), '')
-        self.assertEqual(self.p.normalize_channel('浙江·杭州西湖明珠'), '')
-        self.assertEqual(self.p.normalize_channel('杭州明珠'), '')
-        self.assertEqual(self.p.normalize_channel('翡翠综合台(北美)'), '')
-
-    def test_pure_noise_name_safety(self):
-        # 纯噪声名清洗为空时回退原名，不产生误匹配
-        self.assertEqual(self.p.normalize_channel('[1080p]'), '')
-        self.assertEqual(self.p.normalize_channel('(备用)'), '')
-
-    def test_existing_behaviour_unchanged(self):
-        # 既有容差语义保持：无后缀 → 不变；超容差 → 仍不匹配
-        self.assertEqual(self.p.normalize_channel('湖南卫视超清'), '湖南卫视')
-        self.assertEqual(self.p.normalize_channel('湖南卫视超清高清双语'), '')
+    def test_noise_removed_channels_and_ambiguous_names_are_not_claimed(self):
+        for name in (
+            'CCTV18', 'CCTV0', '湖南卫视超清高清双语', '北京文艺HD[1920*1080][1920*1080]',
+            'BTV文艺', '东方财经频道', '旅游卫视', '广州综合频道',
+            '星影台', 'AstroAOD', '河北卫视高清', 'NewTV军事评论',
+            '', 'J2[1920*1080]', '翡翠剧集台(北美)', '明珠剧集台(北美)',
+            '浙江·杭州西湖明珠', '杭州明珠', '翡翠综合台(北美)', '[1080p]',
+            '(备用)', 'TBVJ2', 'TVBJ2', 'CHC家庭影院',
+            '猫和老鼠', 'J2', '五星体育', '某地方台',
+            None,
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.p.normalize_channel(name), '')
 
     def test_match_tables_follow_replaced_channel_and_alias_objects(self):
         """热加载和测试都是换成新 list/dict。缓存必须跟着新对象走。"""
@@ -181,25 +137,35 @@ class TestQualitySuffixCleaning(unittest.TestCase):
 
 
 class TestUrlNormalize(unittest.TestCase):
-    def test_hash_host_case(self):
-        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1 ')
-        h2 = urlkey.url_hash('HTTP://fixture-43.example.invalid/x?a=1')
-        self.assertEqual(h1, h2)   # host 大小写归一 + strip
+    def test_hash_equivalence(self):
+        for left, right, same in (
+            ('http://fixture-43.example.invalid/x?a=1 ', 'HTTP://fixture-43.example.invalid/x?a=1', True),
+            ('http://fixture-43.example.invalid/x?a=1', 'http://fixture-43.example.invalid/x?a=2', False),
+            ('http://fixture-43.example.invalid/x?a=1#frag', 'http://fixture-43.example.invalid/x?a=1', True),
+            ('http://fixture-43.example.invalid/Live.m3u8', 'http://fixture-43.example.invalid/live.m3u8', False),
+        ):
+            with self.subTest(left=left, right=right):
+                check = self.assertEqual if same else self.assertNotEqual
+                check(urlkey.url_hash(left), urlkey.url_hash(right))
 
-    def test_hash_query_differs(self):
-        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1')
-        h2 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=2')
-        self.assertNotEqual(h1, h2)   # query 不归一（鉴权依赖）
+    def test_query_auth_params_preserved(self):
+        u = 'http://198.51.100.48:9901/tsfile/live/0018_1.m3u8?key=fixture-auth-eec577e289ee&playlive=1&authid=0'
+        self.assertEqual(urlkey.normalize_url(u), u)
 
-    def test_fragment_removed(self):
-        h1 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1#frag')
-        h2 = urlkey.url_hash('http://fixture-43.example.invalid/x?a=1')
-        self.assertEqual(h1, h2)
+    def test_normalize_only_touches_host_and_fragment(self):
+        self.assertEqual(
+            urlkey.normalize_url('HTTP://Host.EXAMPLE.com:8080/A/b.m3u8?Token=Xx&y=1#frag'),
+            'http://host.example.com:8080/A/b.m3u8?Token=Xx&y=1')
 
-    def test_path_case_preserved(self):
-        h1 = urlkey.url_hash('http://fixture-43.example.invalid/Live.m3u8')
-        h2 = urlkey.url_hash('http://fixture-43.example.invalid/live.m3u8')
-        self.assertNotEqual(h1, h2)   # path 大小写敏感不归一
+    def test_hash_equal_iff_same_normalized(self):
+        a = 'https://Srv1.example/PL.m3u8?k=1 '
+        b = 'https://srv1.example/PL.m3u8?k=1#t=0'
+        self.assertEqual(urlkey.url_hash(a), urlkey.url_hash(b))
+        self.assertNotEqual(urlkey.url_hash(b), urlkey.url_hash('https://srv1.example/PL.m3u8?k=2'))
+
+    def test_empty_url(self):
+        self.assertEqual(urlkey.normalize_url(''), '')
+        self.assertEqual(urlkey.normalize_url(None), '')
 
 
 class TestHostScore(unittest.TestCase):
@@ -210,6 +176,29 @@ class TestHostScore(unittest.TestCase):
         self.assertEqual(ChannelParser.host_score('satellitepull.example.com'), 70)
         self.assertEqual(ChannelParser.host_score('hls-gateway.vpstv.com'), 0)  # 已知死
         self.assertEqual(ChannelParser.host_score('random.host.example'), 10)   # 默认
+
+
+class TestParserBoundary(unittest.TestCase):
+    def test_adversarial_names_are_bounded_and_not_truncated_to_channel(self):
+        parser = ChannelParser(minimal_config())
+        for name in ['CCTV1' + ' ' * 10000 + '?', 'CCTV1' + '(' * 10000,
+                     '[' + ' ' * 10000 + 'HD]', 'CCTV1' + ' ' * 300 + '?']:
+            started = time.monotonic()
+            _strip_quality_suffix(name)
+            parser.normalize_channel(name)
+            self.assertLess(time.monotonic() - started, .1)
+            if len(name) > 512:
+                self.assertEqual(parser.normalize_channel(name), '')
+        name = 'CCTV1' + ' ' * 10000 + '?'
+        self.assertEqual(parser.parse_m3u('#EXTM3U\n#EXTINF:-1,' + name + '\nhttp://synthetic.invalid/a')[0].name, name)
+        self.assertEqual(parser.parse_txt(name + ',http://synthetic.invalid/a')[0].name, name)
+
+    def test_quality_noise_traditional_and_semantic_suffixes(self):
+        parser = ChannelParser(minimal_config())
+        for name in ('CCTV1 [1920 * 1080]', 'CCTV1HD', 'CCTV1 - FHD HD', '翡翠臺(高清)'):
+            self.assertEqual(parser.normalize_channel(name), 'CCTV1' if name.startswith('CCTV') else '翡翠台')
+        self.assertEqual(_strip_quality_suffix('翡翠台(北美)'), '翡翠台(北美)')
+        self.assertEqual(_strip_quality_suffix('HD'), 'HD')
 
 
 if __name__ == '__main__':

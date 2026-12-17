@@ -1,26 +1,32 @@
 # -*- coding: utf-8 -*-
 """net 单测：并发闸门 + CDN URL 构造 + 网络硬时限 + SSRF 边界（全部离线，不依赖外网 DNS）。"""
-import ipaddress
+import contextlib
 import http.client
 import io
+import ipaddress
 import os
 import socket
+import socketserver
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app import net as netmod      # noqa: E402
-from offline_fixtures import make_config  # noqa: E402
-from app.net import NetClient      # noqa: E402
+from app import net as netmod
+from app.net import NetBodyLimitError, NetClient
+from offline_fixtures import make_config, minimal_config
+
 
 # 硬时限测试参数（秒）
 BUDGET_S = 0.6
@@ -210,13 +216,14 @@ class _Server(ThreadingHTTPServer):
         pass
 
 
-class TestHardDeadline(unittest.TestCase):
+class LoopbackCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = _Server(('127.0.0.1', 0), _Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         host, port = cls.server.server_address[:2]
+        cls.port = port
         cls.base = 'http://%s:%d' % (host, port)
 
     @classmethod
@@ -225,6 +232,8 @@ class TestHardDeadline(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=2.0)
 
+
+class TestHardDeadline(LoopbackCase):
     def setUp(self):
         self.net = make_net(concurrency=2)
         # 仅为测试实例注入：允许本机回环 fixture；默认生产策略仍拒绝回环。
@@ -659,21 +668,7 @@ class TestPinnedConnection(unittest.TestCase):
         first.close.assert_called_once()
 
 
-class TestSSRFIntegration(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = _Server(('127.0.0.1', 0), _Handler)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-        host, port = cls.server.server_address[:2]
-        cls.base = 'http://%s:%d' % (host, port)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.thread.join(timeout=2.0)
-
+class TestSSRFIntegration(LoopbackCase):
     def _connect_spy(self):
         real = netmod._connect_pinned
         calls = []
@@ -924,20 +919,7 @@ class TestPrivateSourcePolicy(unittest.TestCase):
                 handler.parent.open.assert_not_called()
 
 
-class TestPrivateSourceIntegration(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = _Server(('127.0.0.1', 0), _Handler)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-        cls.port = cls.server.server_port
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.thread.join(timeout=2.0)
-
+class TestPrivateSourceIntegration(LoopbackCase):
     def _run(self, host, path, reject=False):
         net = TestPrivateSourcePolicy._net([
             'http://10.0.0.1:%d' % self.port,
@@ -1110,6 +1092,265 @@ class TestFetchRetry(unittest.TestCase):
         self.assertIs(raised, excs[-1])
         self.assertEqual(fetch.call_count, self.RETRIES + 1)
         self.assertEqual(sleep.call_count, self.RETRIES)
+
+
+class TestFetchExFetchParity(unittest.TestCase):
+    def setUp(self):
+        self.cfg = make_config()
+
+    def test_fetch_is_thin_wrapper_arg_passthrough(self):
+        net = NetClient(self.cfg)
+        seen = []
+
+        def fake_fx(url, ua=None, limit=None, timeout=None):
+            seen.append((url, ua, limit, timeout))
+            return 201, b'abc', 'text/plain', 'http://final'
+
+        net.fetch_ex = fake_fx
+        out = net.fetch('http://x', ua='UA', limit=99, timeout=7)
+        self.assertEqual(out, (201, b'abc', 'text/plain'))   # 丢弃 final_url
+        self.assertEqual(seen, [('http://x', 'UA', 99, 7)])  # 参数逐一同源
+
+    def test_fetch_propagates_fetch_ex_exception_identically(self):
+        net = NetClient(self.cfg)
+
+        def boom(url, ua=None, limit=None, timeout=None):
+            raise ValueError('boom')
+
+        net.fetch_ex = boom
+        with self.assertRaises(ValueError):
+            net.fetch('http://x')
+        with self.assertRaises(ValueError):
+            net.fetch_ex('http://x')
+
+    def test_real_client_parity_and_final_url(self):
+        """真实 NetClient：fetch 与 fetch_ex 对同一 URL 返回一致，且 fetch_ex 暴露 final_url。"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        body = b'#EXTM3U\n#EXTINF:6,\nseg.ts\n'
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/r':
+                    self.send_response(302)
+                    self.send_header('Location', '/final.m3u8')
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            net = NetClient(self.cfg)
+            # 仅为本机 fixture 注入已知回环地址；生产 NetClient 默认仍拒绝私网。
+            def fixture_resolver(host, request_port):
+                self.assertEqual(host, '127.0.0.1')
+                return socket.getaddrinfo(
+                    host, request_port, 0, socket.SOCK_STREAM)
+
+            net._resolver = fixture_resolver
+            base = 'http://127.0.0.1:%d' % port
+            st1, b1, ct1 = net.fetch(base + '/a.m3u8')
+            st2, b2, ct2, fin = net.fetch_ex(base + '/a.m3u8')
+            self.assertEqual((st1, b1, ct1), (st2, b2, ct2))      # 语义一致
+            self.assertEqual(fin, base + '/a.m3u8')               # 无重定向 -> final==请求
+            self.assertEqual(b1, body)
+            # 302：fetch 得最终正文；fetch_ex 暴露最终 URL
+            _st, b3, _ct = net.fetch(base + '/r')
+            _s2, b4, _c2, fin2 = net.fetch_ex(base + '/r')
+            self.assertEqual(b3, body)
+            self.assertEqual(fin2, base + '/final.m3u8')
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_concurrency_gate_blocks_both(self):
+        """并发闸门：闸满时 fetch_ex 与 fetch 都必须阻塞（同一 self.gate）。"""
+        cfg = make_config()
+        cfg.settings['limits']['net_concurrency'] = 1
+        net = NetClient(cfg)
+        net.gate.acquire()                        # 占满
+        done = []
+
+        def worker(fn):
+            try:
+                fn('http://127.0.0.1:1/never', timeout=0.2)
+            except Exception:
+                pass
+            done.append(1)
+
+        t1 = threading.Thread(target=worker, args=(net.fetch_ex,), daemon=True)
+        t2 = threading.Thread(target=worker, args=(net.fetch,), daemon=True)
+        t1.start(); t2.start()
+        time.sleep(0.3)
+        self.assertEqual(done, [])                # 均被闸门拦住
+        net.gate.release()
+        t1.join(3); t2.join(3)
+        self.assertEqual(len(done), 2)            # 释放后都放行
+        self.assertEqual(int(cfg.settings['limits']['net_concurrency']), 1)
+
+
+@contextlib.contextmanager
+def upstream(respond, tls=None):
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            sock = self.request
+            try:
+                if tls is not None:
+                    sock = tls.wrap_socket(sock, server_side=True)
+                sock.settimeout(2)
+                request = b''
+                while b'\r\n\r\n' not in request:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        return
+                    request += chunk
+                respond(sock, request.split(b' ')[1].decode())
+            except (OSError, ssl.SSLError):
+                pass
+            finally:
+                sock.close()
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    server = Server(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
+def local_net(port):
+    net = NetClient(minimal_config())
+    # Test-only DNS injection: production _resolve_pinned still refuses loopback.
+    net._resolver = lambda host, ignored: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', port))]
+    return net
+
+
+def send(sock, body=b'ok', headers=b''):
+    sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n' + headers + b'\r\n' + body)
+
+
+class TestOutgoingBoundary(unittest.TestCase):
+    def test_status_and_header_drips_obey_absolute_deadline_and_release_gate(self):
+        for prefix, drip in [(b'', b'HTTP/1.1 200 OK\r\n'),
+                             (b'HTTP/1.1 200 OK\r\nX-Slow: ', b'a' * 30),
+                             (b'HTTP/1.1 100 Continue\r\n', b'X-Slow: ' + b'a' * 30)]:
+            def respond(sock, path):
+                if path == '/fast':
+                    send(sock)
+                    return
+                sock.sendall(prefix)
+                for char in drip:
+                    sock.sendall(bytes([char]))
+                    time.sleep(.03)
+            with upstream(respond) as port:
+                net = local_net(port)
+                started = time.monotonic()
+                with self.assertRaises((TimeoutError, OSError)):
+                    net.fetch_ex('http://synthetic.invalid/slow', timeout=1, budget_s=.16)
+                self.assertLess(time.monotonic() - started, .5)
+                self.assertEqual(net.fetch('http://synthetic.invalid/fast')[1], b'ok')
+
+    def test_redirect_does_not_drain_and_body_and_zero_limit_work(self):
+        def respond(sock, path):
+            if path == '/redirect':
+                sock.sendall(b'HTTP/1.1 302 Found\r\nLocation: /fast\r\nContent-Length: 999999\r\n\r\n')
+                time.sleep(.6)
+            elif path == '/slowbody':
+                sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n')
+                for _ in range(30):
+                    sock.sendall(b'x')
+                    time.sleep(.03)
+            elif path == '/interim':
+                sock.sendall(b'HTTP/1.1 100 Continue\r\n\r\n')
+                send(sock)
+            else:
+                send(sock)
+        with upstream(respond) as port:
+            net = local_net(port)
+            self.assertEqual(net.fetch('http://synthetic.invalid/interim')[1], b'ok')
+            result = net.fetch_ex('http://synthetic.invalid/redirect', timeout=1, budget_s=.2)
+            self.assertEqual(result[1:], (b'ok', '', 'http://synthetic.invalid/fast'))
+            self.assertEqual(net.fetch('http://synthetic.invalid/fast', limit=0)[1], b'')
+            started = time.monotonic()
+            with self.assertRaises((TimeoutError, OSError)):
+                net.fetch('http://synthetic.invalid/slowbody', budget_s=.16)
+            self.assertLess(time.monotonic() - started, .5)
+
+    def test_complete_download_distinguishes_known_and_unknown_limits(self):
+        def respond(sock, path):
+            if path == '/short':
+                sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n1234')
+            elif path == '/unknown':
+                sock.sendall(b'HTTP/1.1 200 OK\r\n\r\n1234')
+            elif path == '/chunked':
+                sock.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n0\r\n\r\n')
+            else:
+                send(sock, b'12345' if path == '/large' else b'1234')
+        with upstream(respond) as port:
+            net = local_net(port)
+            self.assertEqual(net.fetch_complete('http://synthetic.invalid/exact', limit=4)[1], b'1234')
+            with self.assertRaises(NetBodyLimitError):
+                net.fetch_complete('http://synthetic.invalid/short', limit=10)
+            for path in ('/large', '/unknown', '/chunked'):
+                with self.assertRaises(NetBodyLimitError):
+                    net.fetch_complete('http://synthetic.invalid' + path, limit=4)
+            self.assertEqual(net.fetch_complete('http://synthetic.invalid/unknown', limit=5)[1], b'1234')
+            self.assertEqual(net.fetch_complete('http://synthetic.invalid/chunked', limit=5)[1], b'1234')
+            self.assertEqual(net.fetch('http://synthetic.invalid/large', limit=4)[1], b'1234')
+
+    def test_tls_ca_hostname_and_sni(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            def openssl(*args):
+                subprocess.run(['openssl', *args], cwd=root, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=Synthetic Review CA', '-keyout', 'ca.key', '-out', 'ca.pem')
+            openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=trusted.invalid',
+                    '-keyout', 'server.key', '-out', 'server.csr')
+            (root / 'extensions').write_text('subjectAltName=DNS:trusted.invalid\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n')
+            openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+                    '-CAcreateserial', '-days', '1', '-extfile', 'extensions', '-out', 'server.pem')
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(root / 'server.pem', root / 'server.key')
+            sni = []
+            ctx.set_servername_callback(lambda sock, hostname, original: sni.append(hostname))
+            def respond(sock, path):
+                if path == '/slow':
+                    sock.sendall(b'HTTP/1.1 200 OK\r\nX-Slow: ')
+                    for _ in range(30):
+                        sock.sendall(b'x')
+                        time.sleep(.03)
+                else:
+                    send(sock)
+            with upstream(respond, tls=ctx) as port:
+                untrusted = local_net(port)
+                with self.assertRaises(OSError):
+                    untrusted.fetch('https://trusted.invalid/')
+                trusted = local_net(port)
+                trusted._ssl_ctx.load_verify_locations(cafile=str(root / 'ca.pem'))
+                self.assertEqual(trusted.fetch('https://trusted.invalid/')[1], b'ok')
+                started = time.monotonic()
+                with self.assertRaises(OSError):
+                    trusted.fetch('https://trusted.invalid/slow', budget_s=.16)
+                self.assertLess(time.monotonic() - started, .5)
+                self.assertEqual(trusted.fetch('https://trusted.invalid/')[1], b'ok')
+                with self.assertRaises(OSError):
+                    trusted.fetch('https://wrong.invalid/')
+            self.assertIn('trusted.invalid', sni)
+            self.assertIn('wrong.invalid', sni)
 
 
 if __name__ == '__main__':

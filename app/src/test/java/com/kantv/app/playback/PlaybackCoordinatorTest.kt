@@ -11,9 +11,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    private val engine = FakeEngine()
+    private val scheduler = FakeScheduler()
+    private val states = mutableListOf<PlaybackUiState>()
+    private val primaryAndBackup = listOf(request("one", "primary"), request("one", "backup"))
+
     @Test fun firstFrameAndFrozenVideoNeverPromoteButStableMovingPicturesDo() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         var now = 0L
         val store = LocalRouteHealthStore(FakeSharedPreferences()) { now }
         val requests = listOf(request("tv"), request("tv", "second"))
@@ -23,19 +26,19 @@ class PlaybackCoordinatorTest {
             onPlaybackStable = store::recordStable,
         )
         coordinator.selectManualSource(requests.last())
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         assertEquals(requests, store.order(requests))
         now = 60_000L
         scheduler.runNextWithDelay(60_000L)
         assertEquals(requests, store.order(requests))
         coordinator.selectManualSource(requests.last())
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000))
         now += 60_000L
         scheduler.runNextWithDelay(60_000L)
         assertEquals(requests, store.order(requests))
         coordinator.selectManualSource(requests.last())
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         repeat(60) {
             now += 1_000L
             engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, now * 1_000))
@@ -47,8 +50,6 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun attemptFailureIncludesAutomaticSwitchTerminalAndCooldownButNeverManualOrInPlaceRetry() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         val attempts = mutableListOf<PlaybackRequest>()
         val feedback = mutableListOf<PlaybackRequest>()
         val first = request("tv")
@@ -78,7 +79,6 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun midPlaybackFailureIsSettledBeforeStartingTheNextSource() {
-        val engine = FakeEngine()
         val first = request("one").copy(hubUrlKey = "a".repeat(40), hubRoute = "hls-ts")
         val second = request("one", "backup").copy(hubUrlKey = "b".repeat(40), hubRoute = "hls-ts")
         val events = mutableListOf<String>()
@@ -97,15 +97,13 @@ class PlaybackCoordinatorTest {
             },
         )
         coordinator.select(listOf(first, second))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
         assertEquals(listOf("frame", "failed", "switched"), events)
         assertEquals(listOf(first, second), engine.playedRequests)
     }
 
     @Test fun manualSwitchAndRetryWithoutLeavingTheSourceDoNotReportNativeFailure() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         val failures = mutableListOf<PlaybackRequest>()
         val coordinator = PlaybackCoordinator(
             engineFactory = { engine }, scheduler = scheduler,
@@ -121,12 +119,10 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun exhaustedRebufferBudgetSwitchesThenEntersNativeCooldown() {
-        val engine = FakeEngine()
         val first = request("one")
         val second = request("one", "backup")
         val failed = mutableListOf<PlaybackRequest>()
         var now = 0L
-        val states = mutableListOf<PlaybackUiState>()
         val coordinator = PlaybackCoordinator(
             engineFactory = { engine }, scheduler = FakeScheduler(),
             policy = RecoveryPolicy(maxAutomaticReopens = 0),
@@ -139,7 +135,7 @@ class PlaybackCoordinatorTest {
         )
         coordinator.select(listOf(first, second))
         repeat(2) {
-            engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+            firstFrame()
             now += 20_000L
             engine.emit(PlaybackEvent.Loading(engine.lastSession))
             now += 26_000L
@@ -151,8 +147,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun manualSourceSelectionResolvesByIdentityAndReportsMissingRouteInsteadOfFallingBack() {
-        val engine = FakeEngine()
-        val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())
+        val coordinator = coordinator()
         val first = PlaybackRequest("one", "https://example.invalid/1.m3u8?sig=a", hubRoute = "hls", hubUrlKey = "key-1")
         val second = PlaybackRequest("one", "https://example.invalid/2.m3u8?sig=b", hubRoute = "flv", hubUrlKey = "key-2")
         val requests = listOf(first, second)
@@ -188,8 +183,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun onlyCurrentUnstartedSelectionCanBeResumed() {
-        val engine = FakeEngine()
-        val coordinator = coordinator(engine, FakeScheduler(), mutableListOf())
+        val coordinator = coordinator()
         val first = coordinator.beginSelection("one")
         assertTrue(coordinator.isSelectionPending(first))
         val other = coordinator.beginSelection("two")
@@ -223,7 +217,6 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun supersededLoadsCannotStartFeedbackAndSwitchesAreReportedOnce() {
-        val engine = FakeEngine()
         val switches = mutableListOf<PlaybackRequest>()
         val coordinator = PlaybackCoordinator(
             engineFactory = { engine }, scheduler = FakeScheduler(),
@@ -243,9 +236,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun manualNativePickDoesNotInheritThePreviousBackup() {
-        val engine = FakeEngine()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, FakeScheduler(), states)
+        val coordinator = coordinator()
         coordinator.select(listOf(request("one"), request("one", "backup")))
         coordinator.selectManualSource(request("one", "manual"))
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
@@ -254,22 +245,17 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun readyWithoutDisplayedFrameKeepsLoadingVisible() {
-        val engine = FakeEngine()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, FakeScheduler(), states)
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         engine.emit(PlaybackEvent.Ready(engine.lastSession))
         assertEquals(PlaybackUiState.Loading("one", OpeningStage.PREPARING), states.last())
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         assertEquals(PlaybackUiState.Ready("one"), states.last())
     }
 
     @Test
     fun fiftyRepeatedSelectionsDropAllOldSessionEvents() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
+        val coordinator = coordinator()
         val sessions = mutableListOf<Long>()
         repeat(50) {
             coordinator.select(request("same"))
@@ -286,10 +272,7 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun endedLiveStreamUsesTheSameBoundedRecoveryPolicy() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
+        val coordinator = coordinator()
         coordinator.select(PlaybackRequest("channel-a", "https://example.invalid/a.m3u8"))
 
         engine.emit(PlaybackEvent.Ended(engine.lastSession))
@@ -302,10 +285,7 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun staleErrorCannotReplaceNewChannelState() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         val oldSession = engine.lastSession
         coordinator.select(request("two"))
@@ -318,10 +298,7 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun exhaustedFastRecoveryKeepsExternalRouteSession() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         val session = engine.lastSession
 
@@ -341,8 +318,6 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun firstFrameSavesOnlyActiveChannel() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         val saved = mutableListOf<String>()
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { 0L },
@@ -352,18 +327,15 @@ class PlaybackCoordinatorTest {
         val oldSession = engine.lastSession
         coordinator.select(request("two"))
         engine.emit(PlaybackEvent.FirstFrame(oldSession))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
 
         assertEquals(listOf("two"), saved)
     }
 
     @Test
     fun authorizationFailureSwitchesSourceWithinStableRouteSession() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val primarySession = engine.lastSession
 
         engine.emit(PlaybackEvent.Error(primarySession, PlaybackErrorKind.AUTHORIZATION, 403))
@@ -377,10 +349,8 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun endedStreamSwitchesToNextSourceBeforeUsingRetryBudget() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
 
         engine.emit(PlaybackEvent.Ended(engine.lastSession))
 
@@ -391,11 +361,8 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun oldSourceDeadlineIsDroppedAfterFallback() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val primarySession = engine.lastSession
         engine.emit(PlaybackEvent.Loading(primarySession))
         val oldDeadline = scheduler.tasks.single { it.delayMs == 5_500L }.action
@@ -408,10 +375,8 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun prolongedBufferingAfterFirstFrameSwitchesToNextSource() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val primarySession = engine.lastSession
         engine.emit(PlaybackEvent.FirstFrame(primarySession))
         engine.emit(PlaybackEvent.Loading(primarySession))
@@ -425,14 +390,11 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun bufferingAfterFirstFrameIsDifferentFromInitialLoading() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val coordinator = coordinator(engine, scheduler, states)
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         val session = engine.lastSession
 
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         engine.emit(PlaybackEvent.Loading(session))
 
         assertEquals(PlaybackUiState.Buffering("one"), states.last())
@@ -440,12 +402,10 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun readyBeforeBufferingDeadlineKeepsCurrentSource() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         engine.emit(PlaybackEvent.Loading(session))
         engine.emit(PlaybackEvent.Ready(session))
 
@@ -455,10 +415,8 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun manualSourceSwitchExposesOneBasedLineNumberAndDoesNothingPastLastSource() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
 
         assertEquals(1, coordinator.sourceIndex)
         assertEquals(2, coordinator.sourceCount)
@@ -470,10 +428,8 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun firstFrameDeadlineWithBackupSwitchesImmediately() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val primarySession = engine.lastSession
         engine.emit(PlaybackEvent.Loading(primarySession))
 
@@ -485,12 +441,10 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun bufferingDeadlineCannotSwitchSourceWhilePaused() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         engine.emit(PlaybackEvent.Loading(session))
         val delayedAction = scheduler.tasks.first { it.delayMs == 25_000L }.action
 
@@ -502,12 +456,10 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun recoveryWaitingDuringPauseReopensWhenPlaybackResumes() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
 
         coordinator.pause()
@@ -519,16 +471,15 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun frozenVideoTriesAnotherKernelBeforeAnotherSource() {
-        val engine = FakeEngine().apply { alternativeAvailable = true }
-        val scheduler = FakeScheduler()
+        engine.alternativeAvailable = true
         var clock = 0L
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { clock },
             onStateChanged = { _ -> }, onFirstFrame = {},
         )
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        coordinator.select(primaryAndBackup)
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         // 画面持续不推进越过安全阀（15 秒）后才动手换内核。
         clock = 20_000L
 
@@ -541,15 +492,14 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun freezeCheckAtSixSecondsSchedulesTheFifteenSecondAction() {
-        val engine = FakeEngine().apply { alternativeAvailable = true }
-        val scheduler = FakeScheduler()
+        engine.alternativeAvailable = true
         var clock = 0L
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { clock },
             onStateChanged = {}, onFirstFrame = {},
         )
         coordinator.select(request("one"))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         clock = 6_000L
         scheduler.runNextWithDelay(6_000)
         assertEquals(0, engine.alternativeAttempts)
@@ -560,15 +510,14 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun pausedOrSupersededFreezeActionCannotRecover() {
-        val engine = FakeEngine().apply { alternativeAvailable = true }
-        val scheduler = FakeScheduler()
+        engine.alternativeAvailable = true
         var clock = 0L
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { clock },
             onStateChanged = {}, onFirstFrame = {},
         )
         coordinator.select(request("one"))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         clock = 6_000L
         scheduler.runNextWithDelay(6_000)
         val oldAction = scheduler.tasks.first { it.delayMs == 9_000L }.action
@@ -585,12 +534,11 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun continuingVideoProgressKeepsCurrentKernelAndSource() {
-        val engine = FakeEngine().apply { alternativeAvailable = true }
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
-        coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
+        engine.alternativeAvailable = true
+        val coordinator = coordinator()
+        coordinator.select(primaryAndBackup)
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         val oldDeadline = scheduler.tasks.first { it.delayMs == 6_000L }.action
         engine.emit(PlaybackEvent.VideoProgress(session, 1_000_000L))
 
@@ -602,11 +550,9 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun stablePlaybackTeachesEnginePreference() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
+        val coordinator = coordinator()
         coordinator.select(request("one"))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         // 「稳定」以画面为准：窗口内必须有真实画面推进，否则"播放器报就绪、画面冻着"的线
         // 会被误判为稳定并重置恢复预算（2026-09-17 实证的死循环）。
         engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000L))
@@ -622,8 +568,6 @@ class PlaybackCoordinatorTest {
      */
     @Test
     fun frozenPictureIsNeverTreatedAsStable() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         var clock = 0L
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { clock },
@@ -631,7 +575,7 @@ class PlaybackCoordinatorTest {
         )
         coordinator.select(request("one"))
         clock = 1_000L
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000L))
         // 画面从此不再推进；把时钟推过 60 秒稳定窗口（也已远超 6 秒冻结阈值）。
         clock = 61_000L
@@ -644,17 +588,14 @@ class PlaybackCoordinatorTest {
     /** 画面冻结时会真的进入恢复阶梯（不再是"检测到了但没有动作"）。 */
     @Test
     fun frozenPictureEnterSRecoveryInsteadOfSilence() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
         var clock = 0L
-        val states = mutableListOf<PlaybackUiState>()
         val coordinator = PlaybackCoordinator(
             engine, scheduler, elapsedRealtimeMs = { clock },
             onStateChanged = states::add, onFirstFrame = {},
         )
         coordinator.select(request("one"))
         clock = 1_000L
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.VideoProgress(engine.lastSession, 1_000L))
         clock = 20_000L  // 距上次推进 19 秒：已过 6 秒留痕阈值、也越过 15 秒动作安全阀
 
@@ -672,11 +613,9 @@ class PlaybackCoordinatorTest {
      */
     @Test
     fun candidateRefreshKeepsPlayingLineAndUsesFreshLineupForNextSwitch() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
+        val coordinator = coordinator()
         coordinator.select(request("one", "a"))
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
 
         val changed = coordinator.updateCandidates(
             listOf(request("one", "a"), request("one", "b")),
@@ -689,12 +628,10 @@ class PlaybackCoordinatorTest {
 
     @Test
     fun failureInvalidatesPendingStablePlaybackLearning() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val coordinator = coordinator(engine, scheduler, mutableListOf())
+        val coordinator = coordinator()
         coordinator.select(request("one"))
         val session = engine.lastSession
-        engine.emit(PlaybackEvent.FirstFrame(session))
+        firstFrame(session)
         val staleStableAction = scheduler.tasks.first { it.delayMs == 60_000L }.action
 
         engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.OFFLINE, 2001))
@@ -704,8 +641,6 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun trackChoicesBelongToTheActiveChannelAndAreClearedOnReplacement() {
-        val engine = FakeEngine()
-        val states = mutableListOf<PlaybackUiState>()
         val snapshots = mutableListOf<PlaybackTrackSnapshot?>()
         lateinit var coordinator: PlaybackCoordinator
         coordinator = PlaybackCoordinator(
@@ -738,9 +673,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun receivingMediaAdvancesOpeningButNeverClaimsAFrameWasDisplayed() {
-        val engine = FakeEngine()
-        val states = mutableListOf<PlaybackUiState>()
-        val c = coordinator(engine, FakeScheduler(), states)
+        val c = coordinator()
         c.select(request("one"))
         val old = engine.lastSession
         engine.emit(PlaybackEvent.Technical(old, PlaybackTechnicalUpdate.PreparingPlayback))
@@ -750,12 +683,14 @@ class PlaybackCoordinatorTest {
         c.select(request("two"))
         engine.emit(PlaybackEvent.Technical(old, PlaybackTechnicalUpdate.PreparingPlayback))
         assertEquals(PlaybackUiState.Loading("two"), states.last())
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.Technical(engine.lastSession, PlaybackTechnicalUpdate.PreparingPlayback))
         assertEquals(PlaybackUiState.Ready("two"), states.last())
     }
 
-    private fun exhaust(engine: FakeEngine, scheduler: FakeScheduler) {
+    private fun firstFrame(session: Long = engine.lastSession) = engine.emit(PlaybackEvent.FirstFrame(session))
+
+    private fun exhaust() {
         repeat(2) {
             engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
             scheduler.runNext()
@@ -764,13 +699,11 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun cooldownBacksOffAndCannotReviveAnOldChannel() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val c = coordinator(engine, scheduler, mutableListOf())
+        val c = coordinator()
         c.select(request("one"))
-        exhaust(engine, scheduler)
+        exhaust()
         scheduler.runNext()
-        exhaust(engine, scheduler)
+        exhaust()
         assertEquals(60_000L, scheduler.tasks.single().delayMs)
         val old = scheduler.tasks.single().action
         c.select(request("two"))
@@ -780,11 +713,9 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun cooldownPausesAndResumesWithoutImmediateReopen() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val c = coordinator(engine, scheduler, mutableListOf())
+        val c = coordinator()
         c.select(request("one"))
-        exhaust(engine, scheduler)
+        exhaust()
         val old = scheduler.tasks.single().action
         c.pause()
         assertTrue(scheduler.tasks.isEmpty())
@@ -797,14 +728,11 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun lateEventsCannotCancelCooldownAndStopCancelsIt() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val c = coordinator(engine, scheduler, states)
+        val c = coordinator()
         c.select(request("one"))
-        exhaust(engine, scheduler)
+        exhaust()
         val old = scheduler.tasks.single().action
-        engine.emit(PlaybackEvent.FirstFrame(engine.lastSession))
+        firstFrame()
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
         assertTrue(states.last() is PlaybackUiState.Failed)
         assertEquals(30_000L, scheduler.tasks.single().delayMs)
@@ -815,10 +743,7 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun unavailableAuthorizationDoesNotReconnectForever() {
-        val engine = FakeEngine()
-        val scheduler = FakeScheduler()
-        val states = mutableListOf<PlaybackUiState>()
-        val c = coordinator(engine, scheduler, states)
+        val c = coordinator()
         c.select(request("one"))
         engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.AUTHORIZATION, 403))
         c.pause()
@@ -828,11 +753,7 @@ class PlaybackCoordinatorTest {
         assertEquals(PlaybackUiState.Failed("one", PlaybackErrorKind.AUTHORIZATION), states.last())
     }
 
-    private fun coordinator(
-        engine: FakeEngine,
-        scheduler: FakeScheduler,
-        states: MutableList<PlaybackUiState>,
-    ) = PlaybackCoordinator(
+    private fun coordinator() = PlaybackCoordinator(
         engine, scheduler, elapsedRealtimeMs = { 0L },
         onStateChanged = states::add, onFirstFrame = {},
     )

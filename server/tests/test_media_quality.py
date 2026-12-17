@@ -2,16 +2,19 @@
 import json
 import random
 import socket
+import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from app import bitstream, schema
 from app.builder import OutputBuilder
-from app.db import Database, iso_plus_hours, iso_plus_seconds, utcnow
+from app.db import iso_plus_hours, iso_plus_seconds, utcnow
 from app.discovery import RepoMinerProvider, SourceDiscovery
 from app.health import HealthMonitor
 from app.hub import Hub
@@ -20,12 +23,15 @@ from app.net import NetClient, _resolve_pinned
 from app.parser import ChannelParser
 from app.status import StatusProvider
 from app.throughput import throughput_factor
-from app.verifier import (Verifier, _RoundExpired, _RoundNet, _media_phase, _sample, classify_verdict,
-                          media_score, probe, probe_m3u8)
+from app.verifier import (
+    Verifier, _RoundExpired, _RoundNet, _media_phase, _sample, classify_verdict, media_score,
+    probe, probe_m3u8,
+)
 from docker_private_sources_fixture import avc, make_ts_video, packet, rbsp, ue
-from offline_fixtures import HD_MEDIA, LICENSE, make_config
+from offline_fixtures import HD_MEDIA, LICENSE, ServerCase, make_config, migrated_db, minimal_config
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
+
 
 # Synthetic x265 SPS generated from a single solid colour frame.
 HEVC = bytes.fromhex('420101016000000300900000030000030099a001e020021c5965654a4c2f016808'
@@ -247,14 +253,10 @@ class TestBitstream(unittest.TestCase):
             self.assertEqual(bitstream.quality_label_for(*size), expected)
 
 
-class TestQuality(unittest.TestCase):
+class TestQuality(ServerCase):
     def setUp(self):
-        self.cfg = make_config()
-        self.addCleanup(self.cfg._offline_temporary_root.cleanup)
+        super().setUp()
         self.cfg.channels['channels'] = ['CCTV1']
-        self.db = Database(self.cfg.db_path)
-        self.addCleanup(self.db.close)
-        self.db.migrate()
         self.discovery = SourceDiscovery(self.cfg, self.db, None)
         self.health = HealthMonitor(self.cfg, self.db, FakeNet())
         self.verifier = Verifier(self.cfg, self.db, None)
@@ -2008,3 +2010,195 @@ class TestBroadcastTS(unittest.TestCase):
                              ('MPEG2', width, height, rate))
         self.assertIsNone(bitstream.parse_mpeg2_seq(seq[:-1]))
         self.assertIsNone(bitstream.parse_mpeg2_seq(b'\0\0\1\xb3' + bytes(4)))
+
+
+class TestMediaSnapshot(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = minimal_config()
+        self.cfg.settings['signed_url_params'] = ['sig']
+        self.db = migrated_db(str(Path(self.tmp.name) / 'test.sqlite'), self.cfg.settings)
+        self.discovery = SourceDiscovery(self.cfg, self.db, None)
+        self.entry = {'url': 'https://synthetic.invalid/a.mpd?sig=one', 'name': 'CCTV1',
+                      'origin': 'urllist:synthetic', 'container': 'dash', 'encryption': 'cenc',
+                      'drm': 'clearkey', 'kid': 'synthetic-kid', 'drm_key': 'synthetic-key',
+                      'keyformat': 'synthetic-format', 'caps_required': '{"dash":true}'}
+        self.discovery.ingest([self.entry], 'urllist:synthetic')
+        self.db.execute("UPDATE sources SET status='active', av='video', last_verified='2026-01-01', verdict_reason='ok'")
+        self.sid = self.row()['id']
+        self.db.execute('INSERT INTO lineups(channel_key,rank,source_id,updated_at) VALUES (?,?,?,?)', ('CCTV1', 1, self.sid, '2026-01-01'))
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def row(self):
+        return self.db.query_one('SELECT * FROM sources')
+
+    def test_same_url_metadata_change_invalidates_old_proof_and_lineup(self):
+        self.db.execute('UPDATE sources SET startup_ms=100, interlaced=0, first_idr_ms=50, '
+                        'av_pts_skew_ms=-10, audio_pts_jumps=4')
+        self.db.set_meta(f'slow_retry:{self.sid}', 'exhausted')
+        changed = dict(self.entry, drm='widevine', kid='new-kid', drm_key=None,
+                       encryption='cbcs', keyformat='new-format', caps_required='{"widevine":true}')
+        self.discovery.ingest([changed], changed['origin'])
+        row = self.row()
+        for field in ('container', 'drm', 'kid', 'drm_key', 'encryption', 'keyformat', 'caps_required'):
+            self.assertEqual(row[field], changed[field])
+        self.assertEqual(row['status'], 'candidate')
+        self.assertIsNone(row['av'])
+        for name in ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
+            self.assertIsNone(row[name], name)
+        self.assertIsNone(row['last_verified'])
+        self.assertIsNone(self.db.get_meta(f'slow_retry:{self.sid}'))
+        self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
+
+    def test_only_signature_rotation_keeps_verification_and_source_identity(self):
+        old = self.row()
+        self.discovery.ingest([dict(self.entry, url=self.entry['url'].replace('one', 'two'))], self.entry['origin'])
+        row = self.row()
+        self.assertEqual(row['id'], old['id'])
+        self.assertEqual(row['url_key'], old['url_key'])
+        self.assertEqual(row['last_verified'], old['last_verified'])
+        self.assertEqual(row['status'], 'active')
+
+    def test_plain_hls_preserves_probe_facts_and_revocation_does_not_loop(self):
+        plain = {'url': 'https://synthetic.invalid/plain', 'origin': 'urllist:plain', 'name': 'CCTV1'}
+        self.discovery.ingest([plain], plain['origin'])
+        self.db.execute("UPDATE sources SET status='active', av='video', container='hls', "
+                        "encryption='none', last_verified='2026-01-01' WHERE origin=?", (plain['origin'],))
+        self.discovery.ingest([plain], plain['origin'])
+        row = self.db.query_one('SELECT * FROM sources WHERE origin=?', (plain['origin'],))
+        self.assertEqual(row['status'], 'active')
+        self.assertEqual(row['container'], 'hls')
+        self.assertEqual(row['last_verified'], '2026-01-01')
+        revoked = {'url': self.entry['url'], 'origin': self.entry['origin'], 'name': 'CCTV1'}
+        self.discovery.ingest([revoked], revoked['origin'])
+        self.db.execute("UPDATE sources SET status='active', av='video', container='dash', "
+                        "encryption='none', last_verified='2026-02-01' WHERE id=?", (self.sid,))
+        self.discovery.ingest([revoked], revoked['origin'])
+        row = self.db.query_one('SELECT * FROM sources WHERE id=?', (self.sid,))
+        self.assertEqual(row['status'], 'active')
+        self.assertEqual(row['last_verified'], '2026-02-01')
+
+    def test_unchanged_container_declaration_preserves_probe_enrichment(self):
+        entry = {'url': 'https://synthetic.invalid/container-only',
+                 'origin': 'urllist:container', 'name': 'CCTV1', 'container': 'dash'}
+        self.discovery.ingest([entry], entry['origin'])
+        self.db.execute("UPDATE sources SET status='drm', av=NULL, drm='widevine', "
+                        "encryption='cenc', profile='need-key', last_verified='2026-01-01' "
+                        "WHERE origin=?", (entry['origin'],))
+        self.discovery.ingest([entry], entry['origin'])
+        row = self.db.query_one('SELECT * FROM sources WHERE origin=?', (entry['origin'],))
+        self.assertEqual(row['status'], 'drm')
+        self.assertEqual(row['drm'], 'widevine')
+        self.assertEqual(row['profile'], 'need-key')
+        self.assertEqual(row['last_verified'], '2026-01-01')
+
+    def test_signed_url_with_changed_key_replaces_entire_media_snapshot(self):
+        changed = dict(self.entry, url=self.entry['url'].replace('one', 'two'),
+                       drm='widevine', drm_key=None, kid='new-kid',
+                       encryption='cbcs', keyformat=None, caps_required='{"widevine":true}')
+        self.discovery.ingest([changed], changed['origin'])
+        row = self.row()
+        self.assertEqual(row['id'], self.sid)
+        self.assertEqual(row['url'], changed['url'])
+        self.assertEqual(row['drm'], 'widevine')
+        self.assertIsNone(row['drm_key'])
+        self.assertIsNone(row['keyformat'])
+        self.assertEqual(row['status'], 'candidate')
+        self.assertIsNone(row['last_verified'])
+
+    def test_cross_origin_new_url_with_explicit_media_is_one_new_snapshot(self):
+        before = self.row()
+        changed = dict(self.entry, origin='urllist:other',
+                       url=self.entry['url'].replace('one', 'two'), drm='widevine',
+                       encryption='cbcs', drm_key=None, kid='new-kid',
+                       keyformat=None, caps_required='{"widevine":true}')
+        self.discovery.ingest([changed], changed['origin'])
+        row = self.row()
+        self.assertEqual(row['id'], before['id'])
+        self.assertEqual(row['url_key'], before['url_key'])
+        self.assertEqual(row['url'], changed['url'])
+        self.assertEqual(row['origin'], changed['origin'])
+        self.assertEqual(row['drm'], 'widevine')
+        self.assertIsNone(row['drm_key'])
+        self.assertIsNone(row['keyformat'])
+        self.assertEqual(row['status'], 'candidate')
+        self.assertIsNone(row['last_verified'])
+        self.assertEqual(self.db.query('SELECT * FROM lineups'), [])
+
+    def test_cross_origin_signature_only_with_same_media_keeps_verification(self):
+        before = self.row()
+        rotated = dict(self.entry, origin='urllist:other',
+                       url=self.entry['url'].replace('one', 'two'))
+        self.discovery.ingest([rotated], rotated['origin'])
+        row = self.row()
+        self.assertEqual(row['id'], before['id'])
+        self.assertEqual(row['url'], rotated['url'])
+        self.assertEqual(row['url_key'], before['url_key'])
+        self.assertEqual(row['drm_key'], before['drm_key'])
+        self.assertEqual(row['status'], 'active')
+        self.assertEqual(row['last_verified'], before['last_verified'])
+
+    def test_removal_clears_same_origin_facts_but_other_origin_cannot_mix_them(self):
+        self.discovery.ingest([dict(self.entry, origin='urllist:other', drm='widevine')], 'urllist:other')
+        self.assertEqual(self.row()['drm'], 'clearkey')
+        self.discovery.ingest([{'url': self.entry['url'], 'origin': self.entry['origin'], 'name': 'CCTV1'}], self.entry['origin'])
+        self.assertIsNone(self.row()['drm'])
+        self.assertIsNone(self.row()['drm_key'])
+        self.assertEqual(self.row()['profile'], 'direct')
+        self.assertIsNone(self.row()['last_verified'])
+
+
+class TestThroughputEvidence(unittest.TestCase):
+    def test_final_base_is_used_at_every_master_depth_and_for_segment(self):
+        class Net:
+            ua = 'synthetic'
+            calls = []
+            def fetch_ex(self, url, **kwargs):
+                self.calls.append(url)
+                if len(self.calls) == 1:
+                    return 200, b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8', '', 'https://synthetic.invalid/redirected/master.m3u8'
+                if kwargs.get('require_complete'):
+                    return 200, b'segment', '', 'https://edge.invalid/media.ts'
+                return 200, b'#EXTM3U\n#EXTINF:4,\nsegment.ts', '', 'https://cdn.invalid/session/media.m3u8'
+        net = Net()
+        result = HealthMonitor(minimal_config(), None, net).probe_throughput({'container': 'hls', 'url': 'https://synthetic.invalid/initial'})
+        self.assertEqual(result[0], 1)
+        self.assertEqual(net.calls, ['https://synthetic.invalid/initial', 'https://synthetic.invalid/redirected/child.m3u8', 'https://cdn.invalid/session/segment.ts'])
+
+    def test_wall_clock_jump_does_not_inflate_segment_ratio(self):
+        """分片耗时用单调钟。墙上时钟在下载期间前跳不得把快线算成慢于实时。"""
+        class Net:
+            ua = 'synthetic'
+
+            def fetch_ex(self, url, **kwargs):
+                if kwargs.get('require_complete'):
+                    wall[0] += 30.0
+                    mono[0] += 0.5
+                    return 200, b'segment-bytes', '', url
+                return 200, b'#EXTM3U\n#EXTINF:4.0,\nseg.ts', '', url
+
+        wall = [1_000_000.0]
+        mono = [10_000.0]
+        net = Net()
+        with mock.patch('app.health.time.time', side_effect=lambda: wall[0]), \
+                mock.patch('app.health.time.monotonic', side_effect=lambda: mono[0]):
+            ok, ratio, _seg_ms, download_ms, _reason = HealthMonitor(
+                minimal_config(), None, net).probe_throughput(
+                    {'container': 'hls', 'url': 'https://synthetic.invalid/a.m3u8'})
+        self.assertEqual(ok, 1)
+        self.assertEqual(download_ms, 500)
+        self.assertLess(ratio, 1.0)
+
+    def test_prefix_without_completion_evidence_is_not_a_success(self):
+        class Net:
+            ua = 'synthetic'
+            def fetch(self, url, **kwargs):
+                return (200, b'#EXTM3U\n#EXTINF:4,\nseg.ts', '') if 'm3u8' in url else (200, b'abcd', '')
+        cfg = minimal_config()
+        cfg.settings['health']['throughput_max_bytes'] = 4
+        result = HealthMonitor(cfg, None, Net()).probe_throughput({'container': 'hls', 'url': 'https://synthetic.invalid/a.m3u8'})
+        self.assertEqual(result[0], 0)
+        self.assertIsNone(result[1])

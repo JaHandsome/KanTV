@@ -5,24 +5,37 @@
 """
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from offline_fixtures import write_test_config  # noqa: E402
-from app.config import Config                                          # noqa: E402
-from app.db import Database, utcnow  # noqa: E402
-from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, SCHEMA_VERSION, _apply_ddl_v5,
-                        _post_migrate_v5)  # noqa: E402
-from app.discovery import (CLEARKEY_KEYFORMAT, DASH_CLEARKEY_CAPS,     # noqa: E402
-                           SourceDiscovery, UrlListProvider)
-from app.parser import ChannelParser, clearkey_kid                     # noqa: E402
+from app import urlkey
+from app.builder import OutputBuilder
+from app.config import Config
+from app.db import Database, utcnow
+from app.discovery import (
+    CLEARKEY_KEYFORMAT, DASH_CLEARKEY_CAPS, RepoMinerProvider, RepoProvider, SourceDiscovery,
+    UrlListProvider,
+)
+from app.net import NetClient
+from app.parser import ChannelParser, Entry, clearkey_kid
+from app.schema import DDL_V1, DDL_V2, DDL_V3, DDL_V4, SCHEMA_VERSION, _apply_ddl_v5, _post_migrate_v5
+from offline_fixtures import (
+    ConfigCase, DRM_PLAYLIST, DatabasePathCase, KEY_B64 as K_B64, KID_B64, RecordingNet,
+    ServerCase, insert_source, migrated_db, write_test_config,
+)
+from tools.renormalize_channels import renormalize
+
 
 SETTINGS = {
     'signed_url_params': ['expires', 'token', 'sign'],
@@ -92,10 +105,6 @@ class _FlakyNet(_StubNet):
             self._failed = True
             raise OSError('temporary')
         return self.body
-
-
-def _copy_config(root):
-    write_test_config(root)
 
 
 # --------------------------- parse_kodiprop / kid_hex ---------------------------
@@ -174,21 +183,16 @@ class TestParseKodiprop(unittest.TestCase):
 
 
 # --------------------------- UrlListProvider ---------------------------
-class TestUrlListProvider(unittest.TestCase):
+class UrlListCase(ConfigCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-urllist-')
-        _copy_config(self.tmp)
-        self.cfg = Config(self.tmp)
+        super().setUp()
         from app import discovery
-        discovery._URL_LIST_LAST_FETCH.clear()
-        discovery._URL_LIST_FAILURES.clear()
+        for cache in (discovery._URL_LIST_LAST_FETCH, discovery._URL_LIST_FAILURES):
+            cache.clear()
+            self.addCleanup(cache.clear)
 
-    def tearDown(self):
-        from app import discovery
-        discovery._URL_LIST_LAST_FETCH.clear()
-        discovery._URL_LIST_FAILURES.clear()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
+class TestUrlListProvider(UrlListCase):
     def _lists(self, lst):
         self.cfg.url_lists['lists'] = lst
 
@@ -301,8 +305,7 @@ class TestUrlListProvider(unittest.TestCase):
                 return self.body
 
         net = _SelectiveNet(FAKE_M3U.encode())
-        db = Database(self.cfg.db_path)
-        db.migrate(self.cfg.settings)
+        db = migrated_db(self.cfg.db_path, self.cfg.settings)
         self.addCleanup(db.close)
         self._lists([
             {'id': 'bad', 'url': 'http://list/bad.m3u', 'enabled': True, 'refresh_minutes': 10},
@@ -342,27 +345,15 @@ class TestUrlListProvider(unittest.TestCase):
 
 
 # --------------------------- ingest 透传 + 签名轮换刷新 ---------------------------
-class TestIngestDrmPassthrough(unittest.TestCase):
+class TestIngestDrmPassthrough(UrlListCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-urllist-db-')
-        _copy_config(self.tmp)
-        self.cfg = Config(self.tmp)
-        from app import discovery
-        discovery._URL_LIST_LAST_FETCH.clear()
-        discovery._URL_LIST_FAILURES.clear()
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
+        super().setUp()
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
+        self.addCleanup(self.db.close)
         self.net = _StubNet(FAKE_M3U.encode())
         self.disc = SourceDiscovery(self.cfg, self.db, self.net)
         self.cfg.url_lists['lists'] = [{'id': 'x', 'url': 'http://list/x.m3u',
                                         'enabled': True}]
-
-    def tearDown(self):
-        from app import discovery
-        discovery._URL_LIST_LAST_FETCH.clear()
-        discovery._URL_LIST_FAILURES.clear()
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _collect_ingest(self, m3u):
         self.net.body = m3u.encode()
@@ -417,14 +408,7 @@ def _make_v5(db, settings):
     db.conn.commit()
 
 
-class TestDdlV6(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-v6-')
-        self.path = os.path.join(self.tmp, 't.db')
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
+class TestDdlV6(DatabasePathCase):
     def test_v5_to_v6_adds_drm_key_null_and_idempotent(self):
         db = Database(self.path)
         _make_v5(db, SETTINGS)
@@ -446,6 +430,615 @@ class TestDdlV6(unittest.TestCase):
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
         self.assertEqual(len(db.query('PRAGMA table_info(sources)')), 46)
         db.close()
+
+
+class TestIngestBatch(ServerCase):
+    """P0-4（discovery 侧）：批量入库语义保持。"""
+
+    def setUp(self):
+        super().setUp()
+        self.disc = SourceDiscovery(self.cfg, self.db, NetClient(self.cfg))
+
+    @staticmethod
+    def _entry(url, key='CCTV1'):
+        return {'url': url, 'name': key, 'channel_key': key, 'status': 'candidate',
+                'av': None, 'origin': 'seed', 'score': 10}
+
+    def test_counts_dedup_and_blacklist(self):
+        entries = [self._entry('http://a.example/1.m3u8'),
+                   self._entry('http://a.example/1.m3u8'),          # 同批重复
+                   self._entry('http://39.134.99.99/iptv/CCTV1.m3u8')]  # 黑名单网关
+        new, dup, blocked = self.disc.ingest(entries, 'seed')
+        self.assertEqual(new, 2)                    # 含黑名单（入库但 status=blacklisted）
+        self.assertEqual(blocked, 1)
+        rows = self.db.query('SELECT url, status FROM sources ORDER BY id')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r for r in rows if r['status'] == 'blacklisted'][0]['url'],
+                         'http://39.134.99.99/iptv/CCTV1.m3u8')
+
+    def test_reingest_refreshes_last_seen(self):
+        self.disc.ingest([self._entry('http://a.example/1.m3u8')], 'seed')
+        time.sleep(1.1)
+        new, dup, _ = self.disc.ingest([self._entry('http://a.example/1.m3u8')], 'seed')
+        self.assertEqual((new, dup), (0, 1))
+        row = self.db.query_one('SELECT first_seen, last_seen FROM sources')
+        self.assertGreater(row['last_seen'], row['first_seen'])
+
+    def test_entry_namedtuple_path(self):
+        new, _, _ = self.disc.ingest(
+            [Entry('CCTV2', '央视', 'http://b.example/2.m3u8', None)], 'repo:x@main')
+        self.assertEqual(new, 1)
+        row = self.db.query_one("SELECT channel_key FROM sources WHERE url LIKE '%b.example%'")
+        self.assertEqual(row['channel_key'], 'CCTV2')     # 频道归一化生效
+
+    def test_chunked_query_over_500(self):
+        big = [self._entry('http://c.example/%d.m3u8' % i) for i in range(1200)]
+        new, _, _ = self.disc.ingest(big, 'seed')
+        self.assertEqual(new, 1200)
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) c FROM sources')['c'], 1200)
+
+
+class RepositoryCase(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.db = migrated_db(os.path.join(self.tmp, 't.db'))
+        self.addCleanup(self.db.close)
+
+    def add_repo(self, name):
+        self.db.execute(
+            "INSERT OR IGNORE INTO repos(repo, branch, path, channel, enabled, note)"
+            " VALUES (?,'main','live.m3u','jsdelivr',1,'')", (name,))
+
+
+class TestRenormalize(RepositoryCase):
+    """存量源重归一化：认领 / 跳过 / 幂等 / dry-run 不写库。"""
+
+    def setUp(self):
+        super().setUp()
+        self.parser = ChannelParser(self.cfg)
+
+    def _insert(self, name, url):
+        stamp = '2026-09-08T00:00:00Z'
+        insert_source(self.db, url, '', url_hash=urlkey.url_hash(url), channel_name=name,
+                      score=10.0, first_seen=stamp, last_seen=stamp)
+
+    def test_claim_and_skip(self):
+        self._insert('第一财经频道', 'http://a.example/1.m3u8')
+        self._insert('TVBS欢乐台', 'http://a.example/2.m3u8')
+        self._insert('猫和老鼠', 'http://a.example/3.m3u8')
+        scanned, n, _ = renormalize(self.db, self.parser)
+        self.assertEqual(scanned, 3)
+        self.assertEqual(n, 2)
+        rows = {r['channel_name']: r['channel_key'] for r in self.db.query(
+            'SELECT channel_name, channel_key FROM sources')}
+        self.assertEqual(rows['第一财经频道'], '第一财经')
+        self.assertEqual(rows['TVBS欢乐台'], 'TVBS')
+        self.assertEqual(rows['猫和老鼠'], '')
+
+    def test_idempotent_and_dry_run(self):
+        self._insert('第一财经频道', 'http://a.example/1.m3u8')
+        renormalize(self.db, self.parser)
+        _scanned, n2, _ = renormalize(self.db, self.parser)
+        self.assertEqual(n2, 0)          # 第二次无可认领（幂等）
+        self._insert('TVBS欢乐台', 'http://a.example/2.m3u8')
+        _s, n3, _ = renormalize(self.db, self.parser, dry_run=True)
+        self.assertEqual(n3, 1)          # dry-run 仍可统计
+        row = self.db.query_one(
+            "SELECT channel_key FROM sources WHERE channel_name='TVBS欢乐台'")
+        self.assertEqual(row['channel_key'], '')  # dry-run 未写库
+
+
+class FakeMinerNet(object):
+    """离线假网络：按 URL 返回预置字节或抛异常。"""
+
+    def __init__(self, bodies):
+        self.bodies = bodies
+
+    def jsdelivr_url(self, repo, branch, path):
+        return 'https://cdn.jsdelivr.net/gh/%s@%s/%s' % (repo, branch, path)
+
+    def ghproxy_url(self, repo, branch, path):
+        return 'https://gh-proxy.com/https://raw.githubusercontent.com/%s/%s/%s' % (
+            repo, branch, path)
+
+    def fetch(self, url, ua=None, limit=None, timeout=None):
+        v = self.bodies[url]
+        if isinstance(v, Exception):
+            raise v
+        return (200, v, 'text/plain')   # 与 NetClient.fetch 三元组契约一致
+
+    def fetch_retry(self, url, **_kw):
+        return self.fetch(url)[1]   # 与 NetClient.fetch_retry 契约一致：返回 body bytes
+
+
+README = """
+# Hub 仓库
+- 直链A: https://raw.githubusercontent.com/newa/repo/main/live.m3u
+- 直链B: https://cdn.jsdelivr.net/gh/newb/repo@master/tv/iptv.m3u
+- 自引用: https://raw.githubusercontent.com/hub/repo/main/self.m3u
+- 已知仓: https://raw.githubusercontent.com/hub/repo/main/live.m3u
+- 直链A重复: https://raw.githubusercontent.com/newa/repo/main/live.m3u
+"""
+
+
+HOME_README = """
+# Hub2 仓库
+- 主页推荐: [YueChan](https://github.com/newc/repo)
+- blob 形态: https://github.com/newd/repo/blob/main/live.m3u
+- 镜像直链: https://testingcf.jsdelivr.net/gh/newe/repo@main/itvlist.m3u
+- 自身主页: https://github.com/hub/repo
+- 尾随斜杠(不认): https://github.com/newf/repo/
+- 主页重复: https://github.com/newc/repo
+"""
+
+
+HOME_LIST_JSON = ('{"type":"gh","name":"newc/repo","files":['
+                  '{"type":"file","name":"IPTV.m3u","size":100},'
+                  '{"type":"file","name":"README.md","size":10},'
+                  '{"type":"file","name":"GNTV.m3u","size":50},'
+                  '{"type":"file","name":"Global.m3u","size":50},'
+                  '{"type":"file","name":"Radio.m3u","size":50}'
+                  ']}').encode('utf-8')
+
+
+M3U_OK = ('#EXTM3U\n#EXTINF:-1,CCTV1\nhttp://a.example/1.m3u8\n'
+          '#EXTINF:-1,CCTV2\nhttp://a.example/2.m3u8\n'
+          '#EXTINF:-1,CCTV3\nhttp://a.example/3.m3u8\n')
+
+
+class TestRepoProviderContract(RepositoryCase):
+    """通道契约：collect 返回 [(origin, entries)]，单仓失败不中断。"""
+
+    def setUp(self):
+        super().setUp()
+        self.net = FakeMinerNet({
+            'https://cdn.jsdelivr.net/gh/ok/repo@main/live.m3u':
+                M3U_OK.encode('utf-8'),
+        })
+        self.add_repo('ok/repo')
+        self.add_repo('dead/repo')
+
+    def test_collect_groups_and_error_isolation(self):
+        prov = RepoProvider(self.cfg, self.db, self.net)
+        groups = prov.collect()
+        self.assertEqual(len(groups), 1)
+        origin, entries = groups[0]
+        self.assertEqual(origin, 'jsdelivr:ok/repo@main')
+        self.assertEqual(len(entries), 3)
+        dead = self.db.query_one("SELECT * FROM repos WHERE repo='dead/repo'")
+        self.assertIsNotNone(dead['last_fetch'])
+        self.assertIsNone(dead['last_ok'])
+        ok = self.db.query_one("SELECT * FROM repos WHERE repo='ok/repo'")
+        self.assertIsNotNone(ok['last_ok'])
+
+    def test_parallel_fetch_and_jsdelivr_fallback_warning_level(self):
+        """RepoProvider 并发拉取仓库，jsDelivr 失败切 ghproxy 成功时仅记 WARNING（非 ERROR）。"""
+        import threading
+        self.db.execute('DELETE FROM repos')
+        for name in ('p1/repo', 'p2/repo', 'fb/repo'):
+            self.db.execute(
+                "INSERT INTO repos(repo, branch, path, channel, enabled, note)"
+                " VALUES (?,'main','live.m3u','jsdelivr',1,'')", (name,))
+        self.cfg.settings['limits']['net_concurrency'] = 4
+        barrier = threading.Barrier(2, timeout=3.0)
+
+        class ParallelFallbackNet(FakeMinerNet):
+            def fetch(self, url, ua=None, limit=None, timeout=None):
+                if 'p1/repo' in url or 'p2/repo' in url:
+                    barrier.wait()   # 串行执行必然超时，通过即证明真实并发
+                    return (200, M3U_OK.encode('utf-8'), 'text/plain')
+                if 'cdn.jsdelivr.net' in url and 'fb/repo' in url:
+                    raise OSError('jsdelivr timeout')
+                if 'gh-proxy.com' in url and 'fb/repo' in url:
+                    return (200, M3U_OK.encode('utf-8'), 'text/plain')
+                raise OSError('unexpected: ' + url)
+
+        prov = RepoProvider(self.cfg, self.db, ParallelFallbackNet({}))
+        with self.assertLogs('discovery', level='WARNING') as logs:
+            groups = prov.collect()
+        origins = {o for o, _ in groups}
+        self.assertEqual(origins, {'jsdelivr:p1/repo@main', 'jsdelivr:p2/repo@main',
+                                   'jsdelivr:fb/repo@main'})
+        fb_records = [r for r in logs.records if 'fb/repo' in r.getMessage()]
+        self.assertTrue(fb_records)
+        self.assertTrue(all(r.levelname == 'WARNING' for r in fb_records))
+
+
+class TestRepoMiner(RepositoryCase):
+    """挖矿：提取/过滤/校验/限量入库。"""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.settings['discovery']['miner_enabled'] = True
+        self.net = FakeMinerNet({
+            'https://cdn.jsdelivr.net/gh/hub/repo@main/README.md':
+                README.encode('utf-8'),
+            'https://cdn.jsdelivr.net/gh/newa/repo@main/live.m3u':
+                M3U_OK.encode('utf-8'),
+            'https://cdn.jsdelivr.net/gh/newb/repo@master/tv/iptv.m3u':
+                RuntimeError('404'),
+        })
+        self.add_repo('hub/repo')
+
+    def test_extract_candidates_filters_self_and_known(self):
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        known = {('hub/repo', 'main', 'live.m3u')}
+        cands = miner.extract_candidates(README, 'hub/repo', 'main', known)
+        self.assertEqual(cands, [('newa/repo', 'main', 'live.m3u'),
+                                 ('newb/repo', 'master', 'tv/iptv.m3u')])
+
+    def test_collect_validates_and_limits(self):
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        with patch.object(self.db, 'query', wraps=self.db.query) as query:
+            added = miner.collect()
+        self.assertEqual(sum('FROM repos' in call.args[0] for call in query.call_args_list), 2)
+        self.assertEqual(added, 1)   # newa 校验通过; newb 404 被拒
+        rows = self.db.query("SELECT * FROM repos WHERE repo LIKE 'new%'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['repo'], 'newa/repo')
+        self.assertEqual(rows[0]['enabled'], 1)
+        self.assertIn('miner:', rows[0]['note'])
+        # 幂等：再挖一轮，README 候选已在 known 中，不再新增
+        self.assertEqual(miner.collect(), 0)
+
+    def test_disabled_miner_is_noop(self):
+        self.cfg.settings['discovery']['miner_enabled'] = False
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        self.assertEqual(miner.collect(), 0)
+
+
+class TestRepoMinerHomeAndMirror(RepositoryCase):
+    """挖矿 2026-09-08 扩展：主页形态 + 镜像域名直链 + 主页展开入库。"""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.settings['discovery']['miner_enabled'] = True
+        self.net = FakeMinerNet({
+            'https://cdn.jsdelivr.net/gh/hub/repo@main/README.md':
+                HOME_README.encode('utf-8'),
+            'https://cdn.jsdelivr.net/gh/newd/repo@main/live.m3u':
+                M3U_OK.encode('utf-8'),
+            'https://cdn.jsdelivr.net/gh/newe/repo@main/itvlist.m3u':
+                M3U_OK.encode('utf-8'),
+            'https://data.jsdelivr.com/v1/packages/gh/newc/repo@main':
+                HOME_LIST_JSON,
+            'https://cdn.jsdelivr.net/gh/newc/repo@main/IPTV.m3u':
+                M3U_OK.encode('utf-8'),
+        })
+        self.add_repo('hub/repo')
+
+    def test_extract_home_and_mirror_candidates(self):
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        known = {('hub/repo', 'main', 'live.m3u')}
+        cands = miner.extract_candidates(HOME_README, 'hub/repo', 'main', known)
+        # 按 _MINER_PATTERNS 顺序(jsDelivr 先于 blob) + 主页候选殿后;
+        # 尾随斜杠/自身主页/重复主页均排除
+        self.assertEqual(cands, [('newe/repo', 'main', 'itvlist.m3u'),
+                                 ('newd/repo', 'main', 'live.m3u'),
+                                 ('newc/repo', '', '')])
+
+    def test_collect_home_expansion_ingests_repo(self):
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        added = miner.collect()
+        # 主页展开默认每仓每轮只收 1 个文件(根目录首个 m3u: IPTV.m3u);
+        # blob/镜像两个直链候选也各自入库
+        self.assertEqual(added, 3)
+        rows = {r['repo']: (r['branch'], r['path'], r['enabled'])
+                for r in self.db.query("SELECT * FROM repos WHERE repo LIKE 'new%'")}
+        self.assertEqual(rows['newc/repo'], ('main', 'IPTV.m3u', 1))
+        self.assertEqual(rows['newd/repo'], ('main', 'live.m3u', 1))
+        self.assertEqual(rows['newe/repo'], ('main', 'itvlist.m3u', 1))
+        self.assertIn('home展开', self.db.query_one(
+            "SELECT note FROM repos WHERE repo='newc/repo'")['note'])
+        # 幂等：同 repo 已在表, 再挖不重复入库
+        self.assertEqual(miner.collect(), 0)
+
+    def test_expand_home_takes_first_m3u_capped_at_3(self):
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        out = miner._expand_home('newc/repo')
+        self.assertEqual(out, [('main', 'IPTV.m3u'), ('main', 'GNTV.m3u'),
+                               ('main', 'Global.m3u')])   # 根目录清单文件, 上限 3, README 排除
+
+    def test_disabled_repo_readme_still_mined(self):
+        """禁用仓库(last_ok 非空)的 README 仍可作挖矿入口。"""
+        self.db.execute(
+            "UPDATE repos SET enabled=0, last_ok='2026-09-08T00:00:00' "
+            "WHERE repo='hub/repo'")
+        miner = RepoMinerProvider(self.cfg, self.db, self.net)
+        added = miner.collect()
+        self.assertGreaterEqual(added, 1)   # 禁用仓库的 README 候选仍被提取入库
+
+
+class TestDiscoveryRunOffline(RepositoryCase):
+    """run() 聚合：挖矿异常不杀整轮，仓库通道正常入库。"""
+
+    def test_run_survives_miner_crash(self):
+        class BoomNet(FakeMinerNet):
+            def fetch(self, url, **kw):
+                raise RuntimeError('boom')
+        self.add_repo('hub/repo')
+        disc = SourceDiscovery(self.cfg, self.db, BoomNet({}))
+        stats = disc.run()   # 不应抛异常
+        self.assertIn('discovered', stats)
+
+
+class TestEnabledGate(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.url_lists = {'lists': [
+            {'id': 'disabled', 'url': 'https://disabled.example.invalid/list.m3u',
+             'enabled': False},
+            {'id': 'enabled', 'url': 'https://enabled.example.invalid/list.m3u',
+             'enabled': True},
+        ]}
+
+    def test_disabled_lists_zero_network(self):
+        lists = self.cfg.url_lists['lists']
+        disabled = {it['url'] for it in lists if not it.get('enabled')}
+        enabled = {it['url'] for it in lists if it.get('enabled')}
+        # 同时包含禁用和启用条目，独立于部署清单的内容与顺序。
+        self.assertTrue(disabled, '前置：合成配置包含禁用清单')
+        self.assertTrue(enabled, '前置：合成配置包含启用清单')
+        net = RecordingNet()
+        UrlListProvider(self.cfg, net).collect()
+        self.assertFalse(disabled & set(net.requested),
+                         'enabled=false 的清单不得产生任何网络请求: %s' % net.requested)
+        self.assertEqual(enabled & set(net.requested), enabled,
+                         'enabled=true 的清单应全部进入拉取流程（桩内无响应体不影响判定）')
+
+    def test_run_level_urllist_channel_makes_no_request(self):
+        """run() 级：即便仓库/挖矿通道被桩掉，禁用清单 URL 也不得被请求。"""
+        net = RecordingNet()
+        disc = SourceDiscovery(self.cfg, Database(self.cfg.db_path), net)
+        disc.db.migrate(self.cfg.settings)
+        urls = {it['url'] for it in self.cfg.url_lists['lists']
+                if not it.get('enabled')}
+
+        orig_repo = __import__('app.discovery', fromlist=['RepoProvider']).RepoProvider
+        orig_miner = RepoMinerProvider
+
+        class _NoRepo(object):
+            def __init__(self, *a, **k):
+                pass
+
+            def collect(self):
+                return []
+
+        class _NoMiner(object):
+            def __init__(self, *a, **k):
+                pass
+
+            def collect(self):
+                return 0
+
+        import app.discovery as D
+        D.RepoProvider = _NoRepo
+        D.RepoMinerProvider = _NoMiner
+        try:
+            disc.run()
+        finally:
+            D.RepoProvider = orig_repo
+            D.RepoMinerProvider = orig_miner
+            disc.db.close()
+        self.assertFalse(urls & set(net.requested),
+                         '禁用的清单 URL 不得出现在任何请求中: %s' % net.requested)
+
+
+class TestMinerRedline(unittest.TestCase):
+    SRC = open(os.path.join(ROOT, 'app', 'discovery.py'), encoding='utf-8').read()
+
+    def _slice(self, start, end):
+        i = self.SRC.index(start)
+        j = self.SRC.index(end, i)
+        return self.SRC[i:j]
+
+    def test_patterns_block_has_no_mpd_xml_json(self):
+        block = self._slice('_MINER_PATTERNS = (', 'def parse_playlist')
+        for bad in ('.mpd', '.xml', '.json', 'mpd', 'xml', 'json'):
+            self.assertNotIn(bad, block, '红线块不得出现 %s' % bad)
+        # 3 条正则的扩展名 alternation 必须恰为 m3u|m3u8|txt
+        self.assertEqual(block.count('m3u|m3u8|txt'), 3)
+        self.assertIn(r'\.(?:m3u|m3u8|txt)', block)
+
+    def test_expand_home_only_playlist_exts(self):
+        block = self._slice('def _expand_home(self, repo):', '# ---------- 校验')
+        # 候选过滤只认这三个扩展名（json 一词可出现在 json.loads 解析 API 响应处，故只查字面扩展名）
+        self.assertIn("n.lower().endswith(('.m3u', '.m3u8', '.txt'))", block)
+        for bad in ('.mpd', '.xml', '.json'):
+            self.assertNotIn(bad, block, '_expand_home 扩展名过滤不得含 %s' % bad)
+
+    def test_parse_playlist_only_m3u(self):
+        block = self._slice('def parse_playlist(parser, text, path):', 'class SeedProvider')
+        for bad in ('.mpd', '.xml', '.json'):
+            self.assertNotIn(bad, block, 'parse_playlist 不得出现 %s' % bad)
+        self.assertIn("('.m3u', '.m3u8')", block)
+
+    def test_behavior_mpd_xml_json_not_mined(self):
+        """行为级：README 里的 .mpd/.xml/.json 直链不得被提取为候选。"""
+        tmp = tempfile.mkdtemp(prefix='qa2-miner-')
+        write_test_config(tmp)
+        cfg = Config(tmp)
+        db = migrated_db(os.path.join(tmp, 'data', 't.db'), cfg.settings)
+        miner = RepoMinerProvider(cfg, db, RecordingNet())
+        text = (
+            'a https://raw.githubusercontent.com/u/r/main/a.m3u\n'
+            'b https://raw.githubusercontent.com/u/r/main/b.mpd\n'
+            'c https://raw.githubusercontent.com/u/r/main/c.json\n'
+            'd https://raw.githubusercontent.com/u/r/main/d.xml\n'
+            'e https://raw.githubusercontent.com/u/r/main/e.txt\n')
+        cands = miner.extract_candidates(text, 'self/repo', 'main', set())
+        paths = [p for _r, _b, p in cands]
+        self.assertTrue(any(p.endswith('.m3u') for p in paths))
+        self.assertTrue(any(p.endswith('.txt') for p in paths))
+        for p in paths:
+            self.assertFalse(p.endswith(('.mpd', '.json', '.xml')),
+                             '不得提取非白名单扩展名: %s' % p)
+        db.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestKeyBytesFidelitySyntheticEntry(ConfigCase):
+    """翡翠台(tvb-id=J)：parse_kodiprop -> _entries -> ingest -> builder 渲染，逐字节。"""
+
+    def setUp(self):
+        self.text = DRM_PLAYLIST
+        super().setUp()
+        self.cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
+
+    def _raw_entry(self):
+        """从清单原文取 翡翠台 的 (url, raw_k, raw_kid, raw_license_key)。"""
+        lines = [l.rstrip('\r') for l in self.text.splitlines()]
+        for i, ln in enumerate(lines):
+            if ln.startswith('#EXTINF') and ln.split(',')[-1].strip() == '翡翠台':
+                lk = url = None
+                for j in range(i + 1, min(i + 8, len(lines))):
+                    if lines[j].startswith('#KODIPROP:') and 'license_key=' in lines[j]:
+                        lk = lines[j].split('license_key=', 1)[1]
+                    elif not lines[j].startswith('#') and lines[j].startswith('http'):
+                        url = lines[j]
+                        break
+                return url, lk
+        return None, None
+
+    def test_four_stage_byte_fidelity(self):
+        url, raw_lk = self._raw_entry()
+        self.assertIsNotNone(url)
+        self.assertIsNotNone(raw_lk)
+        self.assertNotEqual(K_B64, K_B64.lower(), '前置：该合成密钥必须含大写，能检出大小写折叠')
+        # 从**原文**抠 k/kid（不经任何解析）
+        raw_k = re.search(r'"k"\s*:\s*"([^"]*)"', raw_lk).group(1)
+        raw_kid = re.search(r'"kid"\s*:\s*"([^"]*)"', raw_lk).group(1)
+        self.assertEqual(raw_k, K_B64)
+        self.assertEqual(raw_kid, KID_B64)
+
+        # 环节1：parse_kodiprop
+        props = ChannelParser.parse_kodiprop(self.text)
+        self.assertIn(url, props)
+        self.assertEqual(props[url]['license_key'], raw_lk)              # 原始串原样
+        obj = props[url]['license_key_obj']
+        self.assertEqual(obj['keys'][0]['k'], raw_k)
+        self.assertEqual(obj['keys'][0]['kid'], raw_kid)
+
+        # 环节2：UrlListProvider._entries（真实映射）+ SourceDiscovery.ingest（真实落库）
+        list_item = {'id': 'tvb-xiaotan', 'url': 'x', 'enabled': True}
+        entries = UrlListProvider(self.cfg, RecordingNet())._entries(list_item, self.text)
+        rec = next(e for e in entries if e['url'] == url)
+        self.assertEqual(rec['drm'], 'clearkey')
+        self.assertEqual(rec['drm_key'], raw_lk)                          # 未改写
+        self.assertEqual(rec['kid'], ChannelParser.kid_hex(raw_kid))
+        db = migrated_db(self.cfg.db_path, self.cfg.settings)
+        disc = SourceDiscovery(self.cfg, db, RecordingNet())
+        disc.ingest(entries, 'urllist:tvb-xiaotan')
+        row = db.query_one('SELECT * FROM sources WHERE url=?', (url,))
+        self.assertIsNotNone(row)
+        self.assertEqual(row['drm_key'], raw_lk)                         # 落库逐字节
+        self.assertEqual(row['kid'], ChannelParser.kid_hex(raw_kid))
+        self.assertEqual(row['drm'], 'clearkey')
+
+        # 环节3：builder 渲染 live.media3.json
+        now = utcnow()
+        db.execute("UPDATE sources SET status='active', av='video', profile='media3-json' "
+                   'WHERE id=?', (row['id'],))
+        db.execute('INSERT INTO lineups(channel_key, source_id, rank, updated_at) '
+                   'VALUES (?,?,?,?)', (row['channel_key'], row['id'], 0, now))
+        out = OutputBuilder(self.cfg, db).render_media3_json(
+            OutputBuilder(self.cfg, db)._collect_media3_items())
+        doc = json.loads(out)
+        ch = next((c for c in doc['channels'] if c['key'] == row['channel_key']), None)
+        self.assertIsNotNone(ch, 'channel_key=%r 未出现在 media3' % row['channel_key'])
+        line = next(ln for ln in ch['lines'] if ln['url'] == url)
+        self.assertEqual(line['clearkey']['keys'][0]['k'], raw_k)
+        self.assertEqual(line['clearkey']['keys'][0]['kid'], raw_kid)
+        self.assertEqual(line['clearkey']['type'], 'temporary')
+        self.assertEqual(line['kid'], ChannelParser.kid_hex(raw_kid))
+        self.assertTrue(line['key_present'])
+        db.close()
+
+
+class TestParseKodipropReturnType(unittest.TestCase):
+    TEXT = ('#EXTM3U\n#EXTINF:-1,x\n'
+            '#KODIPROP:inputstream.adaptive.manifest_type=mpd\n'
+            '#KODIPROP:inputstream.adaptive.license_type=clearkey\n'
+            '#KODIPROP:inputstream.adaptive.license_key={"keys": [{"kty": "oct", '
+            '"k": "_-7dzLuqmYh3ZlVEMyIRAA", "kid": "ABEiM0RVZneImaq7zN3u_w"}], '
+            '"type": "temporary"}\nhttp://h/x.mpd\n')
+
+    def test_license_key_is_raw_string_not_object(self):
+        """实测：license_key 返回**原始字符串**（设计 §3.4 措辞为"解析为对象"，实现用
+        并列的 license_key_obj 承载对象）。二者并存；消费方用 obj 解析、用 raw 落 drm_key。"""
+        p = ChannelParser.parse_kodiprop(self.TEXT)
+        e = p['http://h/x.mpd']
+        self.assertIsInstance(e['license_key'], str)
+        self.assertTrue(e['license_key'].startswith('{"keys"'))
+        self.assertIsInstance(e['license_key_obj'], dict)
+        self.assertEqual(e['license_key_obj']['keys'][0]['k'], K_B64)
+        # 两者一致性：obj 由 raw 解析而来
+        self.assertEqual(json.loads(e['license_key']), e['license_key_obj'])
+
+    def test_bad_json_obj_none_raw_kept(self):
+        p = ChannelParser.parse_kodiprop(
+            '#KODIPROP:inputstream.adaptive.license_key={oops\nhttp://h/y.mpd\n')
+        e = p['http://h/y.mpd']
+        self.assertEqual(e['license_key'], '{oops')
+        self.assertIsNone(e['license_key_obj'])
+
+
+class _NoNet(object):   # 本用例不触网
+    ua = 'qa'
+
+    @staticmethod
+    def enc(url):
+        return url
+
+
+class TestIngestDedup(ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
+        self.db = migrated_db(self.cfg.db_path)
+        self.addCleanup(self.db.close)
+        self.disc = SourceDiscovery(self.cfg, self.db, _NoNet())
+
+    def test_duplicate_url_no_reinsert(self):
+        """同 URL（含大小写/空白差异）二次入库 -> 新增 0、last_seen 被刷新。"""
+        entries1 = [Entry('CCTV1', '央视', 'http://Srv.example/a.m3u8?token=abc', None),
+                    Entry('CCTV1', '央视', 'http://other/b.m3u8', None)]
+        n1, d1, b1 = self.disc.ingest(entries1, 'qa')
+        self.assertEqual((n1, d1, b1), (2, 0, 0))
+
+        # 第二轮：URL 归一化后等价（host 大小写 + 空白 + fragment）
+        entries2 = [Entry('CCTV1', '央视', 'http://srv.example/a.m3u8?token=abc#frag ', None),
+                    Entry('CCTV1', '央视', 'http://other/b.m3u8', None),
+                    Entry('CCTV2', '央视', 'http://new/c.m3u8', None)]
+        n2, d2, b2 = self.disc.ingest(entries2, 'qa')
+        self.assertEqual((n2, d2, b2), (1, 2, 0))
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) AS c FROM sources')['c'], 3)
+        # url 原样保留（含 query），未被归一化破坏
+        row = self.db.query_one("SELECT url FROM sources WHERE url LIKE '%srv.example%'")
+        self.assertIn('token=abc', row['url'])
+
+    def test_blacklist_blocks_at_ingest(self):
+        """39.134 网关段入库即拉黑，不进验证队列。"""
+        entries = [Entry('CCTV1', '', 'http://39.134.115.163:8080/iptv/1.m3u8', None),
+                  Entry('CCTV1', '', 'http://hls-gateway.vpstv.com/x.m3u8', None)]
+        n, d, b = self.disc.ingest(entries, 'qa')
+        self.assertEqual(b, 2)
+        rows = self.db.query("SELECT status FROM sources WHERE url LIKE '%39.134%'"
+                             " OR url LIKE '%vpstv%'")
+        self.assertEqual([r['status'] for r in rows], ['blacklisted', 'blacklisted'])
+
+    def test_flaky_domain_downweighted(self):
+        """t.061899.xyz 降权（score 压到 5 以下）。"""
+        entries = [Entry('CCTV1', '', 'http://t.061899.xyz/live.m3u8', None)]
+        self.disc.ingest(entries, 'qa')
+        row = self.db.query_one("SELECT score FROM sources WHERE url LIKE '%061899%'")
+        self.assertLessEqual(row['score'], 5.0)
+
+    def test_invalid_urls_skipped(self):
+        entries = [Entry('CCTV1', '', 'not-a-url', None),
+                   Entry('CCTV1', '', '', None)]
+        n, d, b = self.disc.ingest(entries, 'qa')
+        self.assertEqual((n, d, b), (0, 0, 0))
 
 
 if __name__ == '__main__':

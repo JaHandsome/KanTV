@@ -10,9 +10,8 @@
 """
 import json
 import os
-import shutil
+import re
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.request
@@ -21,54 +20,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from offline_fixtures import HD_MEDIA, LICENSE
-from app.builder import OutputBuilder                        # noqa: E402
-from offline_fixtures import make_config  # noqa: E402
-from app.db import Database, utcnow                          # noqa: E402
-from app.delivery import (MEDIA3_DELIVERABLE_ROUTES,         # noqa: E402
-                          active_routes, collect_deliverable_lines,
-                          deliverable_container,
-                          media3_deliverable_route,
-                          parse_clearkey, route_of)
-from app.hub import Hub  # noqa: E402
-from app.httpserver import _BoundedHTTPServer, _make_handler  # noqa: E402
-from app.verifier import Verifier                            # noqa: E402
+from app.builder import OutputBuilder
+from app.db import delivery_profile, utcnow
+from app.delivery import (
+    MEDIA3_DELIVERABLE_ROUTES, active_routes, collect_deliverable_lines, deliverable_container,
+    media3_deliverable_route, parse_clearkey, route_of,
+)
+from app.discovery import SourceDiscovery, derive_profile
+from app.httpserver import _BoundedHTTPServer, _make_handler
+from app.hub import Hub
+from app.parser import Entry
+from app.schema import SCHEMA_VERSION
+from app.verifier import Verifier
+from offline_fixtures import ConfigCase, HD_MEDIA, LICENSE, OutputCase, migrated_db
 
 
-class TestDeliveryIsolation(unittest.TestCase):
+class TestDeliveryIsolation(OutputCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-delivery-')
-        cfg = make_config()
-        cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
-        cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
-        cfg.settings['limits']['max_lines_per_channel'] = 3
-        cfg.channels['channels'] = ['CCTV1', 'CCTV2']
-        cfg.channels['channel_groups'] = {}
-        cfg.channels['order'] = []
-        cfg.channels['group_index'] = {}
-        self.cfg = cfg
-        self.db = Database(cfg.db_path)
-        self.db.migrate()
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _add(self, url, key, profile='direct', status='active', av='video(TS:H.264视频)',
-             container='hls', encryption='', drm='', score=10, drm_key=None):
-        now = utcnow()
-        self.db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen, profile, container, encryption, drm, drm_key)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (url, url, key, key, 'test', status, av, score, now, now,
-             profile, container, encryption, drm, drm_key))
-        return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
-
-    def _lineup(self, key, sid, rank):
-        self.db.execute(
-            'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
-            (key, sid, rank, utcnow()))
+        super().setUp()
+        self.set_channels('CCTV1', 'CCTV2')
 
     def _m3u(self):
         with open(os.path.join(self.cfg.output_dir, 'live.m3u'), encoding='utf-8') as f:
@@ -217,79 +187,37 @@ class TestDeliveryIsolation(unittest.TestCase):
 class TestSharedDeliveryRoute(unittest.TestCase):
     """共享路由叶子：`route_of` 路由映射 + 主力 media3 可投递子集判据。"""
 
-    def test_route_of_delivery_mapping(self):
-        """验证 T3 映射（含 flv->flv）。"""
-        self.assertEqual(route_of('flv', '', ''), 'flv')
-        self.assertEqual(route_of('hls', '', ''), 'hls-ts')
-        self.assertEqual(route_of('dash', 'cenc', 'widevine'), None)
+    def test_route_projection(self):
+        # FLV is recognized by the Hub but excluded from Media3 delivery.
+        for args, route in (
+            (('hls', '', ''), 'hls-ts'), (('ts', '', ''), 'hls-ts'), (('m3u8', '', ''), 'hls-ts'),
+            ((None, '', '', 'http://x/a.m3u8'), 'hls-ts'),
+            (('hls', 'aes128', ''), 'hls-aes128'), (('flv', '', ''), 'flv'),
+            (('dash', 'cenc', 'clearkey'), 'dash-clearkey'), (('dash', 'clearkey', ''), 'dash-clearkey'),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(route_of(*args), route)
+                expected = None if route == 'flv' else route
+                self.assertEqual(media3_deliverable_route(*args), expected)
+        self.assertEqual(set(MEDIA3_DELIVERABLE_ROUTES), {'hls-ts', 'hls-aes128', 'dash-clearkey'})
 
-    def test_接受主力media3可投递路由(self):
-        self.assertEqual(media3_deliverable_route('hls', '', ''), 'hls-ts')
-        self.assertEqual(media3_deliverable_route('ts', '', ''), 'hls-ts')
-        self.assertEqual(media3_deliverable_route('m3u8', '', ''), 'hls-ts')
-        self.assertEqual(media3_deliverable_route(None, '', '', 'http://x/a.m3u8'),
-                         'hls-ts')                                   # 容器缺失按后缀推断
-        self.assertEqual(media3_deliverable_route('hls', 'aes128', ''), 'hls-aes128')
-        self.assertEqual(media3_deliverable_route('dash', 'cenc', 'clearkey'),
-                         'dash-clearkey')
-        self.assertEqual(media3_deliverable_route('dash', 'clearkey', ''),
-                         'dash-clearkey')
-        self.assertEqual(set(MEDIA3_DELIVERABLE_ROUTES),
-                         {'hls-ts', 'hls-aes128', 'dash-clearkey'})
-
-    def test_拒绝flv与异族DRM与HLS_DRM(self):
-        for c, e, d in (('flv', '', ''),                            # 主力客户端已禁用 FLV
-                        ('dash', 'cenc', 'widevine'),
-                        ('dash', 'cenc', 'playready'),
-                        ('dash', 'cenc', 'cenc-unknown'),
-                        ('hls', 'cenc', 'clearkey'),               # HLS 带任何 DRM
-                        ('hls', '', 'clearkey'),
-                        ('hls', 'sample-aes', ''),                 # sample-aes
-                        ('dash', 'cbcs', 'clearkey'),
-                        ('dash', '', ''),
-                        ('unknown', '', '')):
-            self.assertIsNone(media3_deliverable_route(c, e, d), (c, e, d))
-        # FLV 是唯一 "route_of 放行、投递侧不放行" 的 route：策略点只在共享函数一处
-        self.assertEqual(route_of('flv', '', ''), 'flv')
-        self.assertIsNone(media3_deliverable_route('flv', '', ''))
+    def test_unsupported_encryption_and_drm_fail_closed(self):
+        for args in (
+            ('dash', 'cenc', 'widevine'), ('dash', 'cenc', 'playready'), ('dash', 'cenc', 'cenc-unknown'),
+            ('dash', 'cbcs', 'clearkey'), ('dash', '', ''), ('unknown', '', ''),
+            ('hls', 'cenc', 'clearkey'), ('hls', '', 'clearkey'), ('hls', 'sample-aes', ''),
+        ):
+            with self.subTest(args=args):
+                self.assertIsNone(route_of(*args))
+                self.assertIsNone(media3_deliverable_route(*args))
 
 
-class TestMedia3CandidateSetContract(unittest.TestCase):
+class TestMedia3CandidateSetContract(OutputCase):
     """集合契约：静态 live.media3.json 候选全集 == Hub caps 全开基础候选；caps 为子集。"""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-delivery-set-')
-        cfg = make_config()
-        cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
-        cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
-        cfg.settings['limits']['max_lines_per_channel'] = 3
-        cfg.channels['channels'] = ['CCTV1', 'CCTV2', 'CCTV3']
-        cfg.channels['channel_groups'] = {}
-        cfg.channels['order'] = []
-        cfg.channels['group_index'] = {}
-        self.cfg = cfg
-        self.db = Database(cfg.db_path)
-        self.db.migrate()
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _add(self, url, key, profile='direct', status='active', av='video(TS:H.264视频)',
-             container='hls', encryption='', drm='', score=10):
-        now = utcnow()
-        self.db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen, profile, container, encryption, drm)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (url, url, key, key, 'test', status, av, score, now, now,
-             profile, container, encryption, drm))
-        return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
-
-    def _lineup(self, key, sid, rank):
-        self.db.execute(
-            'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
-            (key, sid, rank, utcnow()))
+        super().setUp()
+        self.set_channels('CCTV1', 'CCTV2', 'CCTV3')
 
     def _seed(self):
         # CCTV1：lineups 主路径，含高分无效 route（FLV / Widevine / sample-aes）；
@@ -355,43 +283,19 @@ class TestMedia3CandidateSetContract(unittest.TestCase):
         self.assertNotIn('http://x/c3-only.flv', urls)
 
 
-class TestCollectDeliverableLinesSharedLeaf(unittest.TestCase):
+class TestCollectDeliverableLinesSharedLeaf(OutputCase):
     """共享叶子 `collect_deliverable_lines` / `parse_clearkey` / `deliverable_container`
     的直接单测（重构 2-1：builder/hub 候选集取数单份实现）——守门集合契约测试之外，
     锁住截断边界、取列并集与 clearkey/container 容错这三处最容易在合并时漂移的行为。"""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-delivery-leaf-')
-        cfg = make_config()
-        cfg.settings['paths']['output_dir'] = os.path.join(self.tmp, 'output')
-        cfg.settings['paths']['db'] = os.path.join(self.tmp, 'test.db')
-        cfg.settings['limits']['max_lines_per_channel'] = 2
-        cfg.channels['channels'] = ['CCTV1']
-        self.cfg = cfg
-        self.db = Database(cfg.db_path)
-        self.db.migrate()
+        super().setUp()
+        self.cfg.settings['limits']['max_lines_per_channel'] = 2
+        self.cfg.channels['channels'] = ['CCTV1']
 
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _add(self, url, key, profile='direct', status='active',
-             av='video(TS:H.264视频)', container='hls', encryption='', drm='',
-             score=10, drm_key=None):
+    def _add(self, url, key, **fields):
         now = utcnow()
-        self.db.execute(
-            "INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status,"
-            " av, score, first_seen, last_seen, profile, container, encryption, drm,"
-            " drm_key, last_verified)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (url, url, key, key, 'test', status, av, score, now, now,
-             profile, container, encryption, drm, drm_key, now))
-        return self.db.query_one('SELECT id FROM sources WHERE url_hash=?', (url,))['id']
-
-    def _lineup(self, key, sid, rank):
-        self.db.execute(
-            'INSERT INTO lineups(channel_key, source_id, rank, updated_at) VALUES (?,?,?,?)',
-            (key, sid, rank, utcnow()))
+        return super()._add(url, key, first_seen=now, last_verified=now, **fields)
 
     def _legacy_dash_rows(self):
         dash = dict(profile='media3-json', container='dash', encryption='cenc', drm='clearkey')
@@ -537,6 +441,209 @@ class TestProjectionLeafs(unittest.TestCase):
         self.assertEqual(deliverable_container('', 'http://x/a.flv?sig=1'), 'flv')
         self.assertEqual(deliverable_container(None, 'http://x/a.m3u8'), 'hls')
         self.assertEqual(deliverable_container('hls', 'http://x/a.mpd'), 'hls')  # 非空不动
+
+
+DRM_RE = re.compile(r'(?i)\.mpd|drm|clearkey|widevine|playready|#KODIPROP|\.mp4\?')
+
+
+EXTINF_RE = re.compile(
+    r'^#EXTINF:-1 tvg-id=".*" tvg-name=".*" tvg-logo=".*" group-title=".*",.*$')
+
+
+class TestDeliveryContract(OutputCase):
+    def setUp(self):
+        super().setUp()
+        self.set_channels('CCTV1', 'CCTV2', 'TVB翡翠台',
+                          groups={'CCTV1': '央视', 'CCTV2': '央视', 'TVB翡翠台': '港澳台'})
+        self._seed_mixed()
+
+    def _seed_mixed(self):
+        """混合数据集：明文 / AES-128 / DRM 各态，验证隔离与契约。"""
+        self._add('http://h1/cctv1.m3u8', 'CCTV1', profile='direct')
+        self._add('http://h2/cctv1-aes.m3u8', 'CCTV1', profile='direct',
+                  encryption='aes128')
+        self._add('http://h3/cctv1-drm.mpd', 'CCTV1', profile='need-key', container='dash',
+                  encryption='cenc', drm='widevine', score=99)
+        self._add('http://h4/cctv2.m3u8', 'CCTV2', profile='direct')
+        self._add('http://h5/cctv2-ck.mpd', 'CCTV2', profile='media3-json', container='dash',
+                  encryption='cenc', drm='clearkey', drm_key=LICENSE)
+        # TVB翡翠台：只有非 direct 线路 -> live.txt 整体缺席（AC-5.2）
+        self._add('http://h6/fct.mpd', 'TVB翡翠台', profile='need-key', container='dash',
+                  encryption='cenc', drm='widevine')
+
+    def _build(self):
+        OutputBuilder(self.cfg, self.db).build()
+
+    def test_ac_5_1_live_m3u_zero_drm(self):
+        self._build()
+        m3u = self._read('live.m3u')
+        for line in m3u.splitlines():
+            self.assertIsNone(DRM_RE.search(line),
+                              'live.m3u 命中 DRM 字样: %r' % line)
+
+    def test_ac_5_2_retired_tvbox_outputs_not_generated(self):
+        self._build()
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.output_dir, 'live.txt')))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.cfg.output_dir, 'tvbox_lives_snippet.json')))
+        # TVB翡翠台只有非 direct 线路 -> live.m3u 整体缺席
+        m3u = self._read('live.m3u')
+        self.assertNotIn('TVB翡翠台', m3u)
+        self.assertIn('CCTV1', m3u)
+        self.assertIn('CCTV2', m3u)
+
+    def test_ac_5_3_m3u_format_frozen(self):
+        self._build()
+        lines = self._read('live.m3u').splitlines()
+        self.assertEqual(lines[0], '#EXTM3U')
+        self.assertTrue(lines[1].startswith('#EXTM3U x-tvg-url="'))
+        for line in lines:
+            if line.startswith('#EXTINF'):
+                self.assertRegex(line, EXTINF_RE)
+
+    def test_ac_5_5_media3_contract(self):
+        self._build()
+        obj = json.loads(self._read('live.media3.json'))
+        self.assertEqual(obj['schema_version'], 2)   # HK MPD 路线：1 -> 2
+        self.assertIsInstance(obj['channels'], list)
+        for ch in obj['channels']:
+            for ln in ch['lines']:
+                self.assertIn('url', ln)
+                self.assertIn('container', ln)
+                if ln['profile'] != 'direct':
+                    self.assertIn('profile', ln)
+
+    def test_ac_3_1_schema_v3_columns(self):
+        cols = [r['name'] for r in self.db.query('PRAGMA table_info(sources)')]
+        for c in ('container', 'encryption', 'drm', 'keyformat', 'kid', 'profile',
+                  'caps_required', 'verdict_reason', 'drm_key'):
+            self.assertIn(c, cols)
+        self.assertEqual(self.db.get_meta('schema_version'), str(SCHEMA_VERSION))  # v9（含 v7 playback_reports）
+        self.assertEqual(
+            self.db.query_one('SELECT COUNT(*) c FROM sources WHERE profile IS NULL')['c'], 0)
+        self.assertEqual(
+            self.db.query_one("SELECT COUNT(*) c FROM sources "
+                              "WHERE container IS NULL OR container=''")['c'], 0)
+
+
+class TestDeliveryProfileLeaf(unittest.TestCase):
+    """db.delivery_profile：唯一叶子派生（表驱动，含空白/大小写归一）。"""
+
+    CASES = [
+        (None, None, 'direct'),
+        ('', '', 'direct'),
+        ('aes128', '', 'direct'),
+        (' AES128 ', '   ', 'direct'),
+        ('aes128', None, 'direct'),
+        ('cenc', 'clearkey', 'media3-json'),
+        ('cbcs', 'widevine', 'media3-json'),
+        ('sample-aes', '', 'media3-json'),
+        ('  SAMPLE-AES  ', None, 'media3-json'),
+        ('', 'clearkey', 'media3-json'),
+        (None, ' WideVine ', 'media3-json'),
+        ('cenc', '', 'media3-json'),
+        ('', None, 'direct'),
+        ('  ', '  ', 'direct'),
+        ('  AES128 ', '   ', 'direct'),
+        ('cbcs', 'clearkey', 'media3-json'),
+        ('cenc', 'widevine', 'media3-json'),
+        ('cenc', 'playready', 'media3-json'),
+        ('sample-aes', None, 'media3-json'),
+        (None, 'widevine', 'media3-json'),
+        ('  CENC  ', ' ClearKey ', 'media3-json'),
+    ]
+
+    def test_implicit_profile_uses_delivery_rules(self):
+        for enc, drm, want in self.CASES:
+            with self.subTest(encryption=enc, drm=drm):
+                self.assertEqual(delivery_profile(enc, drm), want)
+                self.assertEqual(derive_profile(enc, drm), want)
+                self.assertEqual(derive_profile(enc, drm), delivery_profile(enc, drm))
+
+    def test_explicit_overrides(self):
+        self.assertEqual(derive_profile('cenc', 'clearkey', explicit='m3u-kodiprop'),
+                         'm3u-kodiprop')
+        self.assertEqual(derive_profile('', '', explicit='media3-json'), 'media3-json')
+
+
+class TestIngestProfile(ConfigCase):
+    DRM_URL = 'http://example.com/live/hk/index.mpd'
+    PLAIN_URL = 'http://example.com/live/plain/index.m3u8'
+    EXPLICIT_URL = 'http://example.com/live/exp/index.m3u8'
+
+    def setUp(self):
+        super().setUp()
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
+        self.addCleanup(self.db.close)
+        # ingest() 不触网；net 仅占位。
+        self.disc = SourceDiscovery(self.cfg, self.db, object())
+
+    def _profile_of(self, url):
+        row = self.db.query_one('SELECT profile FROM sources WHERE url=?', (url,))
+        return None if row is None else row['profile']
+
+    def test_drm_entry_directly_active_yields_media3_json(self):
+        """★ 核心断言：DRM entry（未带 profile）即使直接 status='active'，也须落 media3-json。"""
+        entries = [{
+            'url': self.DRM_URL, 'name': '翡翠台', 'status': 'active',
+            'container': 'dash', 'encryption': 'cenc', 'drm': 'clearkey',
+            'keyformat': 'urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e',
+            'kid': '56603b65fa1d7383b6ef0e73b9ae69fa', 'drm_key': '{"kty":"oct"}',
+        }]
+        self.disc.ingest(entries, 'urllist:x')
+        self.assertEqual(self._profile_of(self.DRM_URL), 'media3-json')
+
+    def test_plain_entry_yields_direct(self):
+        entries = [{'url': self.PLAIN_URL, 'name': 'CCTV1', 'status': 'active'}]
+        self.disc.ingest(entries, 'seed')
+        self.assertEqual(self._profile_of(self.PLAIN_URL), 'direct')
+
+    def test_entry_namedtuple_yields_direct(self):
+        """Entry namedtuple 分支（仓库解析）：无 DRM 字段 -> 'direct'。"""
+        self.disc.ingest([Entry(name='CCTV1', group='', url=self.PLAIN_URL, ua=None)], 'repo:x')
+        self.assertEqual(self._profile_of(self.PLAIN_URL), 'direct')
+
+    def test_explicit_profile_respected(self):
+        entries = [{'url': self.EXPLICIT_URL, 'name': '某某台', 'status': 'candidate',
+                    'profile': 'm3u-kodiprop'}]
+        self.disc.ingest(entries, 'urllist:x')
+        self.assertEqual(self._profile_of(self.EXPLICIT_URL), 'm3u-kodiprop')
+
+    def test_regression_no_direct_row_with_drm(self):
+        """回归护栏：不存在 profile='direct' 且 drm 非空的行（防未来 fail-open 回归）。"""
+        self.disc.ingest([
+            {'url': self.DRM_URL, 'name': '翡翠台', 'status': 'active',
+             'container': 'dash', 'encryption': 'cenc', 'drm': 'clearkey'},
+            {'url': self.PLAIN_URL, 'name': 'CCTV1', 'status': 'active'},
+        ], 'urllist:x')
+        bad = self.db.query_one(
+            "SELECT COUNT(*) AS c FROM sources WHERE profile='direct' AND drm IS NOT NULL"
+            " AND drm<>''")
+        self.assertEqual(bad['c'], 0)
+        # 同样不得存在 direct 且 encryption 非明文/AES-128（含 sample-aes 无 drm 的 fail-open）
+        bad_enc = self.db.query_one(
+            "SELECT COUNT(*) AS c FROM sources WHERE trim(lower(profile))='direct' "
+            "AND encryption IS NOT NULL AND trim(lower(encryption)) NOT IN ('', 'aes128')")
+        self.assertEqual(bad_enc['c'], 0)
+
+    def test_signature_rotation_refreshes_profile(self):
+        """签名轮换分支：DRM 源 url 轮换时 profile 同源刷新（不残留 direct）。
+
+        构造：先用**显式** profile='direct' 入库一条 DRM 源（模拟历史 fail-open 产物）；
+        再以同 url_key（仅 token 轮换）且不带显式 profile 的新一轮清单入库 -> 走 to_refresh，
+        应把 profile 修正为 'media3-json'。
+        """
+        self.disc.ingest([{'url': self.DRM_URL + '?token=old', 'name': '翡翠台',
+                           'status': 'active', 'container': 'dash',
+                           'encryption': 'cenc', 'drm': 'clearkey',
+                           'profile': 'direct'}], 'urllist:x')
+        self.assertEqual(self._profile_of(self.DRM_URL + '?token=old'), 'direct')
+        # 同 url_key（token 属全局签名参数，被剥离）但字面 URL 不同 -> to_refresh
+        self.disc.ingest([{'url': self.DRM_URL + '?token=new', 'name': '翡翠台',
+                           'status': 'active', 'container': 'dash',
+                           'encryption': 'cenc', 'drm': 'clearkey'}], 'urllist:x')
+        self.assertEqual(self.db.query_one('SELECT COUNT(*) c FROM sources')['c'], 1)
+        self.assertEqual(self._profile_of(self.DRM_URL + '?token=new'), 'media3-json')
 
 
 if __name__ == '__main__':

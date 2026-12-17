@@ -12,69 +12,46 @@ import contextlib
 import os
 import shutil
 import ssl
+import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 from unittest import mock
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import app.verifier as verifier_module                       # noqa: E402
-from offline_fixtures import write_test_config  # noqa: E402
-from offline_fixtures import HD_MEDIA, LICENSE
-from app.config import Config                                  # noqa: E402
-from app.db import Database, utcnow                            # noqa: E402
-from app.net import NetResolveError                            # noqa: E402
-from app.verifier import (_AES_SBOX, _aes_cbc_decrypt,         # noqa: E402
-                          _aes_decrypt_block, _expand_key, _gf_mul,
-                          build_caps_required, check_caps, classify_encryption,
-                          mp4_judge, parse_ext_x_key, probe, probe_m3u8,
-                          sniff_segment, ts_judge, Verifier)
-
-
-class FakeNet(object):
-    """离线假网络：url -> (status, body, content_type)；未登记的 url 抛 KeyError。"""
-
-    def __init__(self, responses):
-        self.responses = responses
-
-    @staticmethod
-    def enc(url):
-        return url
-
-    def fetch(self, url, ua=None, limit=393216, timeout=None):
-        if url not in self.responses:
-            raise KeyError(url)
-        st, body, ct = self.responses[url]
-        return st, body[:limit], ct
+import app.verifier as verifier_module
+from app.db import iso_plus_hours, utcnow
+from app.discovery import SourceDiscovery
+from app.net import NetResolveError
+from app.verifier import (
+    Verifier, _AES_SBOX, _aes_cbc_decrypt, _aes_decrypt_block, _derive_hls_iv, _expand_key,
+    _gf_mul, _is_signed_url, build_caps_required, check_caps, classify_encryption, mp4_judge,
+    parse_ext_x_key, probe, probe_m3u8, sniff_segment, ts_judge,
+)
+from docker_private_sources_fixture import avc, make_ts_video, packet
+from offline_fixtures import FakeNet, HD_MEDIA, LICENSE, ProbeNet, ServerCase, insert_source
 
 
 class RecordingFakeNet(FakeNet):
-    """可记录全部请求 + 可模拟 302 final_url 的离线假网络（多级 master 测试用）。"""
-
     def __init__(self, responses, final_map=None):
-        super(RecordingFakeNet, self).__init__(responses)
+        super().__init__(responses)
         self.final_map = final_map or {}
         self.requested = []
 
     def fetch_ex(self, url, ua=None, limit=393216, timeout=None):
         self.requested.append(url)
-        if url not in self.responses:
-            raise KeyError(url)
-        st, body, ct = self.responses[url]
-        return st, body[:limit], ct, self.final_map.get(url, url)
+        return (*super().fetch(url, ua, limit, timeout), self.final_map.get(url, url))
 
     def fetch(self, url, ua=None, limit=393216, timeout=None):
-        st, body, ct, _ = self.fetch_ex(url, ua, limit, timeout)
-        return st, body, ct
+        return self.fetch_ex(url, ua, limit, timeout)[:3]
 
 
 # ---------- 样本构造 ----------
-from docker_private_sources_fixture import avc, make_ts_video, packet
 
 
 def make_ts_pes_only():
@@ -625,26 +602,11 @@ class TestCapsGate(unittest.TestCase):
         self.assertEqual(check_caps({}, {}), (True, ''))
 
 
-def _make_root():
-    tmp = tempfile.mkdtemp(prefix='iptv-p0-verifier-')
-    write_test_config(tmp)
-    return tmp
-
-
 def _insert(db, url, **kw):
-    now = utcnow()
-    vals = {'key': 'CCTV1', 'status': 'candidate', 'av': None, 'encryption': '',
-            'container': '', 'caps_required': None, 'profile': 'direct',
-            'verdict_reason': None, 'drm': None, 'drm_key': None, 'kid': None}
-    vals.update(kw)
-    db.execute(
-        'INSERT INTO sources(url, url_hash, channel_name, channel_key, origin, status, av, '
-        'score, first_seen, last_seen, encryption, container, profile, caps_required, '
-        'verdict_reason, drm, drm_key, kid) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        (url, url, vals['key'], vals['key'], 'test', vals['status'], vals['av'], 10, now, now,
-         vals['encryption'], vals['container'], vals['profile'], vals['caps_required'],
-         vals['verdict_reason'], vals['drm'], vals['drm_key'], vals['kid']))
-    return db.query_one('SELECT * FROM sources WHERE url_hash=?', (url,))['id']
+    fields = dict(encryption='', container='', caps_required=None, profile='direct',
+                  verdict_reason=None, drm=None, drm_key=None, kid=None)
+    fields.update(kw)
+    return insert_source(db, url, **fields)
 
 
 # =====================================================================================
@@ -705,20 +667,13 @@ class _MainThreadClock(object):
         return self.time()
 
 
-class TestBatchCircuitBreaker(unittest.TestCase):
+class TestBatchCircuitBreaker(ServerCase):
     """首次验证：整批传输层失败零落库；非传输/超时/不完整一律按原逻辑落库。"""
 
     def setUp(self):
-        self.tmp = _make_root()
-        self.cfg = Config(self.tmp)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate()
+        super().setUp()
         self.cfg.settings['limits']['verify_batch'] = 8
         self.cfg.settings['limits']['net_concurrency'] = 1
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _run(self, routes):
         return Verifier(self.cfg, self.db, _RouteNet(routes)).run()
@@ -731,85 +686,51 @@ class TestBatchCircuitBreaker(unittest.TestCase):
             'SELECT status, fail_streak, last_verified, backoff_until '
             'FROM sources WHERE id=?', (sid,))
 
-    def test_all_urlerror_opens_circuit_without_db_writes(self):
-        urls = ['http://x/c%d.m3u8' % i for i in range(3)]
-        sids = [_insert(self.db, u) for u in urls]
-        res = self._run({u: URLError('dns') for u in urls})
-        self.assertIs(res['circuit_open'], True)
-        self.assertIs(res['timeout'], False)
-        self.assertEqual(res['batch'], 3)
-        self.assertEqual(res['fail'], 0)
-        self.assertEqual(self._verifications(), 0)
+    def _check_transport_batch(self, prefix, failures, *, opens):
+        urls = [f'http://x/{prefix}{i}.m3u8' for i in range(len(failures))]
+        sids = [_insert(self.db, url) for url in urls]
+        res = self._run(dict(zip(urls, failures)))
+        self.assertIs(res['circuit_open'], opens)
+        self.assertEqual(self._verifications(), 0 if opens else len(urls))
+        self.assertEqual(res['fail'], 0 if opens else len(urls))
         for sid in sids:
             row = self._source(sid)
-            self.assertEqual(row['status'], 'candidate')
-            self.assertEqual(row['fail_streak'], 0)
-            self.assertIsNone(row['last_verified'])
-            self.assertIsNone(row['backoff_until'])
+            self.assertEqual(row['fail_streak'], 0 if opens else 1)
+            if opens:
+                self.assertEqual(row['status'], 'candidate')
+                self.assertIsNone(row['last_verified'])
+                self.assertIsNone(row['backoff_until'])
+        return res
+
+    def test_all_urlerror_opens_circuit_without_db_writes(self):
+        res = self._check_transport_batch('c', [URLError('dns') for _ in range(3)], opens=True)
+        self.assertIs(res['timeout'], False)
+        self.assertEqual(res['batch'], 3)
 
     def test_all_net_resolve_error_opens_circuit(self):
-        urls = ['http://x/r%d.m3u8' % i for i in range(3)]
-        sids = [_insert(self.db, u) for u in urls]
-        res = self._run({u: NetResolveError('blocked non-public') for u in urls})
-        self.assertIs(res['circuit_open'], True)
-        self.assertEqual(self._verifications(), 0)
-        for sid in sids:
-            self.assertEqual(self._source(sid)['fail_streak'], 0)
+        errors = [NetResolveError('blocked non-public') for _ in range(3)]
+        self._check_transport_batch('r', errors, opens=True)
 
     def test_all_ssl_errors_open_circuit(self):
-        urls = ['http://x/s%d.m3u8' % i for i in range(4)]
-        sids = [_insert(self.db, u) for u in urls]
-        routes = {
-            urls[0]: ssl.SSLError('tls'),
-            urls[1]: ssl.SSLEOFError('tls eof'),
-            urls[2]: ssl.SSLError('tls again'),
-            urls[3]: ssl.SSLEOFError('tls eof again'),
-        }
-        res = self._run(routes)
-        self.assertIs(res['circuit_open'], True)
-        self.assertEqual(self._verifications(), 0)
-        for sid in sids:
-            self.assertEqual(self._source(sid)['fail_streak'], 0)
+        self._check_transport_batch('s', [
+            ssl.SSLError('tls'), ssl.SSLEOFError('tls eof'),
+            ssl.SSLError('tls again'), ssl.SSLEOFError('tls eof again'),
+        ], opens=True)
 
     def test_two_transport_failures_do_not_open_circuit(self):
-        urls = ['http://x/two%d.m3u8' % i for i in range(2)]
-        sids = [_insert(self.db, u) for u in urls]
-        res = self._run({urls[0]: URLError('dns'), urls[1]: OSError('down')})
-        self.assertIs(res['circuit_open'], False)
-        self.assertEqual(res['fail'], 2)
-        self.assertEqual(self._verifications(), 2)
-        for sid in sids:
-            self.assertEqual(self._source(sid)['fail_streak'], 1)
+        self._check_transport_batch('two', [URLError('dns'), OSError('down')], opens=False)
 
     def test_two_transport_plus_http_error_records_all(self):
-        urls = ['http://x/mix%d.m3u8' % i for i in range(3)]
-        sids = [_insert(self.db, u) for u in urls]
-        routes = {
-            urls[0]: URLError('dns'),
-            urls[1]: OSError('down'),
-            urls[2]: HTTPError('http://x/mix2.m3u8', 500, 'err', {}, None),
-        }
-        res = self._run(routes)
-        self.assertIs(res['circuit_open'], False)
-        self.assertEqual(res['fail'], 3)
-        self.assertEqual(self._verifications(), 3)
-        for sid in sids:
-            self.assertEqual(self._source(sid)['fail_streak'], 1)
+        self._check_transport_batch('mix', [
+            URLError('dns'), OSError('down'), HTTPError('http://x/mix2.m3u8', 500, 'err', {}, None),
+        ], opens=False)
 
     def test_all_http_and_html_failures_do_not_open_circuit(self):
-        urls = ['http://x/h%d.m3u8' % i for i in range(3)]
-        sids = [_insert(self.db, u) for u in urls]
-        routes = {
-            urls[0]: HTTPError('http://x/h0.m3u8', 404, 'nf', {}, None),
-            urls[1]: HTTPError('http://x/h1.m3u8', 500, 'err', {}, None),
-            urls[2]: (200, b'<html>blocked</html>' + b'x' * 100, 'text/html'),
-        }
-        res = self._run(routes)
-        self.assertIs(res['circuit_open'], False)
-        self.assertEqual(res['fail'], 3)
-        self.assertEqual(self._verifications(), 3)
-        for sid in sids:
-            self.assertEqual(self._source(sid)['fail_streak'], 1)
+        self._check_transport_batch('h', [
+            HTTPError('http://x/h0.m3u8', 404, 'nf', {}, None),
+            HTTPError('http://x/h1.m3u8', 500, 'err', {}, None),
+            (200, b'<html>blocked</html>' + b'x' * 100, 'text/html'),
+        ], opens=False)
 
     def test_exhausted_budget_never_counts_as_a_failed_source(self):
         sid = _insert(self.db, 'expired')
@@ -1035,19 +956,12 @@ class TestBatchCircuitBreaker(unittest.TestCase):
             'SELECT COUNT(*) AS c FROM verifications WHERE source_id=?', (bad,))['c'], 0)
 
 
-class TestRecordSixClass(unittest.TestCase):
+class TestRecordSixClass(ServerCase):
     """R3/R4：record() 6 分类 + 密钥缺口优先 + 签名 403 expired（AC-3.6/4.4）。"""
 
     def setUp(self):
-        self.tmp = _make_root()
-        self.cfg = Config(self.tmp)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate()
+        super().setUp()
         self.v = Verifier(self.cfg, self.db, _RecordingNet())
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_guarded_record_release_rolls_back_with_batch(self):
         sid = _insert(self.db, 'synthetic')
@@ -1230,19 +1144,12 @@ class TestRecordSixClass(unittest.TestCase):
         self.assertGreater(cur['backoff_until'], iso_plus_hours(20 * 24))
 
 
-class TestReevaluateDrmPool(unittest.TestCase):
+class TestReevaluateDrmPool(ServerCase):
     """R4：能力版本变更后的只读重判（AC-4.1/4.2/4.3）。"""
 
     def setUp(self):
-        self.tmp = _make_root()
-        self.cfg = Config(self.tmp)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate()
+        super().setUp()
         self.v = Verifier(self.cfg, self.db, _RecordingNet())
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _drm_source(self):
         return _insert(
@@ -1308,6 +1215,484 @@ class TestReevaluateDrmPool(unittest.TestCase):
         self.assertEqual(cur['status'], 'active')
         self.assertEqual(cur['profile'], 'media3-json')
         self.assertEqual(cur['drm'], 'clearkey')
+
+
+class TestFailBackoff(ServerCase):
+    """P1-C：指数退避 + 403/404 长冷却 + 冷却候选跳过。"""
+
+    def setUp(self):
+        super().setUp()
+        self.v = Verifier(self.cfg, self.db, ProbeNet())
+
+    def _row(self, url):
+        """取 source 行；不存在则插入（同 URL 多轮复用，不触发 UNIQUE 冲突）。"""
+        if self.db.query_one('SELECT 1 AS x FROM sources WHERE url=?', (url,)) is None:
+            insert_source(self.db, url)
+        return self.db.query_one('SELECT * FROM sources WHERE url=?', (url,))
+
+    def test_schema_v2_backoff_column_and_index(self):
+        cols = [r['name'] for r in self.db.query('PRAGMA table_info(sources)')]
+        self.assertIn('backoff_until', cols)
+        idx = self.db.query(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_sources_status'")
+        self.assertEqual(len(idx), 1)
+
+    def test_exponential_backoff_on_consecutive_fail(self):
+        fail = {'alive': False, 'why': 'TimeoutError'}
+        url = 'http://x/a.m3u8'
+        for expected_days in (None, 3, 7, 30, 30):
+            row = self._row(url)
+            self.v.record(row, fail, 100)
+            cur = self.db.query_one('SELECT fail_streak, backoff_until FROM sources WHERE url=?',
+                                    (url,))
+            if expected_days is None:
+                self.assertIsNone(cur['backoff_until'])
+            else:
+                lo = iso_plus_hours(expected_days * 24 - 1)
+                hi = iso_plus_hours(expected_days * 24 + 1)
+                self.assertTrue(lo < cur['backoff_until'] < hi,
+                                'streak=%s 期望 %s 天' % (cur['fail_streak'], expected_days))
+
+    def test_http_403_404_long_cooldown(self):
+        for code in (403, 404):
+            url = 'http://x/%d.m3u8' % code
+            row = self._row(url)
+            self.v.record(row, {'alive': False, 'why': 'HTTPError', 'code': code}, 100)
+            cur = self.db.query_one('SELECT backoff_until FROM sources WHERE url=?', (url,))
+            self.assertTrue(iso_plus_hours(30 * 24 - 1) < cur['backoff_until']
+                            < iso_plus_hours(30 * 24 + 1))
+
+    def test_ok_clears_backoff(self):
+        url = 'http://x/b.m3u8'
+        sid = insert_source(self.db, url)
+        self.db.execute('UPDATE sources SET fail_streak=3, backoff_until=? WHERE id=?',
+                        (iso_plus_hours(72), sid))
+        row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+        self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
+                            'note': 'video', 'type': 'HLS'}, 100)
+        cur = self.db.query_one('SELECT status, backoff_until, fail_streak FROM sources WHERE id=?',
+                                (sid,))
+        self.assertEqual(cur['status'], 'active')
+        self.assertIsNone(cur['backoff_until'])
+        self.assertEqual(cur['fail_streak'], 0)
+
+    def test_run_skips_cooldown_candidates(self):
+        hot = 'http://x/hot.m3u8'      # 冷却中
+        cold = 'http://x/cold.m3u8'    # 正常候选
+        insert_source(self.db, hot)
+        self.db.execute("UPDATE sources SET backoff_until=? WHERE url=?",
+                        (iso_plus_hours(72), hot))
+        insert_source(self.db, cold)
+        net = ProbeNet()
+        self.v.net = net
+        self.v.run()
+        fetched = [u for u, _ in net.fetched]
+        self.assertIn(cold, fetched)
+        self.assertNotIn(hot, fetched)
+
+
+class TestWeakChannelPriority(ServerCase):
+    """P1-F：有效线路 <2 的频道候选验证排序靠前。"""
+
+    def setUp(self):
+        super().setUp()
+        self.v = Verifier(self.cfg, self.db, ProbeNet())
+
+    def test_weak_channel_first(self):
+        # CCTV1：2 条 active video（强），候选 score 100；CCTV2：0 线路（弱），score 10
+        insert_source(self.db, 'http://x/s1', key='CCTV1', status='active', av='video(TS)', score=50)
+        insert_source(self.db, 'http://x/s2', key='CCTV1', status='active', av='video(TS)', score=40)
+        insert_source(self.db, 'http://x/strong.m3u8', key='CCTV1', score=100)
+        insert_source(self.db, 'http://x/weak.m3u8', key='CCTV2', score=10)
+        self.cfg.settings['limits']['verify_batch'] = 1
+        batch = self.v._select_batch(1)
+        self.assertEqual(len(batch), 1)
+        self.assertEqual(batch[0]['url'], 'http://x/weak.m3u8')
+
+    def test_strong_channel_order_by_score_when_both_weak_or_both_strong(self):
+        insert_source(self.db, 'http://x/a.m3u8', key='CCTV1', score=30)
+        insert_source(self.db, 'http://x/b.m3u8', key='CCTV2', score=90)
+        batch = self.v._select_batch(10)
+        self.assertEqual([r['url'] for r in batch],
+                         ['http://x/b.m3u8', 'http://x/a.m3u8'])   # 同级 score DESC
+
+
+HAS_OPENSSL = shutil.which('openssl') is not None
+
+
+def _ossl_encrypt(plain, key, iv):
+    """openssl AES-128-CBC 无填充加密（独立于 verifier 的 AES 实现）。"""
+    p = subprocess.run(['openssl', 'enc', '-aes-128-cbc', '-K', key.hex(), '-iv', iv.hex(),
+                        '-nopad'], input=plain, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode())
+    return p.stdout
+
+
+@unittest.skipUnless(HAS_OPENSSL, '需要 openssl 作为独立 AES oracle')
+class TestAesCrossOpenssl(unittest.TestCase):
+    """用 openssl 独立交叉验证 CBC 整段/前缀模式（非同一实现，防恒过）。"""
+
+    KEY = bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c')
+    IV = bytes.fromhex('000102030405060708090a0b0c0d0e0f')
+
+    def test_full_decrypt_matches_openssl(self):
+        pt = bytes((i * 7 + 1) & 0xFF for i in range(100))
+        ct = _ossl_encrypt(pt + bytes([12]) * 12, self.KEY, self.IV)  # PKCS7 手工补齐
+        self.assertEqual(_aes_cbc_decrypt(ct, self.KEY, self.IV), pt)
+
+    def test_prefix_mode_no_unpad(self):
+        # 明文末尾恰为合法 padding 形状（0x01），前缀模式不得误删
+        pt = b'A' * 15 + b'\x01'
+        ct = _ossl_encrypt(pt, self.KEY, self.IV)
+        self.assertEqual(_aes_cbc_decrypt(ct, self.KEY, self.IV, max_bytes=16), pt)
+
+    def test_prefix_mode_non_multiple_of_16(self):
+        pt = bytes((i * 13 + 5) & 0xFF for i in range(64))
+        ct = _ossl_encrypt(pt, self.KEY, self.IV)
+        for nb in (1, 17, 20, 33):
+            got = _aes_cbc_decrypt(ct, self.KEY, self.IV, max_bytes=nb)
+            self.assertEqual(got, pt[:nb])
+
+
+class TestHlsIvDerivation(unittest.TestCase):
+    def test_explicit_iv_priority(self):
+        iv = bytes.fromhex('00' * 15 + '09')
+        self.assertEqual(_derive_hls_iv(5, 3, iv), iv)
+
+    def test_default_iv_big_endian(self):
+        self.assertEqual(_derive_hls_iv(100, 2, None), (102).to_bytes(16, 'big'))
+
+    @unittest.skipUnless(HAS_OPENSSL, '需要 openssl 构造密文')
+    def test_media_sequence_derived_iv_end_to_end(self):
+        """media_seq=100、末段 idx=2 -> IV=(102).to_bytes；真解密应判 video。"""
+        key = bytes.fromhex('000102030405060708090a0b0c0d0e0f')
+        plain = make_ts_video()
+        aligned = plain + b'\x00' * ((16 - len(plain) % 16) % 16)
+        ct = _ossl_encrypt(aligned, key, (102).to_bytes(16, 'big'))
+        pl = (b'#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n'
+              b'#EXTINF:6,\ns0.ts\n#EXTINF:6,\ns1.ts\n#EXTINF:6,\ns2.ts\n')
+        net = FakeNet({'http://x/l.m3u8': (200, pl, ''), 'http://x/k': (200, key, ''),
+                       'http://x/s2.ts': (200, ct, 'video/mp2t')})
+        r = probe_m3u8(net, 'http://x/l.m3u8', None)
+        self.assertTrue(r['alive'])
+        self.assertTrue(r['av'].startswith('video'))
+        self.assertEqual(r['encryption'], 'aes128')
+
+
+class TestParseExtXKeyRobust(unittest.TestCase):
+    def test_lowercase_attr_names(self):
+        kv = parse_ext_x_key('#EXTM3U\n#EXT-X-KEY:method=aes-128,uri="k"\nseg.ts\n')
+        self.assertEqual(kv['keys'][0]['method'].upper(), 'AES-128')
+        self.assertEqual(kv['keys'][0]['uri'], 'k')
+
+    def test_uri_with_comma_and_equals(self):
+        kv = parse_ext_x_key('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="http://x/k?a=b,c"\nseg.ts\n')
+        self.assertEqual(kv['keys'][0]['uri'], 'http://x/k?a=b,c')
+
+    def test_key_after_segment_not_applied(self):
+        kv = parse_ext_x_key('#EXTM3U\nseg.ts\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n')
+        self.assertIsNone(kv['keys'][0])
+
+
+class TestSignedUrlPreciseMatch(unittest.TestCase):
+    PARAMS = ['expires', 'expire', 'expires_at', 'token', 'securitykey', 'sign',
+              'signature', 'msisdn']
+
+    def test_table(self):
+        cases = [
+            ('http://x/a.m3u8?expires=1', True),
+            ('http://x/a.m3u8?EXPIRES=1', True),
+            ('http://x/a.m3u8?design=1', False),      # 不得子串命中 sign
+            ('http://x/a.m3u8?tokenizer=1', False),   # 不得子串命中 token
+            ('http://x/a.m3u8?signature=1', True),
+            ('http://x/a.m3u8?key=fixture-auth-eec577e289ee&authid=0', False),   # 静态 access key 不算签名
+            ('http://x/a.m3u8?SecurityKey=1', True),
+            ('http://x/a.m3u8?playlive=1', False),
+        ]
+        for url, want in cases:
+            with self.subTest(url=url):
+                self.assertEqual(_is_signed_url(url, self.PARAMS), want)
+
+
+class TestExtensionlessDispatch(unittest.TestCase):
+    def test_extensionless_hls_dispatches_by_content(self):
+        pl = b'#EXTM3U\n#EXTINF:6,\nseg.ts\n'
+        net = FakeNet({'http://x/s': (200, pl, ''), 'http://x/seg.ts': (200, make_ts_video(), '')})
+        r = probe(net, 'http://x/s', None)
+        self.assertTrue(r['alive'])
+        self.assertTrue(r['av'].startswith('video'))
+
+
+def recheck_source(db, url, key='CCTV1', profile=None, last_verified=None, **fields):
+    return insert_source(db, url, key, profile=profile, last_verified=last_verified, **fields)
+
+
+def insert_throughput(db, sid, ratio, ok=1):
+    db.execute(
+        'INSERT INTO throughput_checks(source_id, ts, seg_duration_ms, download_ms,'
+        ' ratio, ok, reason) VALUES (?,?,?,?,?,?,?)',
+        (sid, utcnow(), 5000, 1000, ratio, ok, ''))
+
+
+def make_deliverable_line(db, url, key, score, ratio=None):
+    """一条 active+video+可投递 profile 的有效线；ratio 给定时落一条吞吐记录。"""
+    sid = recheck_source(db, url, key=key, status='active', av='video(TS)',
+                        score=score, profile='direct')
+    if ratio is not None:
+        insert_throughput(db, sid, ratio)
+    return sid
+
+
+class RecheckCase(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.v = Verifier(self.cfg, self.db, net=None)
+
+
+class TestQualityWeakPriority(RecheckCase):
+    """方案A：质量弱频道候选验证排序（三层）。"""
+
+    def test_recovery_caps_probes_and_prioritizes_uncovered_targets(self):
+        self.cfg.channels['channels'] = ['A', 'B']
+        make_deliverable_line(self.db, 'http://x/a.m3u8', 'A', 100)
+        for i in range(22):
+            sid = recheck_source(self.db, f'http://x/{i}.m3u8', key='A', last_verified=iso_plus_hours(-3))
+            self.db.execute("UPDATE sources SET quality_tier='qualified' WHERE id=?", (sid,))
+        urgent = recheck_source(self.db, 'http://x/b.m3u8', key='B', last_verified=iso_plus_hours(-1))
+        self.db.execute("UPDATE sources SET verdict_reason='slow',height=1080,has_audio=1 WHERE id=?", (urgent,))
+        removed = recheck_source(self.db, 'http://x/removed.m3u8', key='C', last_verified=iso_plus_hours(-5))
+        self.db.execute("UPDATE sources SET quality_tier='qualified' WHERE id=?", (removed,))
+        with patch.object(self.v, '_run_batch', side_effect=lambda batch: batch):
+            batch = self.v.run_recovery()
+            self.assertEqual(len(batch), 20)
+            self.assertEqual(batch[0]['id'], urgent)
+            self.assertNotIn(removed, [s['id'] for s in batch])
+            self.cfg.settings['limits']['verify_batch'] = 2
+            self.assertEqual(len(self.v.run_recovery()), 2)
+            self.cfg.channels['channels'] = []
+            self.assertEqual(self.v.run_recovery(), [])
+
+    def _setup_quality_weak_vs_healthy(self):
+        self.cfg.channels['channels'] = ['CHAN_A', 'CHAN_B', 'CHAN_C']
+        # 频道A：3 条有效线但 2 条吞吐脏（干净=1 < 2）-> 质量弱；候选 score 10
+        make_deliverable_line(self.db, 'http://x/a1.m3u8', 'CHAN_A', 90, ratio=0.2)
+        make_deliverable_line(self.db, 'http://x/a2.m3u8', 'CHAN_A', 80, ratio=1.5)
+        make_deliverable_line(self.db, 'http://x/a3.m3u8', 'CHAN_A', 70, ratio=2.0)
+        recheck_source(self.db, 'http://x/a-cand.m3u8', key='CHAN_A', score=10)
+        # 频道B：3 条干净线 -> 健康；候选 score 100
+        make_deliverable_line(self.db, 'http://x/b1.m3u8', 'CHAN_B', 90, ratio=0.2)
+        make_deliverable_line(self.db, 'http://x/b2.m3u8', 'CHAN_B', 80, ratio=0.3)
+        make_deliverable_line(self.db, 'http://x/b3.m3u8', 'CHAN_B', 70, ratio=0.1)
+        recheck_source(self.db, 'http://x/b-cand.m3u8', key='CHAN_B', score=100)
+
+    def test_select_batch_loads_full_rows_only_for_the_slice(self):
+        """候选排序只读 id/频道/分数；drm 整行只取本轮名额。"""
+        self._setup_quality_weak_vs_healthy()
+        calls = []
+        real = self.db.query
+
+        def wrapped(sql, params=()):
+            calls.append(sql)
+            return real(sql, params)
+
+        self.db.query = wrapped
+        batch = self.v._select_batch(1)
+        self.assertEqual(batch[0]['url'], 'http://x/a-cand.m3u8')
+        self.assertIn('drm', batch[0])
+        scans = [q for q in calls if "status='candidate'" in q]
+        self.assertEqual(len(scans), 1)
+        self.assertIn('SELECT id, channel_key, score', scans[0])
+        self.assertNotIn('drm_key', scans[0])
+        full = [q for q in calls if 'WHERE id IN' in q]
+        self.assertEqual(len(full), 1)
+        self.assertIn('SELECT *', full[0])
+
+    def test_clean_counts_batch_preserves_ties_window_failures_and_empty_keys(self):
+        self.cfg.settings['health']['throughput_window'] = 1
+        self.cfg.settings['limits']['max_lines_per_channel'] = 2
+        first = make_deliverable_line(self.db, 'first', 'A', 10, ratio=2.0)
+        insert_throughput(self.db, first, 0.1)
+        self.db.execute("UPDATE throughput_checks SET ts='same'")
+        failed = make_deliverable_line(self.db, 'failed', 'A', 10)
+        insert_throughput(self.db, failed, None, ok=0)
+        make_deliverable_line(self.db, 'third', 'A', 10)
+        make_deliverable_line(self.db, 'no-check', 'B', 2)
+        unknown = make_deliverable_line(self.db, 'null', 'B', 1)
+        insert_throughput(self.db, unknown, None)
+        missing = {str(i): 0 for i in range(510)}
+        with patch.object(self.db, 'query', wraps=self.db.query) as query:
+            counts = self.v._clean_line_counts(['', 'A', 'B', 'A', *missing])
+        self.assertEqual(counts, dict(missing, A=1, B=2))
+        self.assertEqual(query.call_count, 2)
+
+    def test_quality_weak_beats_healthy(self):
+        self._setup_quality_weak_vs_healthy()
+        batch = self.v._select_batch(1)
+        self.assertEqual(len(batch), 1)
+        self.assertEqual(batch[0]['url'], 'http://x/a-cand.m3u8')
+
+    def test_count_weak_still_beats_quality_weak(self):
+        self._setup_quality_weak_vs_healthy()
+        # 频道C：0 有效线（数量弱），候选 score 仅 5
+        recheck_source(self.db, 'http://x/c-cand.m3u8', key='CHAN_C', score=5)
+        batch = self.v._select_batch(2)
+        self.assertEqual([r['url'] for r in batch],
+                         ['http://x/c-cand.m3u8', 'http://x/a-cand.m3u8'])
+
+    def test_no_throughput_data_is_not_quality_weak(self):
+        # 频道D：3 条有效线、无任何吞吐数据 -> clean=3 -> 健康
+        for i in range(3):
+            make_deliverable_line(self.db, 'http://x/d%d.m3u8' % i, 'CHAN_D', 50)
+        counts = self.v._clean_line_counts({'CHAN_D'})
+        self.assertEqual(counts['CHAN_D'], 3)
+
+    def test_toggle_off_falls_back_to_two_tiers(self):
+        self._setup_quality_weak_vs_healthy()
+        self.cfg.settings['verify_quality_weak_enabled'] = False
+        batch = self.v._select_batch(1)
+        self.assertEqual(batch[0]['url'], 'http://x/b-cand.m3u8')   # 仅按 score
+
+    def test_failed_probe_counts_dirty(self):
+        # ok=0 的吞吐检查按 2.0 罚分计入窗口 -> 该线为脏
+        make_deliverable_line(self.db, 'http://x/e1.m3u8', 'CHAN_E', 90, ratio=0.2)
+        sid2 = make_deliverable_line(self.db, 'http://x/e2.m3u8', 'CHAN_E', 80)
+        sid3 = make_deliverable_line(self.db, 'http://x/e3.m3u8', 'CHAN_E', 70)
+        insert_throughput(self.db, sid2, None, ok=0)
+        insert_throughput(self.db, sid3, None, ok=0)
+        recheck_source(self.db, 'http://x/e-cand.m3u8', key='CHAN_E', score=1)
+        counts = self.v._clean_line_counts({'CHAN_E'})
+        self.assertEqual(counts['CHAN_E'], 1)     # 只有 e1 干净 -> 质量弱
+
+
+class TestBlacklistRecheck(RecheckCase):
+    """方案C：陈旧拉黑复核。"""
+
+    STALE = 'http://203.0.113.9/live/jade.m3u8'        # 不命中任何现行规则
+    STALE2 = 'http://203.0.113.10/live/jade2.m3u8'
+    RULED = 'http://live.264788.xyz/x.m3u8'            # 命中 rules.json 现行域名
+
+    def test_manual_offline_survives_rediscovery_and_does_not_consume_quota(self):
+        disc = SourceDiscovery(self.cfg, self.db, None)
+        entry = dict(url=self.STALE, name='CCTV1', score=100)
+        disc.ingest([entry], 'test')
+        marker = 'manual-offline: broken'
+        self.db.execute("UPDATE sources SET status='blacklisted', verdict_reason=?, last_verified=?",
+                        (marker, iso_plus_hours(-720)))
+        recheck_source(self.db, self.STALE2, status='blacklisted', score=1)
+        for change in ({}, {'container': 'hls', 'encryption': 'aes128'}):
+            with self.subTest(change=change):
+                disc.ingest([dict(entry, **change)], 'test')
+                row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
+                self.assertEqual((row['status'], row['verdict_reason']), ('blacklisted', marker))
+                self.assertEqual([r['url'] for r in self.v._select_blacklist_recheck(1)],
+                                 [self.STALE2])
+
+    def test_offline_during_probe_wins_over_late_success(self):
+        sid = recheck_source(self.db, self.STALE)
+        snapshot = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+        self.db.execute("UPDATE sources SET status='blacklisted', verdict_reason='manual-offline: bad' "
+                        "WHERE id=?", (sid,))
+        self.v.record(snapshot, dict(HD_MEDIA, alive=True, av='video', container='hls'), 1)
+        self.assertEqual(self.db.query_one('SELECT status, verdict_reason FROM sources WHERE id=?', (sid,)),
+                         dict(status='blacklisted', verdict_reason='manual-offline: bad'))
+
+    def test_stale_selected_ruled_and_orphan_skipped(self):
+        old = iso_plus_hours(-24 * 30)
+        recheck_source(self.db, self.STALE, key='TVB翡翠台', status='blacklisted',
+                      score=70, last_verified=old)
+        recheck_source(self.db, self.RULED, key='TVB翡翠台', status='blacklisted',
+                      score=60, last_verified=old)
+        recheck_source(self.db, 'http://203.0.113.11/o.m3u8', key='',
+                      status='blacklisted', score=50, last_verified=old)
+        picked = self.v._select_blacklist_recheck(5)
+        self.assertEqual([r['url'] for r in picked], [self.STALE])
+
+    def test_quota_and_order(self):
+        old = iso_plus_hours(-24 * 30)
+        recheck_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
+                      score=10, last_verified=old)
+        recheck_source(self.db, self.STALE2, key='CCTV2', status='blacklisted',
+                      score=70, last_verified=old)
+        recheck_source(self.db, 'http://203.0.113.12/z.m3u8', key='CCTV3',
+                      status='blacklisted', score=50, last_verified=old)
+        calls = []
+        real = self.db.query
+
+        def wrapped(sql, params=()):
+            calls.append(sql)
+            return real(sql, params)
+
+        self.db.query = wrapped
+        picked = self.v._select_blacklist_recheck(2)
+        self.assertEqual([r['url'] for r in picked], [self.STALE2,
+                                                      'http://203.0.113.12/z.m3u8'])
+        self.assertEqual(len(calls), 2)
+        self.assertIn('SELECT id, url FROM sources', calls[0])
+        self.assertNotIn('drm_key', calls[0])
+        self.assertIn('SELECT * FROM sources WHERE id IN', calls[1])
+        self.assertEqual(picked[0]['status'], 'blacklisted')
+        self.assertIn('drm_key', picked[0])
+
+    def test_fresh_last_verified_skipped(self):
+        recheck_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
+                      score=70, last_verified=utcnow())   # 7 天缓存未到期
+        self.assertEqual(self.v._select_blacklist_recheck(5), [])
+
+    def test_fail_keeps_blacklisted_with_backoff(self):
+        recheck_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
+                      score=70, last_verified=iso_plus_hours(-24 * 30))
+        row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
+        verdict = self.v.record(row, {'alive': False, 'why': 'timeout'}, 1000)
+        self.assertEqual(verdict, 'fail')
+        cur = self.db.query_one(
+            'SELECT status, fail_streak, last_verified FROM sources WHERE url=?',
+            (self.STALE,))
+        self.assertEqual(cur['status'], 'blacklisted')    # 不因为复核改变身份
+        self.assertEqual(cur['fail_streak'], 1)
+        self.assertIsNotNone(cur['last_verified'])        # 计入 7 天复核缓存
+
+    def test_ok_revives_to_active(self):
+        recheck_source(self.db, self.STALE, key='CCTV1', status='blacklisted',
+                      score=70, last_verified=iso_plus_hours(-24 * 30))
+        row = self.db.query_one('SELECT * FROM sources WHERE url=?', (self.STALE,))
+        verdict = self.v.record(row, {**HD_MEDIA, 'alive': True, 'av': 'video(TS:H.264视频)',
+                                      'container': 'hls', 'encryption': '',
+                                      'drm': '', 'key_present': False}, 50)
+        self.assertEqual(verdict, 'ok')
+        cur = self.db.query_one('SELECT status, profile FROM sources WHERE url=?',
+                                (self.STALE,))
+        self.assertEqual(cur['status'], 'active')
+        self.assertEqual(cur['profile'], 'direct')
+
+
+class TestRecheckIntegration(RecheckCase):
+    """方案C 与 run() 的集成：复核配额被追加进批次并真正探测。"""
+
+    def test_run_appends_recheck_and_probes(self):
+        old = iso_plus_hours(-24 * 30)
+        recheck_source(self.db, TestBlacklistRecheck.STALE, key='CCTV1',
+                      status='blacklisted', score=70, last_verified=old)
+        net = ProbeNet()
+        self.v.net = net
+        stats = self.v.run()
+        self.assertEqual(stats['batch'], 1)               # 无候选，只有复核 1 条
+        self.assertIn((TestBlacklistRecheck.STALE, 393216),
+                      [(u, l) for u, l in net.fetched])
+        cur = self.db.query_one('SELECT status FROM sources WHERE url=?',
+                                (TestBlacklistRecheck.STALE,))
+        self.assertEqual(cur['status'], 'blacklisted')    # fail 后保持
+
+    def test_run_skips_recheck_when_disabled(self):
+        old = iso_plus_hours(-24 * 30)
+        recheck_source(self.db, TestBlacklistRecheck.STALE, key='CCTV1',
+                      status='blacklisted', score=70, last_verified=old)
+        self.cfg.settings['blacklist_recheck_enabled'] = False
+        net = ProbeNet()
+        self.v.net = net
+        stats = self.v.run()
+        self.assertEqual(stats['batch'], 0)
+        self.assertEqual(net.fetched, [])
 
 
 if __name__ == '__main__':

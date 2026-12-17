@@ -21,30 +21,38 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import sys
-import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from offline_fixtures import KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON  # noqa: E402
-from offline_fixtures import write_test_config  # noqa: E402
-from app import schema, urlkey  # noqa: E402
-from app.config import Config                                    # noqa: E402
-from app.db import Database, utcnow  # noqa: E402
-from app.schema import (DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V6, DDL_V7, DDL_V8, SCHEMA_VERSION)  # noqa: E402
-from app.delivery import CAPS_ENUM, route_of  # noqa: E402
-from app.hub import (HUB_SCHEMA, MAX_FEEDBACK_BYTES, MAX_FEEDBACK_NOTICES,
-                     MAX_FEEDBACK_RESULTS, NOTICE_CODES, Hub, parse_caps)  # noqa: E402
-from app.httpserver import HttpServer                            # noqa: E402
+from app import schema, urlkey
+from app.config import Config
+from app.db import (
+    Database, FREEZE_FIELDS, FREEZE_REPORT_THRESHOLD_SECONDS, FREEZE_THRESHOLD_SECONDS, utcnow,
+)
+from app.delivery import CAPS_ENUM, route_of
+from app.httpserver import HttpServer
+from app.hub import (
+    HUB_SCHEMA, Hub, MAX_FEEDBACK_BYTES, MAX_FEEDBACK_NOTICES, MAX_FEEDBACK_RESULTS, NOTICE_CODES,
+    parse_caps,
+)
+from app.schema import (
+    DDL_V1, DDL_V2, DDL_V3, DDL_V4, DDL_V6, DDL_V7, DDL_V9, SCHEMA_VERSION, _apply_ddl_v9,
+    _column_exists,
+)
+from offline_fixtures import (
+    DatabasePathCase, KID_HEX as TVB_KID, LICENSE as TVB_KEY_JSON, insert_source,
+    make_root as make_server_root, migrated_db,
+)
+
 
 TOKEN = 'unit-test-token-0123456789abcdef'
 # 合成 ClearKey 样本；kid 与测试 MPD/许可证向量保持一致
@@ -54,17 +62,9 @@ FLV_URL = 'http://198.51.100.42/qctv.fengshows.cn/live/0701pcc72.flv'
 
 
 def make_root(hub_enabled=True):
-    """临时项目根：公开元数据与合成 settings，并把 hub 段写成测试用值。"""
-    tmp = tempfile.mkdtemp(prefix='iptv-hub-')
-    write_test_config(tmp)
-    p = os.path.join(tmp, 'config', 'settings.json')
-    with open(p, encoding='utf-8') as fh:
-        d = json.load(fh)
-    d['hub'] = {'enabled': bool(hub_enabled), 'feedback_token': TOKEN}
-    with open(p, 'w', encoding='utf-8') as fh:
-        json.dump(d, fh, ensure_ascii=False, indent=2)
-    os.makedirs(os.path.join(tmp, 'data', 'output'), exist_ok=True)
-    return tmp
+    root = make_server_root(hub={'enabled': bool(hub_enabled), 'feedback_token': TOKEN})
+    os.makedirs(os.path.join(root, 'data', 'output'), exist_ok=True)
+    return root
 
 
 def add_source(db, url, channel_key, **kw):
@@ -72,47 +72,21 @@ def add_source(db, url, channel_key, **kw):
     settings = kw.pop('settings', {'signed_url_params': [], 'signed_url_params_by_host': {}})
     uk = urlkey.url_key(url, urlkey.resolve_signed_params(url, settings))
     now = utcnow()
-    row = {
-        'url': url, 'url_hash': urlkey.url_hash(url), 'channel_name': channel_key,
-        'channel_key': channel_key, 'origin': 'test', 'status': 'active',
-        'av': 'video', 'score': 10.0, 'first_seen': now, 'last_seen': now,
-        'last_verified': now, 'profile': 'direct', 'url_key': uk,
-        'container': 'hls', 'encryption': '', 'drm': '', 'keyformat': '',
-        'kid': '', 'drm_key': None,
-    }
-    row.update(kw)
-    cols = ','.join(row)
-    marks = ','.join('?' * len(row))
-    db.execute('INSERT INTO sources(%s) VALUES(%s)' % (cols, marks), tuple(row.values()))
-    return db.query_one('SELECT id FROM sources WHERE url_hash=?', (row['url_hash'],))['id']
+    fields = dict(url_hash=urlkey.url_hash(url), status='active', av='video', score=10.0,
+                  first_seen=now, last_seen=now, last_verified=now, profile='direct', url_key=uk,
+                  container='hls', encryption='', drm='', keyformat='', kid='', drm_key=None)
+    fields.update(kw)
+    return insert_source(db, url, channel_key, **fields)
 
 
 # ============================ 纯函数 ============================
 class TestRouteOf(unittest.TestCase):
-    def test_每个分支(self):
-        self.assertEqual(route_of('hls', '', ''), 'hls-ts')
-        self.assertEqual(route_of('ts', '', ''), 'hls-ts')
-        self.assertEqual(route_of('m3u8', '', ''), 'hls-ts')
-        self.assertEqual(route_of(None, '', '', HLS_URL), 'hls-ts')      # 容器缺失按后缀推断
-        self.assertEqual(route_of('hls', 'aes128', ''), 'hls-aes128')
-        self.assertEqual(route_of('flv', '', ''), 'flv')
-        self.assertEqual(route_of('dash', 'cenc', 'clearkey'), 'dash-clearkey')
-        self.assertEqual(route_of('dash', 'clearkey', ''), 'dash-clearkey')
-        self.assertEqual(route_of('dash', 'CENC', 'CLEARKEY'), 'dash-clearkey')  # 大小写
-
-    def test_fail_closed_分支(self):
-        # 契约 §3.1 明确不在 v1 内
-        self.assertIsNone(route_of('hls', 'sample-aes', ''))
-        self.assertIsNone(route_of('dash', '', ''))
-        self.assertIsNone(route_of('dash', 'cenc', 'widevine'))
-        self.assertIsNone(route_of('dash', 'cenc', 'playready'))
-        self.assertIsNone(route_of('dash', 'cenc', 'cenc-unknown'))
-        self.assertIsNone(route_of('dash', 'cbcs', 'clearkey'))
-        self.assertIsNone(route_of('hls', 'cenc', 'clearkey'))
-        self.assertIsNone(route_of('hls', '', 'clearkey'))
+    def test_route_inference_and_case(self):
+        # The common route/Media3 projection matrix lives in TestSharedDeliveryRoute.
+        self.assertEqual(route_of(None, '', '', HLS_URL), 'hls-ts')
+        self.assertEqual(route_of('dash', 'CENC', 'CLEARKEY'), 'dash-clearkey')
         self.assertIsNone(route_of('flv', 'aes128', ''))
         self.assertIsNone(route_of('flv', '', 'clearkey'))
-        self.assertIsNone(route_of('unknown', '', ''))
 
     def test_route枚举封闭(self):
         self.assertEqual(set(CAPS_ENUM), {'hls-ts', 'hls-aes128', 'flv',
@@ -143,33 +117,37 @@ class TestParseCaps(unittest.TestCase):
 
 
 # ============================ 投递 ============================
-class TestSubscription(unittest.TestCase):
+class HubCase(unittest.TestCase):
     def setUp(self):
         self.root = make_root()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
+        self.addCleanup(self.db.close)
         self.hub = Hub(self.cfg, self.db)
-        self.settings = self.cfg.settings
 
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
+    def _row(self, **kw):
+        row = {'url': HLS_URL, 'url_key': None, 'container': 'hls', 'encryption': '',
+               'drm': '', 'kid': '', 'drm_key': None, 'score': 10.0, 'verified_at': None}
+        row.update(kw)
+        return row
 
+
+class TestSubscription(HubCase):
     def _seed(self):
         add_source(self.db, HLS_URL, '无线新闻', container='hls', encryption='',
-                   profile='direct', settings=self.settings)
+                   profile='direct', settings=self.cfg.settings)
         add_source(self.db, 'http://a/2.m3u8', '无线新闻', container='hls',
                    encryption='aes128', profile='direct', score=5.0,
-                   settings=self.settings)
+                   settings=self.cfg.settings)
         add_source(self.db, TVB_MPD, '无线新闻', container='dash', encryption='cenc',
                    drm='clearkey', kid=TVB_KID, drm_key=TVB_KEY_JSON,
-                   profile='media3-json', score=92.0, settings=self.settings)
+                   profile='media3-json', score=92.0, settings=self.cfg.settings)
         add_source(self.db, FLV_URL, 'Viutv', container='flv', encryption='',
-                   profile='direct', settings=self.settings)
+                   profile='direct', settings=self.cfg.settings)
         # 不可投递态：不得出现
         add_source(self.db, 'http://a/needkey.m3u8', 'Viutv', container='hls',
-                   encryption='sample-aes', profile='need-key', settings=self.settings)
+                   encryption='sample-aes', profile='need-key', settings=self.cfg.settings)
 
     def _chan(self, payload, cid):
         got = [c for c in payload['channels'] if c['channel_id'] == cid]
@@ -250,7 +228,7 @@ class TestSubscription(unittest.TestCase):
         self.assertEqual(len(dash), 1)
         d = dash[0]
         self.assertEqual(d['url_key'], urlkey.url_key(
-            TVB_MPD, urlkey.resolve_signed_params(TVB_MPD, self.settings)))
+            TVB_MPD, urlkey.resolve_signed_params(TVB_MPD, self.cfg.settings)))
         self.assertEqual(len(d['url_key']), 40)
         self.assertEqual(d['kid'], TVB_KID)
         self.assertEqual(d['clearkey']['keys'][0]['k'], '_-7dzLuqmYh3ZlVEMyIRAA')
@@ -400,8 +378,7 @@ class TestSubscription(unittest.TestCase):
         root = make_root(hub_enabled=False)
         try:
             cfg = Config(root)
-            db = Database(cfg.db_path)
-            db.migrate(cfg.settings)
+            db = migrated_db(cfg.db_path, cfg.settings)
             self.assertFalse(Hub(cfg, db).enabled())
             db.close()
         finally:
@@ -417,8 +394,7 @@ class TestSubscription(unittest.TestCase):
             with open(p, 'w', encoding='utf-8') as fh:
                 json.dump(d, fh, ensure_ascii=False)
             cfg = Config(root)
-            db = Database(cfg.db_path)
-            db.migrate(cfg.settings)
+            db = migrated_db(cfg.db_path, cfg.settings)
             h = Hub(cfg, db)
             self.assertFalse(h.enabled())                      # fail-closed
             self.assertEqual(h.token(), '')
@@ -441,26 +417,8 @@ class TestSubscription(unittest.TestCase):
 
 
 # ============================ 投递路由过滤（与 Builder 同源）============================
-class TestHubDeliveryRouteFilter(unittest.TestCase):
+class TestHubDeliveryRouteFilter(HubCase):
     """Hub 基础候选必须与 Builder 一样拒掉 FLV / 异族 DRM / HLS DRM / sample-aes。"""
-
-    def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
-        self.settings = self.cfg.settings
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def _row(self, **kw):
-        row = {'url': HLS_URL, 'url_key': None, 'container': 'hls', 'encryption': '',
-               'drm': '', 'kid': '', 'drm_key': None, 'score': 10.0, 'verified_at': None}
-        row.update(kw)
-        return row
 
     def test_route_entry拒绝flv接受hls_ts(self):
         self.assertEqual(self.hub._route_entry(self._row())['route'], 'hls-ts')
@@ -475,9 +433,9 @@ class TestHubDeliveryRouteFilter(unittest.TestCase):
         for i in range(3):
             add_source(self.db, 'http://a/viutv-bad%d.flv' % i, '无线新闻',
                        container='flv', encryption='', profile='direct',
-                       score=99.0 - i, settings=self.settings)
+                       score=99.0 - i, settings=self.cfg.settings)
         add_source(self.db, HLS_URL, '无线新闻', container='hls', encryption='',
-                   profile='direct', score=5.0, settings=self.settings)
+                   profile='direct', score=5.0, settings=self.cfg.settings)
         rows = self.hub._line_rows().get('无线新闻') or []
         self.assertEqual([r['url'] for r in rows], [HLS_URL])
         p = self.hub.build_subscription(caps='hls-ts')
@@ -487,20 +445,12 @@ class TestHubDeliveryRouteFilter(unittest.TestCase):
 
 
 # ============================ 回流 ============================
-class TestFeedback(unittest.TestCase):
+class TestFeedback(HubCase):
     def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
+        super().setUp()
         self.sid = add_source(self.db, HLS_URL, 'TVB翡翠台', settings=self.cfg.settings)
         self.url_key = self.db.query_one('SELECT url_key FROM sources WHERE id=?',
                                          (self.sid,))['url_key']
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def test_feedback_schema_buckets_are_bounded_ascii_integers(self):
         from app.hub import HUB_SCHEMA_COUNTS_META
@@ -689,13 +639,9 @@ class TestFeedback(unittest.TestCase):
 
 
 # ============================ 聚合 ============================
-class TestFeedbackSummary(unittest.TestCase):
+class TestFeedbackSummary(HubCase):
     def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
+        super().setUp()
         self.ok_id = add_source(self.db, HLS_URL, 'TVB翡翠台',
                                 settings=self.cfg.settings)
         self.ok_key = self.db.query_one('SELECT url_key FROM sources WHERE id=?',
@@ -705,10 +651,6 @@ class TestFeedbackSummary(unittest.TestCase):
                                   status='dead', av=None, settings=self.cfg.settings)
         self.fail_key = self.db.query_one('SELECT url_key FROM sources WHERE id=?',
                                           (self.fail_id,))['url_key']
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def _report(self, url_key, outcome, channel='TVB翡翠台'):
         self.hub.record_feedback({'client': 'kantv', 'results': [
@@ -773,17 +715,9 @@ class TestFeedbackSummary(unittest.TestCase):
 
 
 # ============================ DDL_V7 ============================
-class TestMigrationV7(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-v7-')
-        self.path = os.path.join(self.tmp, 't.db')
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
+class TestMigrationV7(DatabasePathCase):
     def test_建表与索引与版本(self):
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
         self.assertGreaterEqual(SCHEMA_VERSION, 8)      # v7 建表这一事实继续成立
         cols = [r['name'] for r in db.query('PRAGMA table_info(playback_reports)')]
@@ -809,8 +743,7 @@ class TestMigrationV7(unittest.TestCase):
         db.close()
 
     def test_幂等可重入(self):
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         db.set_meta('hub_seq', 1)          # 触发一次写入
         db.migrate({})
         db.migrate({})
@@ -841,8 +774,7 @@ class TestMigrationV7(unittest.TestCase):
 
     def test_cleanup按保留期裁剪回流表(self):
         import datetime
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         old = (datetime.datetime.now(datetime.timezone.utc)
                - datetime.timedelta(days=200)).strftime('%Y-%m-%dT%H:%M:%SZ')
         db.execute('INSERT INTO playback_reports(reported_at, outcome) VALUES (?,?)',
@@ -854,7 +786,7 @@ class TestMigrationV7(unittest.TestCase):
         self.assertEqual(len(rows), 1)     # 200 天前被裁掉，当天的保留
         db.close()
 
-    def test_cleanup在无回流表时也不报错(self):
+    def test_cleanup在无回流和notices表时也不报错(self):
         db = Database(self.path)
         # 只建 meta + sources，不迁移到 v7
         for stmt in DDL_V1:
@@ -871,8 +803,7 @@ class TestHttpEndToEnd(unittest.TestCase):
         self.cfg = Config(self.root)
         self.cfg.settings['http']['host'] = '127.0.0.1'
         self.cfg.settings['http']['port'] = 0            # 由内核分配空闲端口
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
         self.hub = Hub(self.cfg, self.db)
         self.sid = add_source(self.db, HLS_URL, 'TVB翡翠台', settings=self.cfg.settings)
         self.server = HttpServer(self.cfg, None, self.hub)
@@ -1013,29 +944,12 @@ class TestHttpEndToEnd(unittest.TestCase):
 
 
 # ============================ v1.1 修复轮：F2 / F3 / F4 / F6 ============================
-class TestF2UrlKeyNonEmpty(unittest.TestCase):
+class TestF2UrlKeyNonEmpty(HubCase):
     """F2：`routes[].url_key` 必填非空（v1.1 §3 / §2.5）。
 
     安全网：只要本项成立，客户端就**永远不进入本地兜底计算**分支 ——
     那条分支正是 v1 两端 url_key 分歧的来源。
     """
-
-    def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def _row(self, **kw):
-        row = {'url': HLS_URL, 'url_key': None, 'container': 'hls', 'encryption': '',
-               'drm': '', 'kid': '', 'drm_key': None, 'score': 10.0, 'verified_at': None}
-        row.update(kw)
-        return row
 
     def test_缺url_key现场补算(self):
         row = self._row()
@@ -1095,19 +1009,8 @@ class TestF2UrlKeyNonEmpty(unittest.TestCase):
         self.assertEqual(ch['coverage'], 'unsupported_for_client')
 
 
-class TestF3SignedParams(unittest.TestCase):
+class TestF3SignedParams(HubCase):
     """F3：投递 `signed_params`（v1.1 §3 加法字段，供客户端算非枢纽来源的 url_key）。"""
-
-    def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def test_与settings同源(self):
         sp = self.hub.build_subscription(caps='hls-ts')['signed_params']
@@ -1162,15 +1065,11 @@ class TestF3SignedParams(unittest.TestCase):
             TVB_MPD, urlkey.resolve_signed_params(TVB_MPD, self.cfg.settings)))
 
 
-class TestF4VectorsEndpoint(unittest.TestCase):
+class TestF4VectorsEndpoint(HubCase):
     """F4：`GET /api/hub/v1/urlkey-vectors`（v1.1 §2.5）。"""
 
     def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
+        super().setUp()
         os.makedirs(os.path.join(self.root, 'docs'), exist_ok=True)
         self.path = os.path.join(self.root, 'docs', 'urlkey_vectors.json')
         # 端点只负责交付向量；契约算法另由 test_url_key 覆盖。绝不读取现场向量。
@@ -1179,10 +1078,6 @@ class TestF4VectorsEndpoint(unittest.TestCase):
                    for url in urls]
         with open(self.path, 'w', encoding='utf-8') as handle:
             json.dump(vectors, handle)
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def test_返回向量数组(self):
         code, headers, body = self.hub.vectors_response()
@@ -1235,19 +1130,8 @@ class TestF4VectorsEndpoint(unittest.TestCase):
         self.assertNotIn('url_key_vectors', self.hub.build_subscription(caps='hls-ts'))
 
 
-class TestF6Notices(unittest.TestCase):
+class TestF6Notices(HubCase):
     """F6：回流 `notices[]`（v1.1 §4/§5.2）。"""
-
-    def setUp(self):
-        self.root = make_root()
-        self.cfg = Config(self.root)
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
-        self.hub = Hub(self.cfg, self.db)
-
-    def tearDown(self):
-        self.db.close()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def _payload(self, notices):
         p = {'hub_schema': 1, 'client': 'kantv', 'app': '0.1.8',
@@ -1367,19 +1251,11 @@ class TestF6Notices(unittest.TestCase):
         self.assertEqual(NOTICE_CODES, ('schema_unsupported', 'caps_unknown', 'other'))
 
 
-class TestMigrationV8(unittest.TestCase):
+class TestMigrationV8(DatabasePathCase):
     """DDL_V8：`hub_notices` 表 + 索引 + 幂等 + 保留期。"""
 
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='iptv-v8-')
-        self.path = os.path.join(self.tmp, 't.db')
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
     def test_建表与索引(self):
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         self.assertGreaterEqual(SCHEMA_VERSION, 8)      # v8 建表这一事实继续成立
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
         cols = [r['name'] for r in db.query('PRAGMA table_info(hub_notices)')]
@@ -1421,8 +1297,7 @@ class TestMigrationV8(unittest.TestCase):
         db.close()
 
     def test_幂等可重入(self):
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         db.migrate({})
         db.migrate({})
         self.assertEqual(db.get_meta('schema_version'), str(SCHEMA_VERSION))
@@ -1430,8 +1305,7 @@ class TestMigrationV8(unittest.TestCase):
 
     def test_cleanup裁剪notices与reports(self):
         import datetime
-        db = Database(self.path)
-        db.migrate({})
+        db = migrated_db(self.path, {})
         old = (datetime.datetime.now(datetime.timezone.utc)
                - datetime.timedelta(days=200)).strftime('%Y-%m-%dT%H:%M:%SZ')
         for ts in (old, utcnow()):
@@ -1445,14 +1319,6 @@ class TestMigrationV8(unittest.TestCase):
             'SELECT COUNT(*) AS c FROM playback_reports')['c'], 1)
         db.close()
 
-    def test_旧库无notices表时cleanup不报错(self):
-        db = Database(self.path)
-        for stmt in DDL_V1:
-            db.conn.execute(stmt)
-        db.conn.commit()
-        db.cleanup(retention_days=90)
-        db.close()
-
 
 class TestHubCacheLockVectorAndTransport(unittest.TestCase):
     """覆盖 Deliverable 5（缓存隔离/锁释放/回流定向查询/向量双路径）与 Deliverable 7（静态 ETag/gzip/healthz 日志）。"""
@@ -1462,8 +1328,7 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
         self.cfg = Config(self.root)
         self.cfg.settings['http']['host'] = '127.0.0.1'
         self.cfg.settings['http']['port'] = 0
-        self.db = Database(self.cfg.db_path)
-        self.db.migrate(self.cfg.settings)
+        self.db = migrated_db(self.cfg.db_path, self.cfg.settings)
         self.reverify_calls = []
         self.hub = Hub(self.cfg, self.db, on_reverify=lambda: self.reverify_calls.append(1))
         self.sid = add_source(self.db, HLS_URL, 'TVB翡翠台', settings=self.cfg.settings)
@@ -1914,6 +1779,228 @@ class TestHubCacheLockVectorAndTransport(unittest.TestCase):
                                 for rec in logs_bad.records))
         finally:
             srv.shutdown()
+
+
+FREEZE_URL = 'http://120.196.235.42:9901/tsfile/live/1006_1.m3u8?key=fixture-auth-eec577e289ee'
+
+
+CH = 'TVB翡翠台'
+
+
+GOOD = {'active_seconds': 300.0, 'freeze_seconds': 10.0, 'freeze_segments': 1,
+        'freeze_longest_seconds': 10.0, 'picture_progress_events': 120,
+        'freeze_long_segments': 0}
+
+
+class FreezeCase(HubCase):
+    def setUp(self):
+        super().setUp()
+        sid = add_source(self.db, FREEZE_URL, CH)
+        self.url_key = self.db.query_one('SELECT url_key FROM sources WHERE id=?', (sid,))['url_key']
+
+    def payload(self, item_extra=None, drop=None):
+        r = {'channel_id': CH, 'url_key': self.url_key, 'route': 'hls-ts',
+             'outcome': 'ok', 'engine': 'media3', 'first_frame_ms': 1820,
+             'stalls': 0, 'stall_seconds': 0.0, 'play_seconds': 600.0,
+             'fail_reason': None, 'observed_at': '2026-09-18T20:56:24+08:00'}
+        if item_extra:
+            r.update(item_extra)
+        for k in (drop or ()):
+            r.pop(k, None)
+        return {'hub_schema': 1, 'client': 'kantv', 'app': '0.2.21', 'session': 's-1',
+                'reported_at': '2026-09-18T21:05:14+08:00', 'results': [r]}
+
+    def row(self):
+        return self.db.query_one('SELECT * FROM playback_reports')
+
+
+class TestDdlV9(FreezeCase):
+    def test_七列都加到位(self):
+        want = {'active_seconds', 'freeze_seconds', 'freeze_segments',
+                'freeze_longest_seconds', 'picture_progress_events',
+                'freeze_long_segments', 'freeze_contract_ok'}
+        have = {r[1] for r in self.db.conn.execute(
+            'PRAGMA table_info(playback_reports)')}
+        self.assertTrue(want.issubset(have), '缺列: %s' % (want - have))
+        self.assertEqual(len(DDL_V9), 7)
+
+    def test_版本号已推进到9(self):
+        # v9 建表这一事实继续成立；版本随后续迭代（v10 吞吐表）继续递增
+        self.assertGreaterEqual(SCHEMA_VERSION, 9)
+        self.assertEqual(self.db.query_one(
+            "SELECT value FROM meta WHERE key='schema_version'")['value'], str(SCHEMA_VERSION))
+
+    def test_迁移幂等_重复调用不报错(self):
+        # 第一次 migrate 已完成；再跑一次应直接返回（current >= SCHEMA_VERSION）
+        self.db.migrate(self.cfg.settings)
+        # 再直接跑逐列守卫：列已存在 -> 一条 ALTER 都不执行，不抛异常
+        with self.db.transaction() as conn:
+            _apply_ddl_v9(conn)
+            _apply_ddl_v9(conn)
+        self.assertTrue(_column_exists(self.db.conn, 'playback_reports', 'freeze_contract_ok'))
+
+    def test_旧行不受影响_新列为NULL(self):
+        # 模拟迁移前写入的历史行（不带任何冻结字段）
+        self.hub.record_feedback(self.payload())
+        row = self.row()
+        for c in FREEZE_FIELDS + ('freeze_long_segments', 'freeze_contract_ok'):
+            self.assertIsNone(row[c], '%s 应为 NULL' % c)
+
+
+class TestFreezeIngest(FreezeCase):
+    def test_合规整组落库(self):
+        out = self.hub.record_feedback(self.payload(dict(GOOD)))
+        self.assertEqual(out['accepted'], 1)
+        self.assertEqual(out['freeze_ok'], 1)
+        self.assertEqual(out['freeze_violation'], 0)
+        self.assertEqual(out['freeze_partial'], 0)
+        row = self.row()
+        self.assertEqual(row['active_seconds'], 300.0)
+        self.assertEqual(row['freeze_seconds'], 10.0)
+        self.assertEqual(row['freeze_segments'], 1)
+        self.assertEqual(row['freeze_longest_seconds'], 10.0)
+        self.assertEqual(row['picture_progress_events'], 120)
+        self.assertEqual(row['freeze_long_segments'], 0)
+        self.assertEqual(row['freeze_contract_ok'], 1)
+
+    def test_零冻结与未上报必须区分(self):
+        # 上报了、且确实 0 冻结 -> contract_ok=1
+        self.hub.record_feedback(self.payload(
+            {'active_seconds': 600.0, 'freeze_seconds': 0.0, 'freeze_segments': 0,
+             'freeze_longest_seconds': 0.0, 'picture_progress_events': 240}))
+        self.assertEqual(self.row()['freeze_contract_ok'], 1)
+        self.assertEqual(self.row()['freeze_seconds'], 0.0)
+        # 完全未上报 -> 全 NULL、contract_ok 为 NULL（**不是 0**）
+        self.hub.record_feedback(self.payload())
+        rows = self.db.query('SELECT freeze_seconds, freeze_contract_ok '
+                             'FROM playback_reports ORDER BY id')
+        self.assertIsNone(rows[1]['freeze_seconds'])
+        self.assertIsNone(rows[1]['freeze_contract_ok'])
+
+    def test_缺项整组按未上报处理且只计数(self):
+        out = self.hub.record_feedback(self.payload({'freeze_seconds': 10.0}))
+        self.assertEqual(out['accepted'], 1)          # 绝不 4xx / 绝不丢弃
+        self.assertEqual(out['freeze_partial'], 1)
+        self.assertEqual(out['freeze_ok'], 0)
+        row = self.row()
+        self.assertIsNone(row['freeze_seconds'])      # 不做部分采信
+        self.assertIsNone(row['freeze_contract_ok'])
+
+    def test_未上报不计数(self):
+        out = self.hub.record_feedback(self.payload())
+        self.assertEqual((out['freeze_ok'], out['freeze_violation'],
+                          out['freeze_partial']), (0, 0, 0))
+
+    def test_五种不变式违反只计数不报错(self):
+        bad_cases = {
+            '超分母': dict(GOOD, freeze_seconds=400.0, freeze_longest_seconds=10.0),
+            '最长超累计': dict(GOOD, freeze_seconds=5.0, freeze_longest_seconds=9.0),
+            '段数与最长不同步': dict(GOOD, freeze_segments=0),
+            '段数>0但最长<阈值': dict(GOOD, freeze_longest_seconds=3.0),
+            '存在负值': dict(GOOD, freeze_seconds=-1.0, freeze_longest_seconds=0.0,
+                         freeze_segments=0),
+        }
+        for name, item in bad_cases.items():
+            out = self.hub.record_feedback(self.payload(item))
+            self.assertEqual(out['accepted'], 1, name)
+            self.assertEqual(out['freeze_violation'], 1, name)
+            self.assertEqual(out['freeze_ok'], 0, name)
+
+    def test_非数值字段算违反而非缺项(self):
+        out = self.hub.record_feedback(self.payload(dict(GOOD, active_seconds='abc')))
+        self.assertEqual(out['freeze_violation'], 1)
+        self.assertEqual(out['freeze_partial'], 0)
+        self.assertEqual(self.row()['freeze_contract_ok'], 0)
+
+    def test_报表字段可单独出现且不触发缺项(self):
+        out = self.hub.record_feedback(self.payload({'freeze_long_segments': 13}))
+        self.assertEqual(out['freeze_partial'], 0)
+        self.assertEqual(self.row()['freeze_long_segments'], 13)
+        self.assertIsNone(self.row()['freeze_contract_ok'])
+
+    def test_报表字段负值被丢弃(self):
+        self.hub.record_feedback(self.payload(dict(GOOD, freeze_long_segments=-3)))
+        self.assertIsNone(self.row()['freeze_long_segments'])
+        self.assertEqual(self.row()['freeze_contract_ok'], 1)   # 不影响主字段判定
+
+    def test_报表字段的_1哨兵等价于键缺席(self):
+        """对端 2026-09-18 实现：`freeze_long_segments` 取不到时发 -1。
+
+        契约允许"键缺席"与"-1 哨兵"两种表示，**二者等价、都落 NULL**，
+        且**都必须能与"确实没有 ≥45 s 段"（=0）区分开**。
+        """
+        # ① 键缺席（GOOD 里本身带该键，此处显式去掉）
+        absent = {k: v for k, v in GOOD.items() if k != 'freeze_long_segments'}
+        self.hub.record_feedback(self.payload(absent))
+        # ② -1 哨兵
+        self.hub.record_feedback(self.payload(dict(GOOD, freeze_long_segments=-1)))
+        # ③ 真的没有长冻结
+        self.hub.record_feedback(self.payload(dict(GOOD, freeze_long_segments=0)))
+        rows = self.db.query('SELECT freeze_long_segments, freeze_contract_ok '
+                             'FROM playback_reports ORDER BY id')
+        self.assertIsNone(rows[0]['freeze_long_segments'])     # 缺席 -> NULL
+        self.assertIsNone(rows[1]['freeze_long_segments'])     # -1   -> NULL（不是 -1，也不是违反）
+        self.assertEqual(rows[2]['freeze_long_segments'], 0)   # 0    -> 0（与"取不到"严格区分）
+        for r in rows:
+            self.assertEqual(r['freeze_contract_ok'], 1)       # 三者都不影响成组判定
+
+    def test_未知字段仍被忽略且原文留存(self):
+        out = self.hub.record_feedback(self.payload(dict(GOOD, freeze_something_new=7)))
+        self.assertEqual(out['accepted'], 1)
+        self.assertIn('freeze_something_new', self.row()['raw_json'])
+
+    def test_整组齐但阈值边界恰好等于6秒算合规(self):
+        self.hub.record_feedback(self.payload(
+            dict(GOOD, freeze_seconds=FREEZE_THRESHOLD_SECONDS,
+                 freeze_longest_seconds=FREEZE_THRESHOLD_SECONDS)))
+        self.assertEqual(self.row()['freeze_contract_ok'], 1)
+
+
+class TestFreezeSummary(FreezeCase):
+    def test_冻结率按已上报记录计算(self):
+        self.hub.record_feedback(self.payload(dict(GOOD)))            # 300 / 10
+        self.hub.record_feedback(self.payload(
+            {'active_seconds': 100.0, 'freeze_seconds': 40.0, 'freeze_segments': 2,
+             'freeze_longest_seconds': 25.0, 'picture_progress_events': 40,
+             'freeze_long_segments': 1}))
+        self.hub.record_feedback(self.payload())                      # 未上报：不得稀释
+        s = self.hub.feedback_summary()
+        route = s['channels'][0]['routes'][0]
+        frz = route['freeze']
+        self.assertEqual(frz['reported'], 2)
+        self.assertEqual(frz['contract_ok'], 2)
+        self.assertEqual(frz['active_seconds'], 400.0)
+        self.assertEqual(frz['freeze_seconds'], 50.0)
+        self.assertEqual(frz['freeze_ratio'], 0.125)
+        self.assertEqual(frz['segments'], 3)
+        self.assertEqual(frz['longest_seconds'], 25.0)
+        self.assertEqual(frz['long_segments'], 1)
+        self.assertEqual(frz['threshold_seconds'], FREEZE_THRESHOLD_SECONDS)
+        self.assertEqual(frz['long_threshold_seconds'], FREEZE_REPORT_THRESHOLD_SECONDS)
+        self.assertEqual(route['device']['reports'], 3)               # 未上报那条仍在播放统计里
+        self.assertEqual(s['totals']['freeze_reported'], 2)
+        self.assertEqual(s['totals']['freeze_contract_violation'], 0)
+
+    def test_违反不变式的记录仍计入冻结秒但不计入合规(self):
+        self.hub.record_feedback(self.payload(dict(GOOD, freeze_seconds=400.0)))
+        s = self.hub.feedback_summary()
+        frz = s['channels'][0]['routes'][0]['freeze']
+        self.assertEqual(frz['reported'], 1)
+        self.assertEqual(frz['contract_ok'], 0)
+        self.assertEqual(frz['contract_violation'], 1)
+        self.assertEqual(s['totals']['freeze_contract_violation'], 1)
+
+    def test_从未收到冻结字段时聚合为中性值(self):
+        self.hub.record_feedback(self.payload())
+        frz = self.hub.feedback_summary()['channels'][0]['routes'][0]['freeze']
+        self.assertEqual(frz['reported'], 0)
+        self.assertEqual(frz['active_seconds'], 0.0)
+        self.assertIsNone(frz['freeze_ratio'])       # 分母为 0 -> None，而非 0.0
+
+    def test_旧库无冻结数据时summary不炸(self):
+        s = self.hub.feedback_summary()
+        self.assertEqual(s['totals']['freeze_reported'], 0)
+        self.assertEqual(s['totals']['freeze_seconds'], 0.0)
 
 
 if __name__ == '__main__':
