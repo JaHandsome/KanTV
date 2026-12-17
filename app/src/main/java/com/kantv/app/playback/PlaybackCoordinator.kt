@@ -367,6 +367,8 @@ class PlaybackCoordinator(
                     },
                 )
                 if (renderedFirstFrame) {
+                    // Buffering is governed by the network stall deadline, including any pending freeze action.
+                    frameProgressGeneration++
                     stablePlaybackGeneration++
                     scheduleStallFallbackIfNeeded()
                 }
@@ -375,7 +377,8 @@ class PlaybackCoordinator(
                 if (renderedFirstFrame) {
                     bufferingGeneration++
                     scheduler.cancelAll()
-                    scheduleFrameProgressFallback()
+                    // Exclude buffering time without counting Ready as picture progress.
+                    scheduleFrameProgressFallback(windowStartMs = elapsedRealtimeMs())
                     scheduleStablePlayback()
                 }
                 if (!renderedFirstFrame) openingStage = OpeningStage.PREPARING
@@ -654,7 +657,7 @@ class PlaybackCoordinator(
         }
     }
 
-    private fun scheduleFrameProgressFallback() {
+    private fun scheduleFrameProgressFallback(windowStartMs: Long = lastPictureProgressAtMs) {
         if (!renderedFirstFrame || paused) return
         val observedSession = activeSessionId
         val observedGeneration = ++frameProgressGeneration
@@ -667,7 +670,7 @@ class PlaybackCoordinator(
             if (frameProgressGeneration != observedGeneration) return@schedule
             // 安全阀：真实广播本就有静止画面（字幕版、静止图、黑场），
             // 持续到 PICTURE_FREEZE_ACTION_MS 才进恢复阶梯。
-            val frozenForMs = elapsedRealtimeMs() - lastPictureProgressAtMs
+            val frozenForMs = elapsedRealtimeMs() - windowStartMs
             if (frozenForMs < PICTURE_FREEZE_ACTION_MS) {
                 scheduler.schedule(PICTURE_FREEZE_ACTION_MS - frozenForMs) {
                     if (!paused && renderedFirstFrame && activeSessionId == observedSession &&

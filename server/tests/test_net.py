@@ -92,7 +92,7 @@ class TestStreamWindow(unittest.TestCase):
     """Use connected anonymous sockets without opening a listening port."""
 
     def read(self, payload, limit, window, budget):
-        net = make_net()
+        net = NetClient(minimal_config())
         client, peer = socket.socketpair()
         with client, peer:
             peer.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + payload)
@@ -116,6 +116,29 @@ class TestStreamWindow(unittest.TestCase):
     def test_budget_expiry_does_not_turn_partial_stream_into_success(self):
         with self.assertRaises(TimeoutError):
             self.read(b'3\r\nFLV\r\n', 32, 5, .05)
+
+    def test_wrapped_ssl_exception_only_finishes_an_expired_sampling_window(self):
+        net = NetClient(minimal_config())
+        for budget, elapsed, error in ((13, 5, None), (13, 4.9, ssl.SSLError), (4, 4, TimeoutError)):
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            response = mock.Mock(length=None)
+            response.fp.raw._sock = mock.Mock(spec=socket.socket)
+            timing = {}
+
+            def read(_size):
+                if not timing:
+                    return b'FLV'
+                clock.monotonic.return_value = elapsed
+                response.fp = None  # A TLS reader may close the response while propagating the error.
+                raise ssl.SSLError('wrapped read timeout')
+
+            response.read1.side_effect = read
+            with self.subTest(budget=budget, elapsed=elapsed), mock.patch('app.net.time', clock):
+                with self.assertRaises(error) if error else contextlib.nullcontext():
+                    data = net._read_body(response, 32, budget, 8, timing=timing, stream_window_s=5)
+                    self.assertEqual(data, b'FLV')
+                    self.assertFalse(timing['eof'])
 
     def test_byte_cap_is_distinct_from_premature_eof(self):
         payload = b'4\r\nFLVx\r\n0\r\n\r\n'

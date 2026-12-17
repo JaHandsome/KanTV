@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from app import bitstream, schema
 from app.builder import OutputBuilder
 from app.db import iso_plus_hours, iso_plus_seconds, utcnow
-from app.delivery import landing_key, migration_waiting
+from app.delivery import active_routes, collect_deliverable_lines, landing_key, migration_waiting
 from app.discovery import RepoMinerProvider, SourceDiscovery
 from app.health import HealthMonitor
 from app.hub import Hub
@@ -29,7 +29,7 @@ from app.verifier import (
     probe, probe_m3u8,
 )
 from docker_private_sources_fixture import avc, make_ts_video, packet, rbsp, ue
-from offline_fixtures import (FlvNet, HD_MEDIA, LICENSE, ServerCase, make_config,
+from offline_fixtures import (FlvNet, HD_MEDIA, LICENSE, QUALIFIED_FLV, ServerCase, insert_source, make_config,
                               migrated_db, minimal_config)
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
@@ -932,6 +932,90 @@ class TestQuality(ServerCase):
                 else:
                     self.assertEqual(classify_verdict(result, {})[0], 'ok')
 
+    def test_v14_legacy_flv_requires_continuous_verification_before_delivery(self):
+        with patch.object(schema, 'SCHEMA_VERSION', 13):
+            db = migrated_db(Path(self.tmp) / 'legacy.db')
+        self.addCleanup(db.close)
+        self.assertEqual(db.get_meta('schema_version'), '13')
+        channels = self.cfg.channels['channels'] = ['CCTV1', 'CCTV2']
+        now = utcnow()
+        hls = insert_source(db, ROOT+'live.m3u8', status='active', av='video',
+                            container='hls', quality_tier='qualified', media_verified_at=now,
+                            last_verified=now, startup_ms=110)
+        legacy = []
+        for key, path, status in [('CCTV1', 'live.flv', 'active'), ('CCTV2', 'stream', 'flaky')]:
+            sid = insert_source(db, ROOT+path, key, status=status, av='video', last_verified=now,
+                                backoff_until=iso_plus_hours(1), **QUALIFIED_FLV)
+            legacy.append(sid)
+            db.execute('INSERT INTO lineups VALUES (?,?,0,?)', (key, sid, now))
+        db.execute("INSERT INTO lineups VALUES ('CCTV1',?,1,?)", (hls, now))
+        self.assertFalse(db.query('SELECT * FROM throughput_checks'))
+        self.assertEqual({r['id'] for r in active_routes(db)}, {hls, legacy[0]})
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '14')
+        self.assertEqual([r['id'] for r in active_routes(db)], [hls])
+        lines = collect_deliverable_lines(db, channels, 3)
+        self.assertEqual(list(lines), ['CCTV1'])
+        self.assertEqual([r['id'] for r in lines['CCTV1']], [hls])
+        self.assertEqual(StatusProvider(self.cfg, db)._coverage()['qualified'], 1)
+        net = FlvNet(flv_body(5000), elapsed=5)
+        verifier = Verifier(self.cfg, db, net)
+        self.assertEqual(verifier._clean_line_counts(channels), {'CCTV1': 1, 'CCTV2': 0})
+        self.assertEqual({r['id'] for r in verifier._select_batch(10)}, set(legacy))
+        with patch('app.flv.time', net):
+            self.assertEqual(verifier.run()['ok'], 2)
+        self.assertEqual(len(net.calls), 2)
+        self.assertEqual({c[-1] for c in net.calls}, {5})
+        self.assertEqual(db.query('SELECT source_id,seg_duration_ms,download_ms,ratio FROM '
+                                  'throughput_checks ORDER BY source_id'),
+                         [dict(source_id=sid, seg_duration_ms=5000, download_ms=5000, ratio=1)
+                          for sid in legacy])
+        HealthMonitor(self.cfg, db, net).rebuild_lineups()
+        db.migrate()
+        self.assertEqual({r['id'] for r in active_routes(db)}, {hls, *legacy})
+        lines = collect_deliverable_lines(db, channels, 3)
+        self.assertEqual([r['id'] for r in lines['CCTV1']], [hls, legacy[0]])
+        self.assertEqual([r['id'] for r in lines['CCTV2']], [legacy[1]])
+        self.assertEqual(StatusProvider(self.cfg, db)._coverage()['qualified'], 2)
+
+    def test_flv_slow_first_byte_leaves_full_stream_window_for_both_probes(self):
+        url = ROOT+'live.flv'
+        net = self.health.net = NetClient(self.cfg)
+        self.cfg.settings['health']['throughput_seg_timeout_s'] = 3
+        body = flv_body(5000)
+        for verify in (True, False):
+            clock = Mock()
+            clock.monotonic.return_value = 0
+            response = mock.MagicMock(status=200, length=None, headers={})
+            response.geturl.return_value = url
+            sock = response.fp.raw._sock = Mock(spec=socket.socket)
+            remaining = memoryview(body)
+
+            def read(n):
+                nonlocal remaining
+                if not remaining:
+                    clock.monotonic.return_value += sock.settimeout.call_args.args[0]
+                    raise TimeoutError
+                clock.monotonic.return_value = 3.5 if len(remaining) == len(body) else 8.25
+                chunk, remaining = remaining[:n], remaining[n:]
+                return bytes(chunk)
+
+            response.read1.side_effect = read
+            response.__enter__.return_value = response
+            with (self.subTest(verify=verify), patch('app.net.time', clock), patch('app.flv.time', clock),
+                  patch.object(net._opener, 'open', return_value=response) as opened):
+                if verify:
+                    result = probe(net, url)
+                    self.assertTrue(result['alive'], result.get('why'))
+                    self.assertEqual((result['ttfb_ms'], result['stream_read_ms'], result['ratio']),
+                                     (3500, 5000, 1))
+                else:
+                    self.assertEqual(self.health.probe_throughput(dict(url=url, container='flv')),
+                                     (1, 1, 5000, 5000, ''))
+                self.assertEqual(opened.call_args.kwargs['timeout'], 8)
+                self.assertEqual(sock.settimeout.call_args_list[0].args, (8,))
+                self.assertEqual(clock.monotonic(), 8.5)
+
     def test_flv_verification_throughput_recovery_status_and_redacted_audit(self):
         url = ROOT+'live.flv'
         row = self.source(url)
@@ -941,7 +1025,7 @@ class TestQuality(ServerCase):
             self.assertEqual(self.verifier.record(row, result, 1), 'ok')
             self.assertEqual(self.health.probe_throughput(row), (1, 1., 4000, 4000, ''))
             self.assertEqual(row['sampled_landing'], landing_key('edge.example.org'))
-        self.assertEqual(net.calls, [(url, 4 << 20, 8, 8, 5)] * 2)
+        self.assertEqual(net.calls, [(url, 4 << 20, 8, 13, 5)] * 2)
         saved = self.db.query_one('SELECT * FROM sources')
         self.assertEqual((saved['bitrate_kbps'], saved['ttfb_ms'], saved['has_audio']), (800, 250, 1))
         self.assertEqual(saved['score'], saved['base_score'])
@@ -1680,7 +1764,7 @@ class TestQuality(ServerCase):
         self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
         self.assertEqual(len(self.db.query('SELECT * FROM source_origins WHERE source_id=?',
                                            (row['id'],))), 2)
-        self.assertEqual(schema.SCHEMA_VERSION, 13)
+        self.assertEqual(schema.SCHEMA_VERSION, 14)
 
     def test_feedback_cannot_reintroduce_pre_verification_outages_into_scores(self):
         row = self.activate(ratio=.02)

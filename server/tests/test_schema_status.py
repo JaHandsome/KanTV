@@ -37,7 +37,7 @@ from app.schema import DDL_V1, DDL_V2, SCHEMA_VERSION
 from app.status import STATUS_KEYS, StatusProvider
 from app.verifier import Verifier
 from offline_fixtures import (
-    ConfigCase, DatabasePathCase, HD_MEDIA, ServerCase, insert_source, make_config, migrated_db,
+    ConfigCase, DatabasePathCase, HD_MEDIA, QUALIFIED_FLV, ServerCase, insert_source, make_config, migrated_db,
 )
 
 
@@ -193,7 +193,8 @@ class TestSchemaV3Migration(DatabasePathCase):
         db.execute("INSERT INTO lineups VALUES ('CCTV1', ?, 0, ?)", (sid, utcnow()))
         before = db.query_one('SELECT * FROM sources')
         db.execute('ALTER TABLE sources ADD COLUMN interlaced INTEGER')
-        db.migrate()
+        with patch.object(schema, 'SCHEMA_VERSION', 13):
+            db.migrate()
         self.assertEqual(db.get_meta('schema_version'), '13')
         names = ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps')
         columns = {r['name']: (r['type'], r['notnull'], r['dflt_value'])
@@ -242,6 +243,82 @@ class TestSchemaV3Migration(DatabasePathCase):
                 ('2026-01-01T00:00:00Z',)))
         self.assertIn('idx_checks_ts', plan)
         db.close()
+
+
+class TestSchemaV14Migration(DatabasePathCase):
+    def setUp(self):
+        super().setUp()
+        with patch.object(schema, 'SCHEMA_VERSION', 13):
+            self.db = migrated_db(self.path)
+        self.addCleanup(self.db.close)
+
+    def test_v14_invalidates_only_flv_and_preserves_manual_status_and_other_routes(self):
+        db = self.db
+        prefixes = ('reverify_after:', 'verify_fail_streak:', 'slow_retry:')
+        affected, untouched = {}, {}
+        for i, (path, container, status, flv) in enumerate((
+                ('stream', ' FlV ', 'active', True),
+                ('x.FLV?sig=demo#live', None, 'flaky', True),
+                ('x.flv#live?format=hls', 'hls', 'dead', True),
+                ('manual.flv#offline', '', 'blacklisted', True),
+                ('offline.flv', 'flv', 'candidate', True),
+                ('active.m3u8?next=ignored.flv', 'hls', 'active', False),
+                ('active.mpd#ignored.flv', 'dash', 'active', False),
+                ('stream.flv.m3u8', 'hls', 'active', False))):
+            fields = dict(QUALIFIED_FLV, container=container, fail_streak=2, ok_streak=1,
+                          verdict_reason='manual-offline:test' if status == 'blacklisted' else None)
+            sid = insert_source(db, 'https://example.invalid/'+path, status=status, av='video', **fields)
+            db.execute("INSERT INTO lineups VALUES ('CCTV1',?,?,?)", (sid, i, utcnow()))
+            for prefix in prefixes:
+                db.set_meta(prefix + str(sid), '1')
+            if flv:
+                affected[sid] = status
+            else:
+                untouched[sid] = db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '14')
+        self.assertEqual([(r['source_id'], r['rank']) for r in db.query('SELECT * FROM lineups ORDER BY rank')],
+                         list(zip(untouched, (5, 6, 7))))
+        for sid, status in affected.items():
+            row = db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+            self.assertEqual(row['status'], 'candidate' if status in ('active', 'flaky') else status)
+            self.assertEqual(row['container'], 'flv')
+            self.assertIsNone(row['quality_tier'])
+            self.assertIsNone(row['media_verified_at'])
+            self.assertEqual((row['ok_streak'], row['fail_streak']), (0, 0))
+            if status == 'blacklisted':
+                self.assertEqual(row['verdict_reason'], 'manual-offline:test')
+            for prefix in prefixes:
+                self.assertIsNone(db.get_meta(prefix + str(sid)))
+        for sid, original in untouched.items():
+            self.assertEqual(db.query_one('SELECT * FROM sources WHERE id=?', (sid,)), original)
+            for prefix in prefixes:
+                self.assertEqual(db.get_meta(prefix + str(sid)), '1')
+
+    def test_v14_rollback_retry_and_pending_publication_guard(self):
+        db = self.db
+        sid = insert_source(db, 'http://x/test.flv', status='active', av='video', **QUALIFIED_FLV)
+        insert_source(db, 'http://x/pending.m3u8', status='active', av='video', quality_tier='pending')
+        db.execute("INSERT INTO lineups VALUES ('CCTV1',?,0,?)", (sid, utcnow()))
+        db.set_meta(f'reverify_after:{sid}', '1')
+        self.assertFalse(migration_waiting(db, ['CCTV1']))
+        migrate = schema._apply_ddl_v14
+
+        def interrupt(conn):
+            migrate(conn)
+            raise RuntimeError('simulated interruption')
+
+        with patch.object(schema, '_apply_ddl_v14', interrupt), self.assertRaisesRegex(RuntimeError, 'interruption'):
+            db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '13')
+        self.assertEqual(db.get_meta(f'reverify_after:{sid}'), '1')
+        self.assertEqual(db.query_one('SELECT source_id FROM lineups')['source_id'], sid)
+        self.assertFalse(migration_waiting(db, ['CCTV1']))
+        db.migrate()
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '14')
+        self.assertTrue(migration_waiting(db, ['CCTV1']))
+        self.assertFalse(collect_deliverable_lines(db, ['CCTV1'], 3))
 
 
 class TestStatusView(ServerCase):

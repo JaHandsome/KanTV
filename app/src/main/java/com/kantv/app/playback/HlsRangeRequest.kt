@@ -150,11 +150,11 @@ internal class HlsRangeWorker(
         Thread(job, "KanTV-HttpClose").apply { isDaemon = true }
     }
 
-    fun closeAsync(action: () -> Unit) {
+    private fun closeAsync(action: () -> Unit) {
         try {
             closer.execute(action)
         } catch (_: RejectedExecutionException) {
-            action()
+            // During shutdown the range worker still disconnects in its own finally block.
         }
     }
 

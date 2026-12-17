@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 迁移 DDL 与迁移钩子（schema v1..v13 的唯一事实来源）。
+"""sqlite 迁移 DDL 与迁移钩子（schema v1..v14 的唯一事实来源）。
 
 url_key 计算统一调用 app.urlkey。
 """
@@ -10,7 +10,7 @@ from app.logutil import get_logger
 
 log = get_logger('schema')
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # v2（P1）：失败候选退避截止时间 + status/channel_key 复合索引（探活查询走索引）
 DDL_V2 = [
@@ -286,6 +286,26 @@ def _apply_ddl_v13(conn):
     for name in ('startup_ms', 'interlaced', 'first_idr_ms', 'av_pts_skew_ms', 'audio_pts_jumps'):
         if not _column_exists(conn, 'sources', name):
             conn.execute(f'ALTER TABLE sources ADD COLUMN {name} INTEGER')
+
+
+def _apply_ddl_v14(conn):
+    """旧 FLV 短样本不能证明连续流推进。保留源和检查历史，由验证轮重新准入。"""
+    # 在第一个 ? 或 # 处截断。统一容器标记，防止旧的错误分类在探活恢复时绕过 FLV 门禁。
+    # 仅回到候选池的在役源立即解除旧验证缓存与退避，其他状态保留原调度约束。
+    conn.execute("""
+        UPDATE sources SET container='flv',
+            status=CASE WHEN status IN ('active','flaky') THEN 'candidate' ELSE status END,
+            last_verified=CASE WHEN status IN ('active','flaky') THEN NULL ELSE last_verified END,
+            backoff_until=CASE WHEN status IN ('active','flaky') THEN NULL ELSE backoff_until END,
+            media_verified_at=NULL, quality_tier=NULL, fail_streak=0, ok_streak=0
+        WHERE lower(trim(COALESCE(container,'')))='flv'
+           OR lower(rtrim(substr(url, 1, min(instr(url || '?','?'), instr(url || '#','#')) - 1)))
+              LIKE '%.flv'
+    """)
+    conn.execute("DELETE FROM lineups WHERE source_id IN (SELECT id FROM sources WHERE container='flv')")
+    for prefix in ('reverify_after:', 'verify_fail_streak:', 'slow_retry:'):
+        conn.execute("DELETE FROM meta WHERE key IN (SELECT ? || id FROM sources WHERE container='flv')",
+                     (prefix,))
 
 
 # v9（枢纽：回流「画面冻结」字段组，HUB_CONTRACT_CHANGELOG 2026-09-18「两端冻结」）：

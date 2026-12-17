@@ -667,6 +667,7 @@ class NetClient(object):
             if stopping(self):
                 raise InterruptedError('scheduler stopped')
             if self._body_complete(r):
+                eof = True
                 break
             remaining = self._remaining(window_end or deadline)
             if remaining <= 0:
@@ -681,13 +682,11 @@ class NetClient(object):
             n = min(_READ_CHUNK, limit - total)
             try:
                 chunk = read1(n)
-            except _TIMEOUT_EXCS:
+            except Exception as exc:
+                # TLS 可能包装超时异常。完整采样窗口到期正常收样，硬预算先到仍然失败。
                 if window_end is not None and self._remaining(window_end) <= 0:
                     break
-                raise TimeoutError('net body read exceeded budget')
-            except Exception:
-                # SSL 等路径可能把过期读包成别的异常；预算已尽则归一为 TimeoutError
-                if self._remaining(deadline) <= 0:
+                if isinstance(exc, _TIMEOUT_EXCS) or self._remaining(deadline) <= 0:
                     raise TimeoutError('net body read exceeded budget')
                 raise
             if not chunk:
@@ -711,7 +710,8 @@ class NetClient(object):
             chunks.append(chunk)
             total += len(chunk)
         if stream_window_s is not None and timing is not None:
-            timing['eof'] = eof or self._body_complete(r)
+            # 仅触及字节上限时需要补查完整性。窗口到期的 TLS 异常也可能关闭 fp。
+            timing['eof'] = eof or (total == limit and self._body_complete(r))
         if require_complete:
             if expected_length is not None and total != expected_length:
                 raise NetBodyLimitError('response length does not match Content-Length')

@@ -242,7 +242,7 @@ class HealthMonitor(object):
         target_ms = None
         try:
             if container == 'flv':
-                timeout = min(seg_timeout, float(self.cfg.settings['limits']['timeout_s']))
+                timeout = float(self.cfg.settings['limits']['timeout_s'])
                 info = sample_flv(self.net, url, ua, timeout=timeout, limit=max_bytes)
                 elapsed = info.get('stream_read_ms')
                 if 'ratio' not in info:

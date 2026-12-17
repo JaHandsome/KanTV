@@ -25,8 +25,11 @@ def sample_flv(net, url, ua, *, timeout, deadline=None, limit=FLV_MAX_BYTES, cap
     """Time the body from first byte, excluding the initial connection and redirects."""
     timing = {}
     started = time.monotonic()
-    budget = timeout if deadline is None else min(timeout, deadline - started)
-    if budget <= 0:
+    # Connection and first-byte time must not consume the five-second sampling window.
+    budget = timeout + FLV_WINDOW_S
+    if deadline is not None:
+        budget = min(budget, deadline - started)
+    if timeout <= 0 or budget <= 0:
         raise TimeoutError
     status, data, _, final = net.fetch_ex(
         url, ua=ua, limit=min(limit, FLV_MAX_BYTES), timeout=timeout, budget_s=budget,

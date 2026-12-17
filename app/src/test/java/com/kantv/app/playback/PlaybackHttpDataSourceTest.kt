@@ -20,12 +20,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 internal const val SIZE = 1_048_577
 internal const val MID = SIZE / 2
@@ -355,6 +360,61 @@ class PlaybackHttpDataSourceTest {
         source.close()
     }
 
+    @Test fun rangeFinishingDuringTheLastMainReadStillEntersCooldown() {
+        val ready = CountDownLatch(1)
+        input = {
+            check(ready.await(3, TimeUnit.SECONDS))
+            ByteArrayInputStream(segmentBytes, MID, SIZE - MID)
+        }
+        lateinit var task: HlsRangeWorker.Task
+        primary = PrimaryGet(object : ByteArrayInputStream(segmentBytes) {
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val count = super.read(buffer, offset, length)
+                if (pos == SIZE && count > 0) {
+                    ready.countDown()
+                    task.job.get(3, TimeUnit.SECONDS)
+                    checkNotNull(task.result)
+                }
+                return count
+            }
+        })
+        val source = session.probe()
+        source.open(spec)
+        task = checkNotNull(source.secondary())
+        now += 3_000
+        assertArrayEquals(segmentBytes, source.readRemaining())
+        assertEquals(SIZE, primary.delivered)
+        assertEquals(Mode.COOLDOWN, session.policy?.modeAt(now))
+        assertNull(source.secondary())
+        assertNull(task.result)
+        source.close()
+    }
+
+    @Test fun discardedMainCloseFailuresDoNotInterruptTheVerifiedTail() {
+        for (failure in listOf(IOException("closed"), IllegalStateException("closed"))) {
+            var closes = 0
+            val main = object : HttpDataSource by PrimaryGet() {
+                override fun close() {
+                    closes++
+                    throw failure
+                }
+            }
+            val attempt = PlaybackHttpSession(emptyMap(), worker, { _, _ -> main }, { now })
+            val source = attempt.probe()
+            try {
+                source.open(spec)
+                checkNotNull(source.secondary()).job.get(3, TimeUnit.SECONDS)
+                now += 3_000
+                assertArrayEquals(segmentBytes, source.readRemaining())
+                assertEquals(1, closes)
+            } finally {
+                source.close()
+                attempt.close()
+            }
+            assertEquals(1, closes)
+        }
+    }
+
     @Test fun closingSourceInterruptsAnInFlightSecondary() {
         val source = blocked()
         val task = source.secondary()!!
@@ -364,14 +424,57 @@ class PlaybackHttpDataSourceTest {
         assertEquals(0L, primary.closed.count)
     }
 
-    @Test fun closingGenerationAbortsBothConnectionsAndDiscardsMetadata() {
+    @Test fun rejectedDisconnectIsLeftToRangeWorkerFinally() {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val rangeThread = AtomicReference<Thread>()
+        val closedBy = AtomicReference<Thread>()
+        val rangeWorker = HlsRangeWorker { target ->
+            rangeThread.set(Thread.currentThread())
+            object : HttpURLConnection(target) {
+                override fun getResponseCode(): Int {
+                    entered.countDown()
+                    try {
+                        resume.await(5, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) {
+                        // Simulate a socket that remains blocked after Future.cancel(true).
+                        resume.await(5, TimeUnit.SECONDS)
+                    }
+                    return 403
+                }
+                override fun disconnect() {
+                    closedBy.set(Thread.currentThread())
+                    disconnected.countDown()
+                }
+                override fun usingProxy() = false
+                override fun connect() = Unit
+            }
+        }
+        try {
+            val request = checkNotNull(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders))
+            val task = checkNotNull(rangeWorker.start(request) {})
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            (rangeWorker.field("closer").get(rangeWorker) as ExecutorService).shutdown()
+            task.cancel()
+            assertNull(closedBy.get())
+            resume.countDown()
+            assertTrue(disconnected.await(3, TimeUnit.SECONDS))
+            assertEquals(rangeThread.get(), closedBy.get())
+        } finally {
+            resume.countDown()
+            rangeWorker.release()
+        }
+    }
+
+    @Test fun closingGenerationCancelsTheRangeAndLeavesMainCloseToTheLoader() {
         val source = blocked()
         session.close()
         assertNull(session.segments.durationMs(TEST_TS))
         assertTrue(disconnected.await(2, TimeUnit.SECONDS))
-        assertTrue(primary.closed.await(2, TimeUnit.SECONDS))
+        assertEquals(1L, primary.closed.count)
         assertThrows(InterruptedIOException::class.java) { source.read(ByteArray(1), 0, 1) }
         source.close()
+        assertEquals(0L, primary.closed.count)
     }
 
     @Test fun liveRecoveryAbortsOldTransfersWithoutCoolingDownTheNewAttempt() {
@@ -379,8 +482,10 @@ class PlaybackHttpDataSourceTest {
         now += 500
         session.reset()
         assertTrue(disconnected.await(2, TimeUnit.SECONDS))
-        assertTrue(primary.closed.await(2, TimeUnit.SECONDS))
+        assertEquals(1L, primary.closed.count)
+        assertThrows(InterruptedIOException::class.java) { source.read(ByteArray(1), 0, 1) }
         source.close()
+        assertEquals(0L, primary.closed.count)
         primary = PrimaryGet()
         source.open(spec)
         assertEquals(HttpTimeouts.STARTUP, timeouts.last())
@@ -388,6 +493,82 @@ class PlaybackHttpDataSourceTest {
         source.close()
         session.firstFrame(now)
         assertEquals(Mode.SINGLE, session.policy?.modeAt(now))
+    }
+
+    @Test fun closeAndResetNeverCloseAnOpeningMainFromAnotherThread() {
+        verifyLoaderOwnership(blockOpen = true, reset = false)
+        verifyLoaderOwnership(blockOpen = true, reset = true)
+    }
+
+    @Test fun closeAndResetNeverCloseAReadingMainFromAnotherThread() {
+        verifyLoaderOwnership(blockOpen = false, reset = false)
+        verifyLoaderOwnership(blockOpen = false, reset = true)
+    }
+
+    private fun verifyLoaderOwnership(blockOpen: Boolean, reset: Boolean) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val closes = AtomicInteger()
+        val loader = Executors.newSingleThreadExecutor()
+        val main = object : HttpDataSource by PrimaryGet() {
+            private lateinit var owner: Thread
+            @Volatile private var busy = false
+
+            private fun block() {
+                busy = true
+                entered.countDown()
+                try {
+                    check(resume.await(5, TimeUnit.SECONDS))
+                } finally {
+                    busy = false
+                }
+            }
+
+            override fun open(dataSpec: DataSpec): Long {
+                owner = Thread.currentThread()
+                if (blockOpen) block()
+                return SIZE.toLong()
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                check(owner === Thread.currentThread())
+                block()
+                return 1
+            }
+
+            override fun close() {
+                closes.incrementAndGet()
+                check(!busy) { "Concurrent main close during open/read" }
+                check(owner === Thread.currentThread()) { "Main closed outside loader" }
+            }
+        }
+        val attempt = PlaybackHttpSession(emptyMap(), worker, { _, _ -> main }, { now })
+        val source = attempt.factory(C.DATA_TYPE_MEDIA).createDataSource()
+        val load = loader.submit {
+            try {
+                assertThrows(InterruptedIOException::class.java) {
+                    source.open(spec)
+                    if (!blockOpen) source.read(ByteArray(1), 0, 1)
+                }
+            } finally {
+                source.close()
+            }
+        }
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            if (reset) attempt.reset() else attempt.close()
+            // Drain queued disconnects before letting the blocked loader continue.
+            val closer = worker.field("closer").get(worker) as ExecutorService
+            closer.submit {}.get(3, TimeUnit.SECONDS)
+            assertEquals(0, closes.get())
+            resume.countDown()
+            load.get(3, TimeUnit.SECONDS)
+            assertEquals(1, closes.get())
+        } finally {
+            resume.countDown()
+            loader.shutdownNow()
+            attempt.close()
+        }
     }
 
     private fun blocked(): DataSource {

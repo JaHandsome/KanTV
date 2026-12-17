@@ -1205,11 +1205,11 @@ def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None):
 
 
 def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_bytes=None,
-          expect_drm=None, expect_kid=None):
+          expect_drm=None, expect_kid=None, container=None):
     """入口探测（P0 R2：第一道为 scheme 前置拦截）。
 
     1) scheme ∈ rules.unsupported_schemes -> {'unsupported':True,...}（不发起任何网络请求）；
-    2) 扩展名分发：.flv -> probe_flv；.mpd -> probe_dash；其余 -> probe_m3u8（其内部按
+    2) 已知 FLV 容器或 .flv -> probe_flv；.mpd -> probe_dash；其余 -> probe_m3u8（其内部按
        内容校验 #EXTM3U）。说明：设计 §2.1 的"无扩展名首字节内容分发"由 probe_m3u8 既有
        的 #EXTM3U 校验承担（判定算法保持不变）。
     expect_drm / expect_kid：可选，来自清单（source.drm / source.kid），仅对 .mpd 生效，
@@ -1230,7 +1230,7 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
                 'why': 'scheme:' + scheme, 'type': 'unsupported', 'container': ''}
     low = url.lower()
     path = low.split('?', 1)[0]
-    if '.flv' in path[-6:]:
+    if (container or '').strip().lower() == 'flv' or '.flv' in path[-6:]:
         # 清单读取上限不足以覆盖连续流，FLV 使用独立的采样窗口。
         r = probe_flv(net, url, ua)
         r['type'] = 'FLV'
@@ -2046,7 +2046,7 @@ class Verifier(object):
             try:
                 r = probe(net, row['url'], ua, limit=probe_limit,
                           unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
-                          expect_drm=row['drm'], expect_kid=row['kid'])
+                          expect_drm=row['drm'], expect_kid=row['kid'], container=row['container'])
             except _RoundExpired:
                 return None
             except TimeoutError:

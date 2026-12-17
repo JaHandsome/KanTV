@@ -165,7 +165,7 @@ internal class PlaybackHttpTransfer(
     private var delivered = 0L
     private var measured = false
     private var mid = 0
-    private var tail: ByteArray? = null
+    @Volatile private var tail: ByteArray? = null
     private val mainClosed = AtomicBoolean()
     @Volatile private var task: HlsRangeWorker.Task? = null
     @Volatile private var cancelled = false
@@ -193,8 +193,7 @@ internal class PlaybackHttpTransfer(
         }
         if (cancelled) {
             task?.cancel()
-            // Cancellation can race a connection being published inside DefaultHttpDataSource.open.
-            main.close()
+            closeMain()
             throw InterruptedIOException()
         }
         return expected
@@ -205,6 +204,8 @@ internal class PlaybackHttpTransfer(
         if (length == 0) return 0
         updateTail()
         val bytes = tail
+        // A reset can clear the tail after the loader has already discarded the main stream.
+        if (cancelled) throw InterruptedIOException()
         if (bytes != null) {
             val index = delivered.toInt() - mid
             val count = minOf(length, bytes.size - index)
@@ -215,6 +216,7 @@ internal class PlaybackHttpTransfer(
         }
         val limit = if (task != null && delivered < mid) minOf(length, mid - delivered.toInt()) else length
         val count = main.read(buffer, offset, limit)
+        if (cancelled) throw InterruptedIOException()
         if (count > 0) {
             if (delivered == 0L && mode == Mode.SINGLE) firstByteMs = session.nowMs()
             delivered += count
@@ -237,19 +239,17 @@ internal class PlaybackHttpTransfer(
             return
         }
         if (delivered < mid) return
-        val bytes = pending.result
         if (delivered == expected) {
-            if (bytes == null) {
-                task = null
-                pending.cancel()
-                policy?.failed(session.nowMs())
-            }
-        } else if (bytes != null) {
-            // read() skips the overlap already delivered by the main connection.
-            tail = bytes
-            measure()
-            closeDiscardedMain()
+            // A range completing during the last main read saved no bytes.
+            task = null
+            pending.cancel()
+            policy?.failed(session.nowMs())
+            return
         }
+        // read() skips the overlap already delivered by the main connection.
+        tail = pending.result ?: return
+        measure()
+        closeDiscardedMain()
     }
 
     private fun measure() {
@@ -260,18 +260,20 @@ internal class PlaybackHttpTransfer(
         policy?.complete(mode, durationMs, now - start, bodyMs, now)
     }
 
+    /** Called from the player thread. Only the loader may open, read or close the main DataSource. */
     fun cancel() {
         cancelled = true
         tail = null
         task?.cancel()
-        session.worker.closeAsync(::closeDiscardedMain)
     }
 
     private fun closeDiscardedMain() {
         try {
             closeMain()
         } catch (_: IOException) {
-            // The transfer has already been superseded or the verified tail is complete.
+            // The verified tail contains all remaining bytes.
+        } catch (_: RuntimeException) {
+            // A transport cleanup failure must not interrupt delivery of the verified tail.
         }
     }
 

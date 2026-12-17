@@ -293,6 +293,57 @@ class PlaybackCoordinatorRebufferTest {
     }
 
     @Test
+    fun loadingInvalidatesAnAlreadyScheduledFreezeActionUntilNetworkStallDeadline() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = coordinator(engine, scheduler)
+        val primary = request("one", "primary")
+        val backup = request("one", "backup")
+        coordinator.select(listOf(primary, backup))
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        advance(6_000)
+        scheduler.runNextWithDelay(6_000)
+        engine.emit(PlaybackEvent.Loading(session))
+        advance(9_000)
+        scheduler.runNextWithDelay(9_000)
+        advance(15_999)
+        assertEquals(0, engine.alternativeAttempts)
+        assertEquals(primary, coordinator.activeRequest())
+        assertEquals(PlaybackUiState.Buffering("one"), observedStates.last())
+
+        advance(1)
+        scheduler.runNextWithDelay(25_000)
+        assertEquals(1, engine.alternativeAttempts)
+        assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, engine.lastAlternativeKind)
+        assertEquals(backup, coordinator.activeRequest())
+    }
+
+    @Test
+    fun readyAfterLongRebufferStartsAFreshFifteenSecondFreezeWindow() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = coordinator(engine, scheduler)
+        coordinator.select(request("one", "only"))
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        advance(16_000)
+        scheduler.runNextWithDelay(6_000)
+        assertEquals(0, engine.alternativeAttempts)
+        engine.emit(PlaybackEvent.Ready(session))
+        assertTrue(scheduler.tasks.none { it.delayMs == 25_000L })
+
+        advance(6_000)
+        scheduler.runNextWithDelay(6_000)
+        assertEquals(0, engine.alternativeAttempts)
+        advance(9_000)
+        scheduler.runNextWithDelay(9_000)
+        assertEquals(1, engine.alternativeAttempts)
+        assertEquals(PlaybackErrorKind.DECODER, engine.lastAlternativeKind)
+    }
+
+    @Test
     fun bufferingWatchdogSwitchesToTheNextCandidate() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
