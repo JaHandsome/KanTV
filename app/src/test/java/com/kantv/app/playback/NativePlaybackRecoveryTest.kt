@@ -9,17 +9,15 @@ class NativePlaybackRecoveryTest {
     private val engine = FakeEngine()
     private val scheduler = FakeScheduler()
     private val states = mutableListOf<PlaybackUiState>()
-    private val facts = mutableListOf<PlaybackDiagnosticFact>()
+    private val counted = mutableListOf<Long>()
     private var now = 100_000L
-    private val diagnostics = PlaybackDiagnostics { now }
     private val coordinator = PlaybackCoordinator(
         engineFactory = PlaybackEngineFactory { engine },
         scheduler = scheduler,
-        diagnostics = diagnostics,
         elapsedRealtimeMs = { now },
         onStateChanged = states::add,
         onFirstFrame = {},
-        onDiagnostic = facts::add,
+        onRebufferCounted = counted::add,
     )
     private val primary = PlaybackRequest("one", "https://example.invalid/first")
     private val backup = primary.copy(uri = "https://example.invalid/second")
@@ -43,16 +41,16 @@ class NativePlaybackRecoveryTest {
     }
 
     @Test
-    fun eachUnstableReopenIsReportedOnceInANewGeneration() {
+    fun resumingAnUnstableReopenInvalidatesTheOldScheduledAttempt() {
         coordinator.select(listOf(primary, backup))
         longRebuffer()
-        val reopens = facts.filter { it.reason == PlaybackDiagnosticReason.AUTO_REOPEN }
-        assertEquals(1, reopens.size)
-        assertTrue(reopens.single().sourceGeneration > facts.first().sourceGeneration)
+        val scheduled = scheduler.tasks.single()
+        assertEquals(PlaybackUiState.Recovering("one", 1), states.last())
         coordinator.pause()
         coordinator.resume()
+        scheduled.action()
         assertEquals(1, engine.reopenCount)
-        assertEquals(1, facts.count { it.reason == PlaybackDiagnosticReason.AUTO_REOPEN })
+        assertEquals(1, states.count { it is PlaybackUiState.Recovering })
     }
 
     @Test
@@ -63,7 +61,8 @@ class NativePlaybackRecoveryTest {
         assertEquals(1, engine.reopenCount)
         longRebuffer() // The second stall crosses the 30 s active recovery budget.
         assertEquals(listOf(primary, backup), engine.playedRequests)
-        assertEquals(2, facts.count { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
+        assertEquals(listOf(26_000L, 26_000L), counted)
+        assertEquals(backup, coordinator.activeRequest())
     }
 
     @Test
@@ -91,7 +90,7 @@ class NativePlaybackRecoveryTest {
         now += 9_000
         scheduler.runNextWithDelay(9_000)
         assertEquals(1, engine.alternativeAttempts)
-        assertTrue(facts.any { it.errorKind == PlaybackErrorKind.DECODER })
+        assertEquals(PlaybackErrorKind.DECODER, engine.lastAlternativeKind)
     }
 
     @Test
@@ -153,25 +152,6 @@ class NativePlaybackRecoveryTest {
         assertEquals(backup, engine.playedRequests.last())
         assertEquals(1, engine.resumeCount)
     }
-
-    @Test
-    fun soundOnlyRequiresAnActualSinkAdvanceAfterTheFirstSample() {
-        coordinator.select(primary)
-        val session = engine.lastSession
-        fun sample(position: Long) {
-            engine.emit(PlaybackEvent.Technical(session,
-                PlaybackTechnicalUpdate.AudioSinkPosition(position, ObservationAvailability.AVAILABLE)))
-            coordinator.sampleGreyScreenEvidence()
-        }
-        engine.emit(PlaybackEvent.Ready(session))
-        now += GreyScreenEvidenceTracker.SOUND_ONLY_AFTER_MS
-        sample(0)
-        sample(0)
-        assertFalse(facts.any { it.greyScreenReason == GreyScreenEvidence.SOUND_ONLY })
-        sample(50_000)
-        assertEquals(GreyScreenEvidence.SOUND_ONLY, facts.last().greyScreenReason)
-    }
-
 }
 
 internal fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }

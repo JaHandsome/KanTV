@@ -29,7 +29,6 @@ class CandidateRefreshOnRebufferTest {
         coordinator = PlaybackCoordinator(
             engineFactory = PlaybackEngineFactory { engine },
             scheduler = scheduler,
-            diagnostics = PlaybackDiagnostics(elapsedRealtimeMs = { nowMs }),
             elapsedRealtimeMs = { nowMs },
             onStateChanged = states::add,
             onFirstFrame = {},

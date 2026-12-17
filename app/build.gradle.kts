@@ -87,10 +87,6 @@ android {
         versionCode = 63
         versionName = "0.2.50"
         buildConfigField("String", "DEV_PLAYLIST_URL", "\"\"")
-        // 开发包保留诊断能力；正式包在 release 中关闭，上传仍须 endpoint+token 双条件。
-        buildConfigField("boolean", "KANTV_DIAGNOSTICS", "true")
-        buildConfigField("String", "DIAGNOSTIC_DEFAULT_ENDPOINT", "\"\"")
-        buildConfigField("String", "DIAGNOSTIC_DEFAULT_TOKEN", "\"\"")
         buildConfigField("String", "UPDATE_DEFAULT_ENDPOINT", buildConfigString(pairedUpdateEndpoint))
         buildConfigField("String", "UPDATE_DEFAULT_TOKEN", buildConfigString(pairedUpdateToken))
         buildConfigField("String", "HUB_DEFAULT_ENDPOINT", buildConfigString(pairedHubEndpoint))
@@ -117,8 +113,6 @@ android {
     buildTypes {
         debug { }
         release {
-            // 5X 的日常播放关闭采样和音画观测包装，避免后续正式构建重新带回监测开销。
-            buildConfigField("boolean", "KANTV_DIAGNOSTICS", "false")
             isMinifyEnabled = true
             isShrinkResources = true
             if (releaseSigningConfigured) signingConfig = signingConfigs.getByName("formalRelease")

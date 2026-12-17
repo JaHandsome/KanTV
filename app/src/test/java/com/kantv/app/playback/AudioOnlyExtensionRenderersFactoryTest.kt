@@ -23,6 +23,7 @@ class AudioOnlyExtensionRenderersFactoryTest {
         assertTrue(declared.contains("buildVideoRenderers"))
         // 不得覆写音频渲染器链，否则 FFmpeg 音频解码器的扩展序会被打断。
         assertFalse(declared.contains("buildAudioRenderers"))
+        assertFalse(declared.contains("buildAudioSink"))
         // 原"Media3PlaybackEngine 源码里必须 new 这个工厂且 EXTENSION_RENDERER_MODE_ON"的
         // 文本断言已移除（宿主/引擎代码纯搬移会误报红）；工厂的行为契约由上面两个测试锁定。
     }

@@ -28,7 +28,6 @@ class Media3ReplacementTest {
         gate.begin(7, 0)
         engine.field("activeSessionId").setLong(engine, 7)
         engine.field("firstFrameSessionGate").set(engine, gate)
-        engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
         engine.field("loadErrorPolicy").set(engine, StartupLoadErrorPolicy())
         val deliveries = mutableListOf<PlaybackTechnicalUpdate.StreamDeliverySelected>()
         // Intercept the actual open at the runtime change, before Android constructs a player.
@@ -47,7 +46,13 @@ class Media3ReplacementTest {
         for (request in listOf(direct, direct.copy(uri = "https://example.invalid/live", mimeType = "application/x-mpegURL"))) {
             assertTrue(request.isHls())
             engine.field("activeRequest").set(engine, request)
+            val previousSignals = engine.field("progress").get(engine) as MediaProgressSignals?
             val generation = assertThrows(Prepared::class.java) { engine.reopen(7) }.generation
+            assertEquals(generation, engine.field("openGeneration").getLong(engine))
+            val current = engine.field("progress").get(engine) as MediaProgressSignals
+            assertNotSame(previousSignals, current)
+            previousSignals?.lastProgressSignalMs?.set(1234)
+            assertEquals(0L, current.lastProgressSignalMs.get())
             assertEquals(expected, deliveries.single())
             deliveries.clear()
             assertSame(request, engine.field("activeRequest").get(engine))
@@ -67,7 +72,9 @@ class Media3ReplacementTest {
         val source = File("src/main/java/com/kantv/app/playback/Media3PlaybackEngine.kt").readText()
         val open = source.substringAfter("private fun open(").substringBefore("private fun clearKeySessionManager")
         assertEquals(1, open.split("player.prepare()").size - 1)
+        assertTrue(open.contains("val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)"))
         assertTrue(open.contains("HlsMediaSource.Factory(dataSourceFactory)"))
+        assertTrue(source.contains("if (observedGeneration != openGeneration || signals !== progress) return@post"))
         assertTrue(open.contains(".setUri(request.uri)"))
         assertEquals(3, source.split(".setLoadErrorHandlingPolicy(loadErrorPolicy)").size - 1)
         assertFalse(source.contains("HlsPrefetchProxy"))
@@ -128,10 +135,9 @@ class Media3ReplacementTest {
         assertEquals(0, policy.getMinimumLoadableRetryCount(C.DATA_TYPE_MANIFEST))
         assertEquals(listOf("seekToDefaultPosition", "prepare", "setPlayWhenReadytrue"), calls)
         calls.clear()
-        engine.field("nativeLoadTracker").set(engine, NativeMediaLoadTracker())
         engine.field("firstFrameSessionGate").set(engine, RenderedFirstFrameSessionGate())
         engine.stopForSelectionChange()
-        assertEquals(listOf("setPlayWhenReadyfalse"), calls.filterNot { it == "getCurrentMediaItem" })
+        assertEquals(listOf("setPlayWhenReadyfalse"), calls)
         assertEquals(0L, engine.field("activeSessionId").getLong(engine))
     }
 
@@ -154,21 +160,6 @@ class Media3ReplacementTest {
                 assertEquals(if (fast) C.TIME_UNSET else 1_000L, policy.getRetryDelayMsFor(failure))
             }
         }
-    }
-
-    @Test
-    fun concurrentPictureProgressNeverMovesBackwardAndNewItemsStartFresh() {
-        val signals = MediaProgressSignals()
-        val writers = List(4) { lane ->
-            Thread { repeat(1000) { signals.advancePts(4L * it + lane) } }.apply { start() }
-        }
-        writers.forEach { it.join() }
-        assertFalse(signals.advancePts(3999))
-        assertTrue(signals.advancePts(4000))
-        signals.lastProgressSignalMs.set(1234)
-        val next = MediaProgressSignals()
-        assertEquals(0L, next.lastProgressSignalMs.get())
-        assertTrue(next.advancePts(0))
     }
 
     @Test

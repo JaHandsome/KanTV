@@ -26,7 +26,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSessionManager
@@ -60,24 +59,8 @@ class Media3PlaybackEngine(
     private var forceHlsForActiveSession = false
     @Volatile private var progress = MediaProgressSignals()
     @Volatile private var openGeneration = 0L
-    @Volatile private var released = false
-    private var lastMediaLoadDurationMs = -1L
-    private var lastMediaLoadBytes = -1L
-    private var lastLoadErrorCode = -1
-    private val nativeLoadTracker = NativeMediaLoadTracker()
     private val firstFrameSessionGate = RenderedFirstFrameSessionGate()
     private val loadErrorPolicy = StartupLoadErrorPolicy()
-    private val audioSinkDispatcher = if (BuildConfig.KANTV_DIAGNOSTICS) CoalescingAudioSinkDispatcher(
-        isDispatchThread = { Looper.myLooper() == mainHandler.looper },
-        postDelayed = { task, delayMs -> mainHandler.postDelayed(task, delayMs) },
-        postImmediate = { task -> mainHandler.post(task) },
-        remove = mainHandler::removeCallbacks,
-        dispatch = { token, update ->
-            if (!released && token.sessionId == activeSessionId && token.generation == openGeneration) {
-                listener(PlaybackEvent.Technical(token.sessionId, update))
-            }
-        },
-    ) else null
 
     /**
      * 每个请求的 HTTP 工厂（含 Referer/UA 等请求头）。用委托工厂让 player 自己的
@@ -110,7 +93,7 @@ class Media3PlaybackEngine(
 
     private val player = ExoPlayer.Builder(appContext, hubMediaSourceFactory)
         .setRenderersFactory(
-            AudioOnlyExtensionRenderersFactory(appContext, audioSinkDispatcher ?: AudioSinkObservationTarget.None)
+            AudioOnlyExtensionRenderersFactory(appContext)
                 .setEnableDecoderFallback(true)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 .apply {
@@ -151,18 +134,12 @@ class Media3PlaybackEngine(
                 null,
             ))
         }
-        player.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
+        player.setVideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
             val signals = progress
             val observedSessionId = activeSessionId
             val observedGeneration = openGeneration
-            val callbackNanoTime = if (BuildConfig.KANTV_DIAGNOSTICS) System.nanoTime() else 0L
             val now = SystemClock.elapsedRealtime()
-            audioSinkDispatcher?.onVideoFrame(observedSessionId, observedGeneration, presentationTimeUs, releaseTimeNs, callbackNanoTime)
-            // 帧推进上报按 PROGRESS_SIGNAL_INTERVAL_MS 节流:原实现每帧(25-60fps)post 主线程
-            // 并构造技术事件,是持续播放期的固定主线程开销。lastReportedPtsUs 仍逐帧推进,
-            // 冻结检测的精度不受影响。
             if (now - signals.lastProgressSignalMs.get() < PROGRESS_SIGNAL_INTERVAL_MS) {
-                if (BuildConfig.KANTV_DIAGNOSTICS) signals.advancePts(presentationTimeUs)
                 return@setVideoFrameMetadataListener
             }
             mainHandler.post {
@@ -170,26 +147,6 @@ class Media3PlaybackEngine(
                 // A metadata callback from a superseded open must not look like picture progress.
                 if (observedGeneration != openGeneration || signals !== progress) return@post
                 signals.lastProgressSignalMs.set(now)
-                if (BuildConfig.KANTV_DIAGNOSTICS) {
-                    if (signals.advancePts(presentationTimeUs)) {
-                        listener(PlaybackEvent.Technical(
-                            observedSessionId,
-                            PlaybackTechnicalUpdate.VideoFrameAdvanced(presentationTimeUs, loadErrorPolicy.renderedFirstFrame),
-                        ))
-                    }
-                    debugLog("video_progress session=$observedSessionId ptsUs=$presentationTimeUs")
-                    listener(PlaybackEvent.Technical(
-                        observedSessionId,
-                        PlaybackTechnicalUpdate.VideoAboutToRender(
-                            VideoRenderObservation(
-                                presentationTimeUs = presentationTimeUs,
-                                plannedReleaseTimeNs = releaseTimeNs,
-                                callbackNanoTime = callbackNanoTime,
-                                source = VideoTimingSource.ABOUT_TO_RENDER,
-                            ),
-                        ),
-                    ))
-                }
                 listener(PlaybackEvent.VideoProgress(observedSessionId, presentationTimeUs))
             }
         }
@@ -199,42 +156,10 @@ class Media3PlaybackEngine(
                 reason: Int,
             ) {
                 recordTimelinePeriods(eventTime.timeline)
-                if (eventTime.timeline.isEmpty && player.currentTimeline.isEmpty) {
-                    audioSinkDispatcher?.onPeriod(null, 0)
-                }
-                if (owningSessionId(eventTime) != null) {
-                    reportLiveContext(activeSessionId)
-                    val timeline = eventTime.timeline
-                    audioSinkDispatcher?.onPeriod(
-                        if (timeline.periodCount == 1) timeline.getUidOfPeriod(0) else null,
-                        timeline.periodCount,
-                    )
-                }
-            }
-
-            override fun onIsPlayingChanged(eventTime: AnalyticsListener.EventTime, isPlaying: Boolean) {
-                if (nativeObservationSessionId(eventTime) != null) audioSinkDispatcher?.setAvPlaying(isPlaying)
-            }
-
-            override fun onPositionDiscontinuity(
-                eventTime: AnalyticsListener.EventTime,
-                oldPosition: Player.PositionInfo,
-                newPosition: Player.PositionInfo,
-                reason: Int,
-            ) {
-                if (nativeObservationSessionId(eventTime) != null) {
-                    audioSinkDispatcher?.onClockReset()
-                    nativeLoadTracker.invalidate()
-                    reportLiveContext(activeSessionId)
-                }
             }
 
             override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
                 val sessionId = sessionIdFor(eventTime) ?: return
-                if (nativeObservationSessionId(eventTime) != null) {
-                    reportLiveContext(sessionId)
-                    audioSinkDispatcher?.setAvPlaying(state == Player.STATE_READY && player.isPlaying)
-                }
                 when (state) {
                     Player.STATE_BUFFERING -> listener(PlaybackEvent.Loading(sessionId))
                     Player.STATE_READY -> listener(PlaybackEvent.Ready(sessionId))
@@ -250,49 +175,7 @@ class Media3PlaybackEngine(
                 val sessionId = firstFrameSessionId(eventTime) ?: return
                 loadErrorPolicy.renderedFirstFrame = true
                 debugLog("first_frame session=$sessionId")
-                listener(PlaybackEvent.Technical(
-                    sessionId,
-                    PlaybackTechnicalUpdate.VideoFirstFrame(renderTimeMs),
-                ))
                 listener(PlaybackEvent.FirstFrame(sessionId))
-            }
-
-            override fun onLoadStarted(
-                eventTime: AnalyticsListener.EventTime,
-                loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
-                mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
-                retryCount: Int,
-            ) {
-                if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA) {
-                    if (nativeObservationSessionId(eventTime) != null) {
-                        nativeLoadTracker.nonMediaRequest(loadEventInfo.dataSpec, terminal = false)
-                    }
-                    return
-                }
-                val sessionId = nativeLoadObservationSessionId(eventTime) ?: return
-                nativeLoadTracker.started(
-                    loadEventInfo.loadTaskId, eventTime.mediaPeriodId?.periodUid,
-                    loadTaskTiming(loadEventInfo, mediaLoadData, retryCount.toLong()),
-                    requestIdentity = loadEventInfo.dataSpec,
-                )
-                reportLiveContext(sessionId)
-            }
-
-            override fun onLoadCanceled(
-                eventTime: AnalyticsListener.EventTime,
-                loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
-                mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
-            ) {
-                if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA) {
-                    if (nativeObservationSessionId(eventTime) != null) {
-                        nativeLoadTracker.nonMediaRequest(loadEventInfo.dataSpec, terminal = true)
-                    }
-                    return
-                }
-                val sessionId = nativeLoadObservationSessionId(eventTime) ?: return
-                nativeLoadTracker.finished(loadEventInfo.loadTaskId, eventTime.mediaPeriodId?.periodUid,
-                    loadTaskTiming(loadEventInfo, mediaLoadData), "CANCELED")
-                reportLiveContext(sessionId)
             }
 
             override fun onLoadCompleted(
@@ -301,75 +184,14 @@ class Media3PlaybackEngine(
                 mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
             ) {
                 val sessionId = sessionIdFor(eventTime) ?: return
-                if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA && nativeObservationSessionId(eventTime) != null) {
-                    nativeLoadTracker.nonMediaRequest(loadEventInfo.dataSpec, terminal = true)
-                }
-                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && nativeObservationSessionId(eventTime) != null) {
-                    if (nativeLoadObservationSessionId(eventTime) != null) {
-                        nativeLoadTracker.finished(loadEventInfo.loadTaskId, eventTime.mediaPeriodId?.periodUid,
-                            loadTaskTiming(loadEventInfo, mediaLoadData), "COMPLETED")
-                    }
-                    lastMediaLoadDurationMs = loadEventInfo.loadDurationMs.coerceAtLeast(-1)
-                    lastMediaLoadBytes = loadEventInfo.bytesLoaded.coerceAtLeast(-1)
-                    reportLiveContext(sessionId)
-                }
                 if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0) {
                     listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.PreparingPlayback))
                 }
             }
 
-            override fun onLoadError(
-                eventTime: AnalyticsListener.EventTime,
-                loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
-                mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
-                error: java.io.IOException,
-                wasCanceled: Boolean,
-            ) {
-                val sessionId = nativeObservationSessionId(eventTime) ?: return
-                lastLoadErrorCode = findHttpStatus(error)?.takeIf { it in 100..599 } ?: -1
-                if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA && wasCanceled) {
-                    nativeLoadTracker.nonMediaRequest(loadEventInfo.dataSpec, terminal = true)
-                }
-                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && nativeLoadObservationSessionId(eventTime) != null) {
-                    nativeLoadTracker.finished(loadEventInfo.loadTaskId, eventTime.mediaPeriodId?.periodUid,
-                        loadTaskTiming(loadEventInfo, mediaLoadData, httpStatus = lastLoadErrorCode.toLong()),
-                        if (wasCanceled) "ERROR_TERMINAL" else "ERROR_RETRYING")
-                }
-                reportLiveContext(sessionId)
-            }
-
             override fun onTracksChanged(eventTime: AnalyticsListener.EventTime, tracks: Tracks) {
                 val sessionId = sessionIdFor(eventTime) ?: return
                 val groups = tracks.groups
-                if (BuildConfig.DEBUG && BuildConfig.KANTV_DIAGNOSTICS) {
-                    val audioObservation = summarizeAudioTracks(
-                        groups.asSequence()
-                            .filter { it.type == C.TRACK_TYPE_AUDIO }
-                            .flatMap { group ->
-                                (0 until group.length).asSequence().map { index ->
-                                    val format = group.getTrackFormat(index)
-                                    AudioTrackObservationInput(
-                                        supported = group.isTrackSupported(index),
-                                        selected = group.isTrackSelected(index),
-                                        ffmpegSupported = format.sampleMimeType?.let(FfmpegLibrary::supportsFormat) == true,
-                                        codecFamily = audioCodecFamily(format),
-                                    )
-                                }
-                            }
-                            .toList(),
-                    )
-                    debugLog(
-                        "tracks session=$sessionId groups=${groups.size} " +
-                            "types=${groups.joinToString(",") { it.type.toString() }}",
-                    )
-                    debugLog(
-                        "audio_tracks session=$sessionId total=${audioObservation.total} " +
-                            "supported=${audioObservation.supported} selected=${audioObservation.selected} " +
-                            "ffmpeg_supported=${audioObservation.ffmpegSupported} " +
-                            "codec_families=${audioObservation.codecFamilies.joinToString(",") { it.name }} " +
-                            "ffmpeg_available=${FfmpegLibrary.isAvailable()}",
-                    )
-                }
                 val trackInfo = groups.flatMapIndexed { groupIndex, group ->
                     (0 until group.length).map { index ->
                         group.getTrackFormat(index).toTrackInfo(
@@ -379,25 +201,7 @@ class Media3PlaybackEngine(
                         ).copy(selectionId = "m3:$sessionId:$groupIndex:$index", label = group.getTrackFormat(index).label)
                     }
                 }
-                val detectedContainerMimeType = groups.asSequence()
-                    .flatMap { group -> (0 until group.length).asSequence().map(group::getTrackFormat) }
-                    .mapNotNull(Format::containerMimeType)
-                    .firstOrNull()
-                val containerMimeType = detectedContainerMimeType ?: activeRequest?.mimeType
-                listener(
-                    PlaybackEvent.Technical(
-                        sessionId,
-                        PlaybackTechnicalUpdate.TracksDetected(
-                            containerMimeType = containerMimeType,
-                            containerInfoSource = when {
-                                detectedContainerMimeType != null -> ContainerInfoSource.PLAYER_DETECTED
-                                containerMimeType != null -> ContainerInfoSource.REQUEST_HINT
-                                else -> null
-                            },
-                            tracks = trackInfo,
-                        ),
-                    ),
-                )
+                listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.TracksDetected(trackInfo)))
             }
 
             override fun onVideoDecoderInitialized(
@@ -408,12 +212,7 @@ class Media3PlaybackEngine(
             ) {
                 val sessionId = sessionIdFor(eventTime) ?: return
                 debugLog("video_decoder session=$sessionId name=$decoderName")
-                listener(
-                    PlaybackEvent.Technical(
-                        sessionId,
-                        PlaybackTechnicalUpdate.VideoDecoderSelected(decoderName),
-                    ),
-                )
+                listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.PreparingPlayback))
             }
 
             override fun onAudioDecoderInitialized(
@@ -424,21 +223,15 @@ class Media3PlaybackEngine(
             ) {
                 val sessionId = sessionIdFor(eventTime) ?: return
                 debugLog("audio_decoder session=$sessionId name=$decoderName")
-                listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.AudioDecoderSelected(decoderName)))
             }
 
+            // These callbacks also establish period ownership for first frames with an empty timeline.
             override fun onAudioInputFormatChanged(
                 eventTime: AnalyticsListener.EventTime,
                 format: Format,
                 decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
             ) {
-                val sessionId = sessionIdFor(eventTime) ?: return
-                listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.AudioFormatChanged(
-                    mimeType = format.sampleMimeType,
-                    codecs = format.codecs,
-                    channelCount = format.channelCount.takeIf { it != Format.NO_VALUE } ?: -1,
-                    sampleRate = format.sampleRate.takeIf { it != Format.NO_VALUE } ?: -1,
-                )))
+                sessionIdFor(eventTime)
             }
 
             override fun onDroppedVideoFrames(
@@ -446,15 +239,7 @@ class Media3PlaybackEngine(
                 droppedFrames: Int,
                 elapsedMs: Long,
             ) {
-                val sessionId = sessionIdFor(eventTime) ?: return
-                if (droppedFrames > 0) {
-                    listener(
-                        PlaybackEvent.Technical(
-                            sessionId,
-                            PlaybackTechnicalUpdate.DroppedVideoFrames(droppedFrames, elapsedMs),
-                        ),
-                    )
-                }
+                sessionIdFor(eventTime)
             }
 
             override fun onVideoFrameProcessingOffset(
@@ -462,11 +247,7 @@ class Media3PlaybackEngine(
                 totalProcessingOffsetUs: Long,
                 frameCount: Int,
             ) {
-                val sessionId = sessionIdFor(eventTime) ?: return
-                listener(PlaybackEvent.Technical(
-                    sessionId,
-                    PlaybackTechnicalUpdate.VideoProcessingOffset(totalProcessingOffsetUs, frameCount),
-                ))
+                sessionIdFor(eventTime)
             }
 
             override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
@@ -481,7 +262,6 @@ class Media3PlaybackEngine(
                     debugLog("player_error_unowned code=${error.errorCode}")
                     return
                 }
-                if (nativeLoadObservationSessionId(eventTime) != null) reportLiveContext(sessionId)
                 val httpCause = generateSequence(error.cause) { it.cause }
                     .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()
@@ -581,7 +361,6 @@ class Media3PlaybackEngine(
 
     override fun pause() {
         playbackRequested = false
-        audioSinkDispatcher?.setAvPlaying(false)
         player.pause()
     }
 
@@ -601,9 +380,6 @@ class Media3PlaybackEngine(
 
     override fun stopForSelectionChange() {
         playbackRequested = false
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.invalidate(-1)
-        if (activeSessionId != 0L) reportLiveContext(activeSessionId)
-        audioSinkDispatcher?.deactivate()
         firstFrameSessionGate.end()
         openGeneration++
         activeRequest = null
@@ -616,10 +392,6 @@ class Media3PlaybackEngine(
     }
 
     override fun release() {
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.invalidate(-1)
-        if (activeSessionId != 0L) reportLiveContext(activeSessionId)
-        audioSinkDispatcher?.close()
-        released = true
         openGeneration++
         clearHttpFactories()
         activeRequest = null
@@ -634,17 +406,12 @@ class Media3PlaybackEngine(
     }
 
     private fun open(request: PlaybackRequest) {
-        lastMediaLoadDurationMs = -1
-        lastMediaLoadBytes = -1
-        lastLoadErrorCode = -1
         // Every explicit open (including a format retry) owns exactly one original MediaItem.
         val observedGeneration = ++openGeneration
         val observedSessionId = activeSessionId
         firstFrameSessionGate.forgetPeriods()
         loadErrorPolicy.renderedFirstFrame = false
         progress = MediaProgressSignals()
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeLoadTracker.activate(observedGeneration)
-        audioSinkDispatcher?.activate(AudioSinkDispatchToken(observedSessionId, observedGeneration))
         listener(PlaybackEvent.Technical(
             observedSessionId,
             PlaybackTechnicalUpdate.StreamDeliverySelected(StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT),
@@ -652,24 +419,7 @@ class Media3PlaybackEngine(
         listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration)))
         val httpFactory = httpFactoryCache.forHeaders(request.requestHeaders)
         requestHttpFactory = httpFactory
-        val delegateFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val dataSourceFactory = if (BuildConfig.KANTV_DIAGNOSTICS) {
-            val pipeline = nativeLoadTracker.preparePipeline(observedGeneration, request.drm == null)
-            reportLiveContext(observedSessionId)
-            DataSource.Factory {
-                ObservingDataSource(
-                    delegateFactory.createDataSource(),
-                    captureEpoch = { nativeLoadTracker.captureTransferEpoch(observedGeneration, pipeline) },
-                    summary = { epoch, summary ->
-                        mainHandler.post {
-                            if (!released && observedSessionId == activeSessionId && observedGeneration == openGeneration &&
-                                nativeLoadTracker.transferFinished(epoch, summary)
-                            ) reportLiveContext(observedSessionId)
-                        }
-                    },
-                )
-            }
-        } else delegateFactory
+        val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaItem = MediaItem.Builder()
             // The external session remains stable while the coordinator tries another candidate.
             // Include the open generation so a late Loading/Ready/Error from the replaced MediaItem
@@ -800,79 +550,6 @@ class Media3PlaybackEngine(
         }
     }
 
-    /** Diagnostic callbacks cannot borrow the still-playing prior item during a new open. */
-    private fun nativeObservationSessionId(eventTime: AnalyticsListener.EventTime): Long? {
-        if (!BuildConfig.KANTV_DIAGNOSTICS) return null
-        return owningSessionId(eventTime)
-    }
-
-    private fun nativeLoadObservationSessionId(eventTime: AnalyticsListener.EventTime): Long? {
-        val sessionId = nativeObservationSessionId(eventTime) ?: return null
-        val uid = eventTime.mediaPeriodId?.periodUid ?: return null
-        return sessionId.takeIf { player.currentTimeline.getIndexOfPeriod(uid) != C.INDEX_UNSET }
-    }
-
-    private fun loadTaskTiming(
-        info: androidx.media3.exoplayer.source.LoadEventInfo,
-        data: androidx.media3.exoplayer.source.MediaLoadData,
-        retryCount: Long = -1,
-        httpStatus: Long = -1,
-    ) = NativeLoadTaskTiming(
-        trackType = when (data.trackType) {
-            C.TRACK_TYPE_DEFAULT -> "DEFAULT"
-            C.TRACK_TYPE_AUDIO -> "AUDIO"
-            C.TRACK_TYPE_VIDEO -> "VIDEO"
-            C.TRACK_TYPE_TEXT -> "TEXT"
-            else -> "UNKNOWN"
-        },
-        startElapsedMs = if (info.loadDurationMs in 0..info.elapsedRealtimeMs) info.elapsedRealtimeMs - info.loadDurationMs else -1,
-        endElapsedMs = info.elapsedRealtimeMs.coerceAtLeast(-1),
-        mediaStartMs = data.mediaStartTimeMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(-1) ?: -1,
-        mediaEndMs = data.mediaEndTimeMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(-1) ?: -1,
-        retryCount = retryCount,
-        bytes = info.bytesLoaded.coerceAtLeast(-1),
-        httpStatus = httpStatus,
-    )
-
-    private fun reportLiveContext(sessionId: Long) {
-        if (!BuildConfig.KANTV_DIAGNOSTICS) return
-        if (sessionId == 0L || sessionId != activeSessionId ||
-            player.currentMediaItem?.mediaId != "$sessionId:$openGeneration"
-        ) return
-        val timeline = player.currentTimeline
-        val index = player.currentMediaItemIndex
-        val window = if (!timeline.isEmpty && index in 0 until timeline.windowCount) {
-            timeline.getWindow(index, Timeline.Window())
-        } else null
-        val positionMs = player.currentPosition.coerceAtLeast(-1)
-        val period = if (!timeline.isEmpty && player.currentPeriodIndex in 0 until timeline.periodCount) {
-            timeline.getPeriod(player.currentPeriodIndex, Timeline.Period(), true)
-        } else null
-        val windowDurationMs = window?.durationMs?.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(-1) ?: -1
-        val loadObservation = nativeLoadTracker.snapshot(
-            currentPeriodUid = period?.uid,
-            periodCount = timeline.periodCount,
-            windowStartInPeriodMs = period?.positionInWindowMs?.let { -it },
-            playbackPositionMs = positionMs,
-            windowDurationMs = windowDurationMs,
-        )
-        listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.M3uLiveContext(
-            M3uLiveObservation(
-                observedNanoTime = System.nanoTime(),
-                positionMs = positionMs,
-                bufferedPositionMs = player.bufferedPosition.coerceAtLeast(-1),
-                bufferDurationMs = player.totalBufferedDuration.coerceAtLeast(-1),
-                liveOffsetMs = player.currentLiveOffset.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(-1) ?: -1,
-                windowDurationMs = windowDurationMs,
-                mediaSequence = (player.currentManifest as? HlsManifest)?.mediaPlaylist?.mediaSequence ?: -1,
-                lastMediaLoadDurationMs = lastMediaLoadDurationMs,
-                lastMediaLoadBytes = lastMediaLoadBytes,
-                lastLoadErrorCode = lastLoadErrorCode,
-            ),
-        )))
-        listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.NativeMediaLoadObserved(loadObservation)))
-    }
-
     /**
      * Media3 can report a genuine rendered-first-frame with an empty analytics timeline while a
      * format retry is replacing the MediaSource. Resolve it from the
@@ -975,18 +652,9 @@ class Media3PlaybackEngine(
     }
 }
 
-/** One pair per MediaItem, so a late renderer write cannot change the new item's baseline. */
+/** One throttle per MediaItem, so a late renderer write cannot change the new item's baseline. */
 internal class MediaProgressSignals {
     val lastProgressSignalMs = AtomicLong()
-    private val lastReportedPtsUs = AtomicLong(-1L)
-
-    fun advancePts(ptsUs: Long): Boolean {
-        while (true) {
-            val previous = lastReportedPtsUs.get()
-            if (ptsUs <= previous) return false
-            if (lastReportedPtsUs.compareAndSet(previous, ptsUs)) return true
-        }
-    }
 }
 
 internal fun Context.hasPlaybackNetwork(): Boolean {

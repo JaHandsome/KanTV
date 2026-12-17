@@ -28,6 +28,12 @@ class SettingsOverlayPanelTest {
         "请先在设置中添加 M3U 固定网址",
     )
 
+    @Test fun advancedSettingsDoNotOfferDiagnosticReports() {
+        val source = java.io.File("src/main/java/com/kantv/app/ui/SettingsOverlayPanel.kt").readText()
+        assertFalse(source.contains("诊断状态"))
+        assertFalse(source.contains("DiagnosticSettingsActivity"))
+    }
+
     @Test fun topLevelSettingsIncludesFamilyService() {
         assertEquals(listOf("频道列表", "家庭服务", "软件更新", "高级管理"), settingsTopLevelItems())
         assertEquals("频道列表 · 共 88 台", channelListButtonLabel(88))

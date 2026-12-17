@@ -24,15 +24,28 @@ class PublicBuildBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing signing environment"):
             release.public_environment({}, "revision", 0)
 
-    def test_generated_config_must_explicitly_disable_diagnostics_and_pairing(self):
-        safe = "\n".join(f'public static final String {name} = "";' for name in release.EMPTY_DEFAULTS)
-        safe += "\npublic static final boolean KANTV_DIAGNOSTICS = false;"
+    def test_generated_config_requires_all_public_defaults_to_be_empty(self):
+        names = ("DEV_PLAYLIST_URL", "UPDATE_DEFAULT_ENDPOINT", "UPDATE_DEFAULT_TOKEN",
+                 "HUB_DEFAULT_ENDPOINT", "HUB_DEFAULT_TOKEN")
+        self.assertCountEqual(names, release.EMPTY_DEFAULTS)
+        safe = "\n".join(f'public static final String {name} = "";' for name in names)
         release.check_build_config(safe)
-        for text in (safe.replace('HUB_DEFAULT_ENDPOINT = ""', 'HUB_DEFAULT_ENDPOINT = "paired"'),
-                     safe.replace("KANTV_DIAGNOSTICS = false", "KANTV_DIAGNOSTICS = true"),
-                     safe.replace('UPDATE_DEFAULT_TOKEN = ""', 'MISSING_TOKEN = ""')):
-            with self.assertRaises(ValueError):
-                release.check_build_config(text)
+        for name in names:
+            for invalid in (safe.replace(name, "MISSING"), safe.replace(f'{name} = ""', f'{name} = "paired"')):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    release.check_build_config(invalid)
+
+    def test_generated_config_rejects_even_disabled_or_empty_diagnostic_fields(self):
+        safe = "\n".join(f'public static final String {name} = "";' for name in release.EMPTY_DEFAULTS)
+        for field in (
+            "boolean KANTV_DIAGNOSTICS = false",
+            "boolean KANTV_DIAGNOSTICS = true",
+            'String DIAGNOSTIC_DEFAULT_ENDPOINT = ""',
+            'String DIAGNOSTIC_DEFAULT_TOKEN = ""',
+            'String DIAGNOSTIC_DEFAULT_OTHER = "enabled"',
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Diagnostic fields"):
+                release.check_build_config(safe + f"\npublic static final {field};")
 
 
 if __name__ == "__main__":

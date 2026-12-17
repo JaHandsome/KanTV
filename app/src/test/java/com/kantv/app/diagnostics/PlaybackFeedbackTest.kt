@@ -10,7 +10,6 @@ import com.kantv.app.catalog.HubNotice
 import com.kantv.app.playback.FakeEngine
 import com.kantv.app.playback.FakeScheduler
 import com.kantv.app.playback.PlaybackCoordinator
-import com.kantv.app.playback.PlaybackDiagnostics
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackEvent
 import com.kantv.app.playback.PlaybackRequest
@@ -73,7 +72,6 @@ class PlaybackFeedbackTest {
         val coordinator = PlaybackCoordinator(
             engineFactory = { FakeEngine() },
             scheduler = FakeScheduler(),
-            diagnostics = PlaybackDiagnostics(),
             elapsedRealtimeMs = { 0L },
             onStateChanged = {},
             onFirstFrame = {},
@@ -119,13 +117,6 @@ class PlaybackFeedbackTest {
         assertEquals(7L, result.freezeSeconds)
         assertEquals(8L, result.activeSeconds)
         assertEquals(11L, result.playSeconds)
-    }
-
-    @Test fun missingQualityIsUnknownInBothNativeDiagnosticPaths() {
-        val json = org.json.JSONObject().put("quality", org.json.JSONObject.NULL)
-        assertEquals("unknown", diagnosticSourceQuality(json.opt("quality") as? String))
-        assertEquals("unknown", diagnosticSourceQuality(" null "))
-        assertEquals("HD", diagnosticSourceQuality("HD"))
     }
 
     @Test fun tokenlessBuildNeverOpensTheFeedbackQueuesForWriting() {
@@ -210,7 +201,7 @@ class PlaybackFeedbackTest {
             collector.finish()?.let(records::add)
         }
         val coordinator = PlaybackCoordinator(
-            engineFactory = { engine }, scheduler = FakeScheduler(), diagnostics = PlaybackDiagnostics(),
+            engineFactory = { engine }, scheduler = FakeScheduler(),
             elapsedRealtimeMs = { 0L },
             onStateChanged = { if (it == PlaybackUiState.Idle) finish() },
             onFirstFrame = { collector.onFirstFrame() },

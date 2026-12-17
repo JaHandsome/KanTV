@@ -1,9 +1,9 @@
 package com.kantv.app.ui
 
-import com.kantv.app.playback.PlaybackDiagnostics
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackTrackInfo
 import com.kantv.app.playback.PlaybackTrackKind
+import com.kantv.app.playback.PlaybackTrackSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,16 +11,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackControlsPanelTest {
-    private val empty = PlaybackDiagnostics().run {
-        beginSource(1, "internal-id", 2, 3)
-        requireNotNull(currentSnapshot())
-    }
+    private val empty = PlaybackTrackSnapshot(1, "internal-id", emptyList())
     private val audio = PlaybackTrackInfo(
         PlaybackTrackKind.AUDIO, "aac", "audio/mp4a-latm", "zh",
         channelCount = 2, sampleRate = 48000, selected = true,
     )
 
     private val routes = listOf(PlaybackRequest("internal-id", "one"), PlaybackRequest("internal-id", "two"))
+
+    @Test fun controlsExposeOnlyPlaybackActions() {
+        assertFalse(PlaybackControlsPanel.Host::class.java.declaredMethods.any { it.name == "reportBadSource" })
+        assertEquals(listOf("线路", "音轨", "字幕"), SwitchTab.entries.map { it.title })
+    }
 
     @Test fun singleCandidateAndUnselectableTracksLeaveOnlyFavorite() {
         val tracks = listOf(
@@ -31,8 +33,6 @@ class PlaybackControlsPanelTest {
             audio.copy(kind = PlaybackTrackKind.SUBTITLE),
             audio.copy(kind = PlaybackTrackKind.SUBTITLE, selectionId = "c", supported = false),
         )
-        // The native session advertises three sources, but only the repository's candidates count.
-        assertEquals(3, empty.sourceCount)
         assertTrue(switchChoices(routes.take(1), "one", empty.copy(tracks = tracks)).isEmpty())
         assertTrue(switchChoices(emptyList(), null, null).isEmpty())
         assertEquals("☆ 收藏", favoriteToggleLabel(false))

@@ -1,7 +1,6 @@
 package com.kantv.app.ui
 
 import android.app.Activity
-import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.StateListDrawable
 import android.text.InputType
@@ -28,7 +27,6 @@ import com.kantv.app.catalog.HubSubscriptionStatus
 import com.kantv.app.catalog.HubTokenUpdate
 import com.kantv.app.catalog.PlaylistRefreshSummary
 import com.kantv.app.catalog.PlaylistSubscriptionEntity
-import com.kantv.app.diagnostics.DiagnosticSettingsActivity
 import com.kantv.app.update.LanUpdateStatusStore
 
 class SettingsOverlayPanel(
@@ -376,11 +374,6 @@ class SettingsOverlayPanel(
                     "局域网列表地址：$hubBase/live.m3u",
                 ),
             )
-        }
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            panel.addView(ui.tvButton("诊断状态") {
-                activity.startActivity(Intent(activity, DiagnosticSettingsActivity::class.java))
-            })
         }
         panel.addView(ui.tvButton("返回管理") { showSettings() })
         root.addView(ScrollView(activity).apply { addView(panel) }, ui.floatingLayout(560, Gravity.CENTER))

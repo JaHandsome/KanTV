@@ -29,7 +29,6 @@ allprojects { p ->
             android.defaultConfig.testInstrumentationRunner = 'com.kantv.app.review.FfmpegDecodeInstrumentation'
             android.defaultConfig.ndk.abiFilters.clear()
             android.defaultConfig.ndk.abiFilters.add(abi)
-            android.buildTypes.debug.buildConfigField('boolean', 'KANTV_DIAGNOSTICS', 'false')
             android.sourceSets.androidTest.assets.srcDir(fixtures)
             if (buildType == 'release') {
                 android.testBuildType = 'release'

@@ -49,8 +49,6 @@ object PlaybackCompatibilityPolicy {
 
 enum class PlaybackTrackKind { VIDEO, AUDIO, SUBTITLE, OTHER }
 
-enum class ContainerInfoSource { PLAYER_DETECTED, REQUEST_HINT }
-
 enum class StreamDeliveryStrategy {
     DIRECT,
     // Historical diagnostic codes. Their persisted ordinals must stay fixed.
@@ -104,91 +102,18 @@ enum class KernelSelectionReason {
     OTHER_ERROR,
 }
 
-enum class AudioOutputMode { UNKNOWN, PCM, PASSTHROUGH, OFFLOAD }
-enum class ObservationAvailability { UNKNOWN, AVAILABLE }
-enum class VideoTimingSource { ABOUT_TO_RENDER, FIRST_FRAME }
-enum class TransportStreamInputSource { ORIGINAL, REPAIRED_INPUT }
-
-data class AudioOutputConfiguration(
-    val encoding: Int = -1,
-    val sampleRate: Int = -1,
-    val channelConfig: Int = -1,
-    val tunneling: Boolean = false,
-    val offload: Boolean = false,
-    val bufferSize: Int = -1,
-    val outputMode: AudioOutputMode = AudioOutputMode.UNKNOWN,
-    /** AudioTrack.getRoutedDevice is not exposed through Media3's AudioSink API. */
-    val actualRoute: String = "unknown",
-    val audioTrackTimestampAvailable: ObservationAvailability = ObservationAvailability.UNKNOWN,
-    val audioTrackPlaybackHeadPosition: Long = -1,
-)
-
-data class AudioUnderrunDetails(
-    val bufferSize: Int,
-    val bufferSizeMs: Long,
-    val elapsedSinceLastFeedMs: Long,
-)
-
-data class VideoRenderObservation(
-    val presentationTimeUs: Long,
-    val plannedReleaseTimeNs: Long,
-    val callbackNanoTime: Long,
-    val source: VideoTimingSource,
-)
-
-data class TransportStreamObservation(
-    val inputSource: TransportStreamInputSource = TransportStreamInputSource.ORIGINAL,
-    val pcrAvailable: Boolean = false,
-    val pcrPid: Int = -1,
-    val pcrSpanUs: Long = -1,
-    val pcrMaxJumpUs: Long = -1,
-    val pcrBackwardJumpCount: Int = -1,
-    val adaptationDiscontinuityCount: Int = 0,
-    val firstAudioMinusVideoUs: Long? = null,
-    val hlsDiscontinuity: Boolean = false,
-    val hlsDiscontinuitySequence: Long = -1,
-    val wouldRepair: Boolean = false,
-    val repairCorrectionSeconds: Long = 0,
-    val repairHeaderCount: Int = 0,
-)
-
-/** Last read-only timeline/load context; its age is separate from the AV output clock. */
-data class M3uLiveObservation(
-    val observedNanoTime: Long,
-    val positionMs: Long,
-    val bufferedPositionMs: Long,
-    val bufferDurationMs: Long,
-    val liveOffsetMs: Long,
-    val windowDurationMs: Long,
-    val mediaSequence: Long,
-    val lastMediaLoadDurationMs: Long,
-    val lastMediaLoadBytes: Long,
-    val lastLoadErrorCode: Int,
+data class PlaybackTrackSnapshot(
+    val sessionId: Long,
+    val channelId: String,
+    val tracks: List<PlaybackTrackInfo>,
 )
 
 sealed interface PlaybackTechnicalUpdate {
-    data class NativeMediaLoadObserved(val observation: NativeMediaLoadObservation) : PlaybackTechnicalUpdate
     data object PreparingPlayback : PlaybackTechnicalUpdate
     data class RuntimeGeneration(val generation: Long) : PlaybackTechnicalUpdate
-    data class AudioTiming(
-        val clockMs: Long,
-        val selectedTrackId: Int,
-        val configuredDelayUs: Long,
-        val playedBuffers: Int,
-        val lostBuffers: Int,
-        val decodedVideo: Int = -1,
-        val displayedPictures: Int = -1,
-        val readBytes: Long = -1,
-        val demuxReadBytes: Long = -1,
-        val inputKbps: Int = -1,
-        val demuxKbps: Int = -1,
-        val demuxCorrupted: Int = -1,
-        val demuxDiscontinuity: Int = -1,
-        val decodedAudio: Int = -1,
-        val sourceAudioPid1: Int = -1,
-        val sourceAudioMinusVideoMs1: Int = 0,
-        val sourceAudioPid2: Int = -1,
-        val sourceAudioMinusVideoMs2: Int = 0,
+    data class StreamDeliverySelected(
+        val strategy: StreamDeliveryStrategy,
+        val reason: StreamDeliveryReason,
     ) : PlaybackTechnicalUpdate
 
     data class KernelSelected(
@@ -197,53 +122,7 @@ sealed interface PlaybackTechnicalUpdate {
     ) : PlaybackTechnicalUpdate
 
     data class TracksDetected(
-        val containerMimeType: String?,
-        val containerInfoSource: ContainerInfoSource?,
         val tracks: List<PlaybackTrackInfo>,
-    ) : PlaybackTechnicalUpdate
-
-    data class VideoDecoderSelected(val name: String?) : PlaybackTechnicalUpdate
-    data class AudioDecoderSelected(val name: String?) : PlaybackTechnicalUpdate
-    data class AudioFormatChanged(
-        val mimeType: String?,
-        val codecs: String?,
-        val channelCount: Int,
-        val sampleRate: Int,
-    ) : PlaybackTechnicalUpdate
-    data class AudioUnderrun(val count: Int = 1) : PlaybackTechnicalUpdate
-    data class M3uLiveContext(val observation: M3uLiveObservation) : PlaybackTechnicalUpdate
-    data class NativeAvSync(val observation: NativeAvSyncObservation) : PlaybackTechnicalUpdate
-    data class AudioSinkInput(val presentationTimeUs: Long) : PlaybackTechnicalUpdate
-    data class AudioSinkPosition(
-        val positionUs: Long,
-        val availability: ObservationAvailability,
-    ) : PlaybackTechnicalUpdate
-    data class AudioOutputConfigured(val configuration: AudioOutputConfiguration) : PlaybackTechnicalUpdate
-    data class AudioSinkUnderrun(val details: AudioUnderrunDetails) : PlaybackTechnicalUpdate
-    data object AudioSinkDiscontinuity : PlaybackTechnicalUpdate
-    data class AudioTrackReleased(val configuration: AudioOutputConfiguration?) : PlaybackTechnicalUpdate
-    data class VideoAboutToRender(val observation: VideoRenderObservation) : PlaybackTechnicalUpdate
-
-    /**
-     * Video presentation time changed, including a legal period/seek reset.
-     * Throttled to the engine's progress-signal interval
-     * (~1 s): the counter below only needs to distinguish "decoded but not presented" from
-     * "no frames at all", and per-frame reporting was a fixed main-thread cost during playback.
-     */
-    data class VideoFrameAdvanced(
-        val presentationTimeUs: Long,
-        val firstFrameRendered: Boolean,
-    ) : PlaybackTechnicalUpdate
-    data class VideoFirstFrame(
-        val renderTimeMs: Long,
-        val source: VideoTimingSource = VideoTimingSource.FIRST_FRAME,
-    ) : PlaybackTechnicalUpdate
-    data class VideoProcessingOffset(val totalProcessingOffsetUs: Long, val frameCount: Int) : PlaybackTechnicalUpdate
-    data class DroppedVideoFrames(val count: Int, val elapsedMs: Long = -1) : PlaybackTechnicalUpdate
-    data class TransportStreamObserved(val observation: TransportStreamObservation) : PlaybackTechnicalUpdate
-    data class StreamDeliverySelected(
-        val strategy: StreamDeliveryStrategy,
-        val reason: StreamDeliveryReason,
     ) : PlaybackTechnicalUpdate
 }
 

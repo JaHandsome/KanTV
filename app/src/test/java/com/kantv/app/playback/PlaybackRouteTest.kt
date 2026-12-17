@@ -8,21 +8,21 @@ import org.junit.Test
 
 class PlaybackRouteTest {
     @Test
-    fun nativeDiagnosticGateRejectsOldStoppedAndSelectingRoutes() {
+    fun activeSessionGateRejectsOldStoppedAndSelectingRoutes() {
         val coordinator = coordinator(factory = PlaybackEngineFactory { RouteRecordingEngine() })
         val first = coordinator.selectRoute(PlaybackRoute("one", listOf(request("one"))))
-        assertTrue(coordinator.acceptsNativeDiagnostics(first.sessionId))
-        assertFalse(coordinator.acceptsNativeDiagnostics(first.sessionId + 999))
+        assertTrue(coordinator.isActiveSession(first.sessionId))
+        assertFalse(coordinator.isActiveSession(first.sessionId + 999))
         val selecting = coordinator.beginSelection("two")
-        assertFalse(coordinator.acceptsNativeDiagnostics(first.sessionId))
+        assertFalse(coordinator.isActiveSession(first.sessionId))
         val second = coordinator.selectRequests(selecting, listOf(request("two")))!!
-        assertTrue(coordinator.acceptsNativeDiagnostics(second.sessionId))
-        assertFalse(coordinator.acceptsNativeDiagnostics(first.sessionId))
+        assertTrue(coordinator.isActiveSession(second.sessionId))
+        assertFalse(coordinator.isActiveSession(first.sessionId))
         val third = coordinator.selectRoute(PlaybackRoute("three", listOf(request("three"))))
-        assertTrue(coordinator.acceptsNativeDiagnostics(third.sessionId))
+        assertTrue(coordinator.isActiveSession(third.sessionId))
         coordinator.stop()
-        assertFalse(coordinator.acceptsNativeDiagnostics(third.sessionId))
-        assertFalse(coordinator.acceptsNativeDiagnostics(0))
+        assertFalse(coordinator.isActiveSession(third.sessionId))
+        assertFalse(coordinator.isActiveSession(0))
     }
 
     @Test fun emptyOrMixedRoutesCannotStartAPlayer() {
@@ -83,7 +83,6 @@ class PlaybackRouteTest {
     ) = PlaybackCoordinator(
         engineFactory = factory,
         scheduler = RouteScheduler(),
-        diagnostics = PlaybackDiagnostics(),
         elapsedRealtimeMs = { 0L },
         onStateChanged = states::add,
         onFirstFrame = onFirstFrame,

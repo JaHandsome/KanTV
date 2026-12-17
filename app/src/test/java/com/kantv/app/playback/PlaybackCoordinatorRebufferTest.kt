@@ -10,24 +10,21 @@ import org.junit.Test
  * on its own evidence instead of waiting for Media3 to raise BEHIND_LIVE_WINDOW (1002).
  */
 class PlaybackCoordinatorRebufferTest {
+    private val observedStates = mutableListOf<PlaybackUiState>()
+    private val counted = mutableListOf<Long>()
     private val timeline = mutableListOf<Long>()
-    private val facts = mutableListOf<PlaybackDiagnosticFact>()
 
     private fun coordinator(
         engine: FakeEngine,
         scheduler: FakeScheduler,
-        states: MutableList<PlaybackUiState> = mutableListOf(),
-        countedRebuffers: MutableList<Long> = mutableListOf(),
+        states: MutableList<PlaybackUiState> = observedStates,
+        countedRebuffers: MutableList<Long> = counted,
     ) = PlaybackCoordinator(
-        // The primary constructor is used deliberately: it is the only one that exposes the
-        // candidate-health store and the diagnostic fact sink under test.
         engineFactory = PlaybackEngineFactory { engine },
         scheduler = scheduler,
-        diagnostics = PlaybackDiagnostics(elapsedRealtimeMs = { now() }),
         elapsedRealtimeMs = { now() },
         onStateChanged = states::add,
         onFirstFrame = {},
-        onDiagnostic = facts::add,
         onRebufferCounted = countedRebuffers::add,
     )
 
@@ -64,7 +61,7 @@ class PlaybackCoordinatorRebufferTest {
         coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
         val session = engine.lastSession
         engine.emit(PlaybackEvent.FirstFrame(session))
-        // Past the first-frame grace window: an interruption inside it is diagnostic only.
+        // Past the grace window, each interruption counts towards candidate health.
         advance(20_000)
 
         engine.emit(PlaybackEvent.Loading(session))
@@ -79,13 +76,12 @@ class PlaybackCoordinatorRebufferTest {
         // they were on instead of being moved to a different live edge. No Error(1002) was emitted.
         assertEquals(1, engine.playedRequests.size)
         assertEquals(session, engine.lastSession)
-        assertTrue(facts.none { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
-
-        val rebufferFact = facts.first { it.reason == PlaybackDiagnosticReason.REBUFFER_INTERVAL }
-        assertEquals(2_500L, rebufferFact.rebufferDurationMs)
-        // Only a digest is ever reported for the candidate.
-        assertEquals(64, rebufferFact.sourceHash.length)
-        assertFalse(rebufferFact.sourceHash.contains("example.invalid"))
+        assertEquals(listOf(2_500L, 2_000L), counted)
+        assertFalse(stateAtSwitch.any { it is PlaybackUiState.Recovering })
+        assertEquals(PlaybackUiState.Ready("one"), stateAtSwitch.last())
+        val hash = SourcePlaybackProfileStore.fingerprint(requireNotNull(coordinator.activeRequest()))
+        assertEquals(64, hash.length)
+        assertFalse(hash.contains("example.invalid"))
     }
 
     @Test
@@ -108,12 +104,14 @@ class PlaybackCoordinatorRebufferTest {
         // viewer was watching. Switching is the fallback once the recovery budget is spent.
         assertEquals(1, engine.playedRequests.size)
         assertEquals(session, engine.lastSession)
-        val unstable = facts.first { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE }
-        assertEquals(RebufferHealthPolicy.UnstableReason.SINGLE_LONG_REBUFFER, unstable.unstableReason)
-        // The instability fact belongs to the candidate that stalled, before anything else happens.
-        assertEquals(1, unstable.sourceOrdinal)
-        assertEquals(2, unstable.sourceCount)
+        assertEquals(listOf(26_000L), counted)
+        assertEquals(PlaybackUiState.Recovering("one", 1), stateAtSwitch.last())
+        assertEquals(1, coordinator.sourceIndex)
+        assertEquals(2, coordinator.sourceCount)
         assertTrue(engine.reopenCount + scheduler.tasks.size > 0)
+        scheduler.runNext()
+        assertEquals(1, engine.reopenCount)
+        assertEquals(request("one", "primary"), coordinator.activeRequest())
     }
 
     @Test
@@ -131,11 +129,12 @@ class PlaybackCoordinatorRebufferTest {
         engine.emit(PlaybackEvent.Ready(session))
 
         assertEquals(1, engine.playedRequests.size)
-        assertFalse(facts.any { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
+        assertFalse(observedStates.any { it is PlaybackUiState.Recovering })
+        assertEquals(PlaybackUiState.Ready("one"), observedStates.last())
     }
 
     @Test
-    fun rebufferingInsideTheFirstFrameGraceWindowIsDiagnosticOnly() {
+    fun rebufferingInsideTheFirstFrameGraceWindowDoesNotTriggerRecovery() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
         val coordinator = coordinator(engine, scheduler)
@@ -149,7 +148,8 @@ class PlaybackCoordinatorRebufferTest {
         engine.emit(PlaybackEvent.Ready(session))
 
         assertEquals(1, engine.playedRequests.size)
-        assertFalse(facts.any { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
+        assertFalse(observedStates.any { it is PlaybackUiState.Recovering })
+        assertEquals(PlaybackUiState.Ready("one"), observedStates.last())
     }
 
     @Test
@@ -169,7 +169,7 @@ class PlaybackCoordinatorRebufferTest {
         assertEquals(1, engine.playedRequests.size)
         // Nothing left to switch to, so the candidate is recorded as unhealthy and the existing
         // recovery ladder takes over (a reopen is scheduled asynchronously).
-        assertTrue(facts.any { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
+        assertEquals(PlaybackUiState.Recovering("one", 1), observedStates.last())
         assertTrue(engine.reopenCount + scheduler.tasks.size > 0)
     }
 
@@ -214,7 +214,8 @@ class PlaybackCoordinatorRebufferTest {
         engine.emit(PlaybackEvent.Error(session + 999L, PlaybackErrorKind.BEHIND_LIVE_WINDOW, 1002))
 
         assertEquals(1, engine.playedRequests.size)
-        assertFalse(facts.any { it.reason == PlaybackDiagnosticReason.BEHIND_LIVE_WINDOW })
+        assertEquals(0, engine.recoverToLiveCount)
+        assertEquals(PlaybackUiState.Ready("one"), observedStates.last())
     }
 
     @Test
@@ -223,25 +224,26 @@ class PlaybackCoordinatorRebufferTest {
         val scheduler = FakeScheduler()
         val coordinator = coordinator(engine, scheduler)
 
-        // Six channel changes, each with a 2.5 s buffering episode under a frozen clock. If the
+        // Six channel changes, each with a 2.5 s buffering episode. If the
         // policy leaked across sessions, the sliding window would declare instability and start
         // switching candidates by itself.
+        val sessions = mutableSetOf<Long>()
         repeat(6) {
             coordinator.select(listOf(request("one", "primary"), request("one", "backup")))
             val session = engine.lastSession
+            assertTrue(sessions.add(session))
             engine.emit(PlaybackEvent.FirstFrame(session))
+            advance(6_000)
             engine.emit(PlaybackEvent.Loading(session))
+            advance(2_500)
             engine.emit(PlaybackEvent.Ready(session))
         }
 
+        assertEquals(List(6) { 2_500L }, counted)
         assertEquals(6, engine.playedRequests.size)
         assertTrue(engine.playedRequests.all { it.uri.endsWith("/primary") })
-        assertFalse(facts.any { it.reason == PlaybackDiagnosticReason.REBUFFER_UNSTABLE })
-        assertEquals(
-            "every channel change must open a fresh source generation",
-            6,
-            facts.count { it.reason == PlaybackDiagnosticReason.SOURCE_START },
-        )
+        assertFalse(observedStates.any { it is PlaybackUiState.Recovering })
+        assertEquals(PlaybackUiState.Ready("one"), observedStates.last())
     }
 
     @Test
@@ -253,17 +255,20 @@ class PlaybackCoordinatorRebufferTest {
         val session = engine.lastSession
         engine.emit(PlaybackEvent.FirstFrame(session))
         advance(20_000)
-        val factsBeforeStop = facts.size
+        val statesBeforeStop = observedStates.size
 
         coordinator.stop()
+        assertEquals(PlaybackUiState.Idle, observedStates.last())
+        assertEquals(null, coordinator.activeRequest())
         engine.emit(PlaybackEvent.FirstFrame(session))
         engine.emit(PlaybackEvent.Loading(session))
         advance(2_500)
         engine.emit(PlaybackEvent.Ready(session))
         engine.emit(PlaybackEvent.Error(session, PlaybackErrorKind.BEHIND_LIVE_WINDOW, 1002))
 
-        assertTrue(facts.takeLast(1).all { it.reason == PlaybackDiagnosticReason.SESSION_ENDED })
-        assertEquals(factsBeforeStop + 1, facts.size)
+        assertEquals(statesBeforeStop + 1, observedStates.size)
+        assertTrue(scheduler.tasks.isEmpty())
+        assertEquals(0, engine.recoverToLiveCount)
         assertEquals(1, engine.playedRequests.size)
     }
 
@@ -283,14 +288,12 @@ class PlaybackCoordinatorRebufferTest {
         // behind live is still recovered rather than abandoned.
         assertEquals(1, engine.recoverToLiveCount)
         assertEquals(0, engine.reopenCount)
-        val fact = facts.last()
-        assertEquals(PlaybackDiagnosticReason.BEHIND_LIVE_WINDOW, fact.reason)
-        assertEquals(1002, fact.errorCode)
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), observedStates.last())
         assertEquals(session, engine.lastSession)
     }
 
     @Test
-    fun aWatchdogLeavingTheCandidateIsReportedAsItsOwnReason() {
+    fun bufferingWatchdogSwitchesToTheNextCandidate() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
         val coordinator = coordinator(engine, scheduler)
@@ -300,13 +303,12 @@ class PlaybackCoordinatorRebufferTest {
         advance(1_000)
         engine.emit(PlaybackEvent.Loading(session))
 
-        val stall = scheduler.tasks.firstOrNull { it.delayMs == 25_000L }
-        stall?.action()
+        assertEquals(PlaybackUiState.Buffering("one"), observedStates.last())
+        scheduler.runNextWithDelay(25_000L)
+        assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, engine.lastAlternativeKind)
+        assertEquals(request("one", "backup"), coordinator.activeRequest())
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), observedStates.last())
 
-        // The watchdog fact is followed by the AUTO_SWITCH fact that starts the next candidate, so
-        // the assertion is on presence rather than on "last".
-        assertTrue(facts.any { it.reason == PlaybackDiagnosticReason.BUFFERING_STALL })
-        assertEquals(PlaybackDiagnosticReason.AUTO_SWITCH, facts.last().reason)
         assertEquals(2, engine.playedRequests.size)
     }
 }

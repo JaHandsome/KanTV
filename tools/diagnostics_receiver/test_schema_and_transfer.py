@@ -7,43 +7,53 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import receiver
-import test_receiver as fixtures
-from schema import SchemaError, _reject_forbidden_keys, validate_report
 
 
-class TestReportValidation(unittest.TestCase):
-    def test_each_supported_sample_checks_web_and_watchdog_enums(self):
-        for version in range(10, 23):
-            report = getattr(fixtures, f'report_v{version}')()
-            validate_report(json.dumps(report).encode())
-            sample = report['samples'][0]
-            for key in ('webState', 'webRecoveryStage', 'watchdogReason'):
-                if key == 'watchdogReason' and version == 10:
-                    continue
-                with self.subTest(version=version, field=key):
-                    original = sample[key]
-                    sample[key] = 'INVALID'
-                    with self.assertRaisesRegex(SchemaError, key):
-                        validate_report(json.dumps(report).encode())
-                    sample[key] = original
+class TestReleaseConfig(unittest.TestCase):
+    def test_release_directory_requires_its_own_token(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(receiver, '_BoundedHTTPServer') as factory:
+            directory = Path(root)
+            with self.assertRaises(ValueError):
+                receiver.create_server('', 0, receiver.ReceiverConfig(release_dir=directory))
+            factory.assert_not_called()
+            token_file = directory / 'token'
+            token_file.write_text('synthetic\n')
+            token = receiver.load_release_token({'UPDATE_RECEIVER_TOKEN_FILE': str(token_file)})
+            self.assertEqual('synthetic', token)
+            receiver.create_server('', 0, receiver.ReceiverConfig(release_dir=directory, release_token=token))
+            factory.assert_called_once()
+            self.assertEqual([token_file], list(directory.iterdir()))
 
-    def test_depth_limit_and_decoder_recursion_are_schema_errors(self):
-        nested = {}
-        for _ in range(1200):
-            nested = [nested]
-        with self.assertRaisesRegex(SchemaError, '嵌套'):
-            _reject_forbidden_keys(nested)
-        with self.assertRaises(SchemaError):
-            validate_report(b'{"samples":' + b'[' * 1200 + b']' * 1200 + b'}')
-        with self.assertRaisesRegex(SchemaError, r'report.items\[0\].token'):
-            _reject_forbidden_keys({'items': [{'token': 'fixture'}]})
+    def test_neither_mount_manifest_nor_apk_may_be_a_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            mount = directory / 'releases'
+            mount.mkdir()
+            config = receiver.ReceiverConfig(release_dir=mount, release_token='synthetic')
+            alias = directory / 'alias'
+            alias.symlink_to(mount, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                receiver._prepare_release_dir(alias)
+            manifest = json.loads(Path(__file__).with_name('release-manifest.example.json').read_text())
+            manifest['size'] = 1
+            (directory / 'manifest').write_text(json.dumps(manifest))
+            latest = mount / 'latest.json'
+            latest.symlink_to(directory / 'manifest')
+            with self.assertRaisesRegex(receiver.ReleaseError, 'manifest file'):
+                receiver._load_release(config)
+            latest.rename(mount / 'linked.json')
+            latest.write_text(json.dumps(manifest))
+            (directory / 'other.apk').write_bytes(b'x')
+            (mount / manifest['apkPath']).symlink_to(directory / 'other.apk')
+            with self.assertRaisesRegex(receiver.ReleaseError, 'apk file'):
+                receiver._load_release(config)
 
 
 class TestApkTransfer(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        config = receiver.ReceiverConfig(token='synthetic', storage_dir=Path(temp.name))
+        config = receiver.ReceiverConfig(release_dir=Path(temp.name), release_token='synthetic')
         with patch.object(receiver, '_BoundedHTTPServer') as factory:
             receiver.create_server('', 0, config)
             handler_type = factory.call_args.args[1]

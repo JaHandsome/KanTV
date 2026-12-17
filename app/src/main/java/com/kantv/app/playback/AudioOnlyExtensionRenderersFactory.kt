@@ -6,10 +6,8 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
-import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.VideoRendererEventListener
-import com.kantv.app.BuildConfig
 
 /**
  * Keeps optional audio decoders enabled without admitting video renderers bundled in the same AAR.
@@ -21,7 +19,6 @@ import com.kantv.app.BuildConfig
 @OptIn(markerClass = [UnstableApi::class])
 internal class AudioOnlyExtensionRenderersFactory(
     context: Context,
-    private val audioSinkObserver: AudioSinkObservationTarget = AudioSinkObservationTarget.None,
 ) : DefaultRenderersFactory(context) {
     override fun buildVideoRenderers(
         context: Context,
@@ -44,18 +41,6 @@ internal class AudioOnlyExtensionRenderersFactory(
             allowedVideoJoiningTimeMs,
             out,
         )
-    }
-
-    override fun buildAudioSink(
-        context: Context,
-        enableFloatOutput: Boolean,
-        enableAudioTrackPlaybackParams: Boolean,
-    ): AudioSink? = super.buildAudioSink(
-        context,
-        enableFloatOutput,
-        enableAudioTrackPlaybackParams,
-    )?.let {
-        if (BuildConfig.KANTV_DIAGNOSTICS) ObservingAudioSink(it, audioSinkObserver) else it
     }
 }
 

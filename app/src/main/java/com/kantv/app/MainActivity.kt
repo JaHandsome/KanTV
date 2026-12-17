@@ -48,7 +48,6 @@ import com.kantv.app.ui.SettingsOverlayPanel
 import com.kantv.app.ui.TvDirectionalKeyGate
 import com.kantv.app.ui.channelListRefreshResultText
 import com.kantv.app.ui.hubPairingResultText
-import com.kantv.app.diagnostics.NativeDiagnosticsSampler
 import com.kantv.app.diagnostics.HubFeedbackUploadWorker
 import com.kantv.app.diagnostics.PlaybackFeedbackCollector
 import com.kantv.app.playback.PlaybackActivityFlag
@@ -65,7 +64,6 @@ import com.kantv.app.playback.PlaybackStatusCopy
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.RouteSelectionToken
 import com.kantv.app.playback.RouteSession
-import com.kantv.app.playback.PlaybackDiagnostics
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackTrackKind
 import com.kantv.app.playback.PlaybackUiState
@@ -129,7 +127,7 @@ internal suspend fun Flow<List<ChannelEntity>>.collectChannelUpdates(
 
 // 只有已启动且仍活动的原生会话可以发起回流。空列表和退役地址不会生成会话。
 internal fun PlaybackCoordinator.startedFeedbackRequest(session: RouteSession): PlaybackRequest? =
-    activeRequest()?.takeIf { acceptsNativeDiagnostics(session.sessionId) }
+    activeRequest()?.takeIf { isActiveSession(session.sessionId) }
 
 private inline fun <T> runCatchingUnlessCancelled(block: () -> T): Result<T> = try {
     Result.success(block())
@@ -176,30 +174,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var browsePanel: ChannelBrowsePanel
     private lateinit var controlsPanel: PlaybackControlsPanel
     private lateinit var settingsPanel: SettingsOverlayPanel
-    private val diagnostics = PlaybackDiagnostics(elapsedRealtimeMs = SystemClock::elapsedRealtime)
-    // 原生播放诊断采样簇整体在 diagnostics/NativeDiagnosticsSampler（只采集/上报，不参与播放决策）；
-    // 宿主事实（播放状态、屏幕/菜单、抓帧目标、提示渲染）经构造参数注入，这里只持有并委托。
-    // Fixed for this Activity instance; a new test launch is required to change the control.
-    private var debugDisablePixelCopy = false
-    private val nativeDiagnostics by lazy {
-        NativeDiagnosticsSampler(
-            context = this,
-            diagnostics = diagnostics,
-            coordinator = { coordinator },
-            hubRoutes = { hubRoutes },
-            playbackUiState = { currentPlaybackState },
-            isFullscreen = { screen == Screen.FULLSCREEN },
-            isSourceMenuShowing = { screen == Screen.CONTROLS },
-            firstChannelOpening = { firstChannelOpening },
-            isFinishing = { isFinishing },
-            pictureCopyTargets = { listOfNotNull(playerView.videoSurfaceView, window) },
-            showStatus = ::showStatus,
-            renderPlaybackUiState = ::renderPlaybackState,
-            showFullscreen = ::showFullscreen,
-            debugDisablePixelCopy = debugDisablePixelCopy,
-        )
-    }
-
     private data class PendingTerminalFallback(
         val channelId: String,
         val reasonMessage: String?,
@@ -284,16 +258,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (BuildConfig.DEBUG) {
-            debugDisablePixelCopy = intent.getBooleanExtra("debug_disable_pixel_copy", false)
-            runCatching {
-                android.util.Log.d(
-                    "KanTvGlControl",
-                    "flags pixelCopyOff=${if (debugDisablePixelCopy) 1 else 0}" +
-                        " hwuiWindowFlag=${if (window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED != 0) 1 else 0}",
-                )
-            }
-        }
         buildRoot()
         hideSystemUi()
         browsePanel = ChannelBrowsePanel(this, root, ui, browseHost)
@@ -304,11 +268,6 @@ class MainActivity : AppCompatActivity() {
         hubStore = HubWiring.store(this)
         hubRoutes = HubWiring.routeRegistry(this)
         preferences = AppPreferences(this)
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            com.kantv.app.diagnostics.DiagnosticUploadConfig.initializeBundledDefaults(this)
-            nativeDiagnostics.prepare()
-            com.kantv.app.diagnostics.DiagnosticUploadConfig.schedule(this)
-        }
         scope.launch {
             repository.observeSubscriptions().collectLatest(settingsPanel::updateSubscriptions)
         }
@@ -323,15 +282,9 @@ class MainActivity : AppCompatActivity() {
                 )
             },
             scheduler = MainThreadRetryScheduler(),
-            diagnostics = diagnostics,
             elapsedRealtimeMs = SystemClock::elapsedRealtime,
-            onDiagnostic = ::recordNativeDiagnosticFact,
             onStateChanged = ::handlePlaybackStateChanged,
             onTracksChanged = controlsPanel::refreshTrackChoices,
-            // Detailed counters are sampled by nativeDiagnosticTick every 3 seconds. Candidate
-            // state transitions still reach recordNativeDiagnosticFact immediately; sampling on
-            // every Media3 technical callback would turn high-rate audio/video telemetry into
-            // continuous disk churn in the ordinary package.
             onFirstFrame = { channelId ->
                 openedChannels.edit { putBoolean(channelId, true) }
                 feedbackCollector.onFirstFrame()
@@ -441,11 +394,6 @@ class MainActivity : AppCompatActivity() {
         if (::statusView.isInitialized) statusView.hide()
         if (::browsePanel.isInitialized) browsePanel.onHidden()
         if (::controlsPanel.isInitialized) controlsPanel.onHidden()
-        stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            nativeDiagnostics.close()
-            nativeDiagnostics.shutdown()
-        }
         PlaybackActivityFlag.release(nativePlaybackOwner)
         coordinator.release()
         scope.cancel()
@@ -467,7 +415,6 @@ class MainActivity : AppCompatActivity() {
         osdHandler.removeCallbacks(hideStatusRunnable)
         if (::statusView.isInitialized) statusView.hide()
         hideChannelOsd()
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppBackgrounded()
         if (::coordinator.isInitialized) coordinator.pause()
         // 切后台/熄屏时释放播放占用标志，避免后台或下次前台恢复时被旧占用锁死。
         PlaybackActivityFlag.release(nativePlaybackOwner)
@@ -482,7 +429,6 @@ class MainActivity : AppCompatActivity() {
         if (screen == Screen.CONTROLS) controlsPanel.loadRoutes()
         val epoch = ++lifecycleEpoch
         com.kantv.app.update.LanUpdateManager.scheduleForegroundAutoUpdate(this)
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onAppForegrounded()
 
         val resumeToken = if (::coordinator.isInitialized) coordinator.currentSelectionToken() else null
         scope.launch {
@@ -1158,7 +1104,6 @@ class MainActivity : AppCompatActivity() {
         playAttemptId++
         currentAttemptRouteSnapshots = emptyList()
         pendingPlayOnStart = null
-        stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
         val selection = coordinator.beginSelection(channel.id)
         // beginSelection 使用 notifyIdle=false 软停旧流；此处复位状态并显式释放播放占用标志，
         // 既避免 showFullscreen() 误渲染旧频道的 Ready 状态，也让挂起订阅在读取新线路前落地。
@@ -1230,22 +1175,9 @@ class MainActivity : AppCompatActivity() {
                     currentAttemptRouteSnapshots = PlaybackUxPolicy.routeSnapshots(resolution.attemptedRequests)
                     val started = coordinator.startedFeedbackRequest(resolution.session) ?: return@launch
                     if (started.hubUrlKey != activeFeedbackUrlKey) beginHubFeedback(channel, started)
-                    beginNativeDiagnostics()
                 }
             }
         }
-    }
-
-    private fun beginNativeDiagnostics() {
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.begin()
-    }
-
-    private fun stopNativeDiagnostics(kind: com.kantv.app.diagnostics.DiagnosticEntryKind) {
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.stop(kind)
-    }
-
-    private fun recordNativeDiagnosticFact(fact: com.kantv.app.playback.PlaybackDiagnosticFact) {
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.recordFact(fact)
     }
 
     /** 全屏上下键 250ms 防抖换台：连续按键先即时更新底部频道条，停手后再发起一次连接。 */
@@ -1292,9 +1224,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderPlaybackState(state: PlaybackUiState) {
-        val previousState = currentPlaybackState
         currentPlaybackState = state
-        if (BuildConfig.KANTV_DIAGNOSTICS) nativeDiagnostics.onPlaybackUiStateChanged(state, previousState)
         openingHandler.removeCallbacks(openingTick)
         if (state !is PlaybackUiState.Loading && state !is PlaybackUiState.Recovering) {
             openingChannelId = null
@@ -1428,17 +1358,11 @@ class MainActivity : AppCompatActivity() {
         override fun canApply() = activityStarted && !isFinishing && !isDestroyed && screen == Screen.CONTROLS
         override fun selectSource(channel: ChannelEntity, target: ManualSourceSelection) =
             play(channel, manualSource = target)
-        override fun snapshot() = diagnostics.currentSnapshot()
+        override fun snapshot() = coordinator.trackSnapshot
         override fun isFavorite(channelId: String) = channelId in favoriteChannelIds
         override fun toggleFavorite(channel: ChannelEntity) = toggleFavoriteChannel(channel)
-        override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean {
-            val applied = coordinator.selectTrack(sessionId, kind, id)
-            if (applied && BuildConfig.KANTV_DIAGNOSTICS && kind == PlaybackTrackKind.AUDIO) {
-                nativeDiagnostics.onAudioTrackSelected(sessionId)
-            }
-            return applied
-        }
-        override fun reportBadSource() = nativeDiagnostics.reportBadSource()
+        override fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean =
+            coordinator.selectTrack(sessionId, kind, id)
     }
 
     private fun changeHub(progress: String, onStatus: (String) -> Unit, action: suspend () -> Unit) {
@@ -1480,7 +1404,6 @@ class MainActivity : AppCompatActivity() {
             previousChannelIdForFallback = null
             activeChannelId = null
             activeChannel = null
-            stopNativeDiagnostics(com.kantv.app.diagnostics.DiagnosticEntryKind.STOP)
             coordinator.stop()
         } else if (active != null && endpointChanged) {
             // 保持正在播放的自建线路，同时移除已断开服务的后备候选。

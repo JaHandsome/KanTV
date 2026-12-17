@@ -30,11 +30,6 @@
             android:name=".update.LanUpdateInstallResultReceiver"
             android:exported="false" />
         <activity
-            android:name=".diagnostics.DiagnosticSettingsActivity"
-            android:exported="false"
-            android:screenOrientation="landscape"
-            tools:ignore="DiscouragedApi" />
-        <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:exported="true"

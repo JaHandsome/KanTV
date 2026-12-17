@@ -27,7 +27,7 @@ SIGNING = (
     "KANTV_RELEASE_KEY_ALIAS", "KANTV_RELEASE_KEY_PASSWORD",
 )
 EMPTY_DEFAULTS = (
-    "DEV_PLAYLIST_URL", "DIAGNOSTIC_DEFAULT_ENDPOINT", "DIAGNOSTIC_DEFAULT_TOKEN",
+    "DEV_PLAYLIST_URL",
     "UPDATE_DEFAULT_ENDPOINT", "UPDATE_DEFAULT_TOKEN", "HUB_DEFAULT_ENDPOINT", "HUB_DEFAULT_TOKEN",
 )
 
@@ -45,11 +45,11 @@ def public_environment(environment: dict[str, str], revision: str, epoch_ms: int
 
 
 def check_build_config(text: str) -> None:
+    if "KANTV_DIAGNOSTICS" in text or "DIAGNOSTIC_DEFAULT_" in text:
+        raise ValueError("Diagnostic fields must be absent from BuildConfig")
     for name in EMPTY_DEFAULTS:
         if not re.search(rf'\b{re.escape(name)}\s*=\s*""\s*;', text):
             raise ValueError("Nonempty or missing public default: " + name)
-    if not re.search(r"\bKANTV_DIAGNOSTICS\s*=\s*false\s*;", text):
-        raise ValueError("Release diagnostics must be disabled")
 
 
 def sha256(path: Path) -> str:

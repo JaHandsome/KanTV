@@ -3,15 +3,11 @@ package com.kantv.app.playback
 class PlaybackCoordinator(
     private val engineFactory: PlaybackEngineFactory,
     private val scheduler: RetryScheduler,
-    private val diagnostics: PlaybackDiagnostics,
     private val policy: RecoveryPolicy = RecoveryPolicy(),
     private val elapsedRealtimeMs: () -> Long,
     private val onStateChanged: (PlaybackUiState) -> Unit,
     private val onFirstFrame: (channelId: String) -> Unit,
     private val onTracksChanged: () -> Unit = {},
-    private val onDiagnosticFactsChanged: () -> Unit = {},
-    /** Native Media3 candidate facts for the existing diagnostics journal. */
-    private val onDiagnostic: (PlaybackDiagnosticFact) -> Unit = {},
     /**
      * 每次观测到画面推进（渲染出新的一帧）时回调。回流用它统计"画面推进事件数"与冻结段
      * （段长按"画面恢复推进"计，见 `PlaybackFeedbackCollector`）。
@@ -38,16 +34,14 @@ class PlaybackCoordinator(
     constructor(
         engine: PlaybackEngine,
         scheduler: RetryScheduler,
-        diagnostics: PlaybackDiagnostics,
         policy: RecoveryPolicy = RecoveryPolicy(),
         elapsedRealtimeMs: () -> Long,
         onStateChanged: (PlaybackUiState) -> Unit,
         onFirstFrame: (channelId: String) -> Unit,
         onTracksChanged: () -> Unit = {},
-        onDiagnosticFactsChanged: () -> Unit = {},
     ) : this(
-        PlaybackEngineFactory { engine }, scheduler, diagnostics, policy, elapsedRealtimeMs,
-        onStateChanged, onFirstFrame, onTracksChanged, onDiagnosticFactsChanged,
+        PlaybackEngineFactory { engine }, scheduler, policy, elapsedRealtimeMs,
+        onStateChanged, onFirstFrame, onTracksChanged,
     )
 
     private var nextSessionId = 1L
@@ -57,7 +51,6 @@ class PlaybackCoordinator(
     private var desiredPictureMode = PictureMode.FILL
     private var released = false
     private val healthPolicy = RebufferHealthPolicy()
-    private val greyScreen = GreyScreenEvidenceTracker(elapsedRealtimeMs = elapsedRealtimeMs)
     /** Increments on every candidate start, reopen, resume, and session teardown. */
     private var sourceGeneration = 0L
     private var sourceStartedAtMs = 0L
@@ -109,6 +102,9 @@ class PlaybackCoordinator(
         desiredPictureMode = mode
         engine?.setPictureMode(mode)
     }
+
+    var trackSnapshot: PlaybackTrackSnapshot? = null
+        private set
 
     private var activeSessionId = 0L
     private var activeChannelId: String? = null
@@ -192,8 +188,7 @@ class PlaybackCoordinator(
         return activateRoute(route)
     }
 
-    /** Read-only gate for native diagnostic producers; retained snapshots alone are not route identity. */
-    fun acceptsNativeDiagnostics(sessionId: Long): Boolean {
+    fun isActiveSession(sessionId: Long): Boolean {
         val active = activeRouteSession ?: return false
         return active.sessionId == sessionId &&
             activeSessionId == sessionId
@@ -233,24 +228,20 @@ class PlaybackCoordinator(
     fun switchToNextSource(): Boolean {
         if (paused) return false
         if (activeSourceIndex >= activeRequests.lastIndex) return false
-        switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
+        switchToNextSourceInternal()
         return true
     }
 
-    /**
-     * The candidate currently playing. Diagnostics-only: it exists so a report can name the line that
-     * was actually on screen, which no other surface can answer after an automatic switch.
-     */
     fun activeRequest(): PlaybackRequest? = activeRequests.getOrNull(activeSourceIndex)
 
-    private fun switchToNextSourceInternal(reason: PlaybackDiagnosticReason) {
+    private fun switchToNextSourceInternal() {
         activeSourceIndex++
         terminalFailure = false
         cooldownDueMs = null
         recoveryGeneration++
         sourceGeneration++
         scheduler.cancelAll()
-        startActiveSource(reason)
+        startActiveSource(notifySourceChange = true)
     }
 
     fun pause() {
@@ -263,10 +254,8 @@ class PlaybackCoordinator(
         stablePlaybackGeneration++
         sourceGeneration++
         healthPolicy.pause(pausedAtMs)
-        greyScreen.reset()
         scheduler.cancelAll()
         engine?.pause()
-        emitFact(PlaybackDiagnosticReason.USER_PAUSE)
     }
 
     fun resume() {
@@ -277,7 +266,6 @@ class PlaybackCoordinator(
         lastPictureProgressAtMs = elapsedRealtimeMs()
         if (!renderedFirstFrame) sourceStartedAtMs += lastPictureProgressAtMs - pausedAtMs
         healthPolicy.resume(lastPictureProgressAtMs, sourceGeneration)
-        greyScreen.reset()
         if (terminalFailure) return
         if (cooldownDueMs != null) {
             scheduleCooldown()
@@ -296,7 +284,6 @@ class PlaybackCoordinator(
                     scheduleFirstFrameFallback()
                 }
             }
-            emitFact(PlaybackDiagnosticReason.USER_RESUME)
         }
     }
 
@@ -332,24 +319,9 @@ class PlaybackCoordinator(
         recoveryGeneration++
         sourceGeneration++
         if (activeSessionId != 0L) {
-            // The candidate identity is captured before teardown, so the closing record still says
-            // which candidate the session ended on.
-            val endedSession = activeSessionId
-            val endedOrdinal = if (activeRequests.isEmpty()) 0 else activeSourceIndex + 1
-            val endedCount = activeRequests.size
-            val endedHash = activeRequests.getOrNull(activeSourceIndex)
-                ?.let(SourcePlaybackProfileStore::sourceHash)
             healthPolicy.endSource(elapsedRealtimeMs(), RebufferEndReason.SESSION_ENDED)
-            greyScreen.reset()
-            emitFact(
-                PlaybackDiagnosticReason.SESSION_ENDED,
-                sessionIdOverride = endedSession,
-                sourceOrdinalOverride = endedOrdinal,
-                sourceCountOverride = endedCount,
-                sourceHashOverride = endedHash,
-            )
-            diagnostics.endSource(endedSession)
         }
+        trackSnapshot = null
         activeRouteSession = null
         activeSessionId = 0L
         activeChannelId = null
@@ -375,10 +347,7 @@ class PlaybackCoordinator(
     }
 
     private fun onEngineEvent(event: PlaybackEvent) {
-        if (event.sessionId != activeSessionId) {
-            diagnostics.record(event.sessionId, null, DiagnosticType.STALE_EVENT_DROPPED)
-            return
-        }
+        if (event.sessionId != activeSessionId) return
         if (paused || pendingRecoveryOnResume || cooldownDueMs != null || terminalFailure) return
         // The health policy runs first and may leave for the next candidate. Everything below would
         // then be applied to the candidate that just replaced this one, so stop here instead.
@@ -419,18 +388,10 @@ class PlaybackCoordinator(
                 pendingRecoveryOnResume = false
                 bufferingGeneration++
                 scheduler.cancelAll()
-                diagnostics.record(event.sessionId, channelId, DiagnosticType.FIRST_FRAME)
                 onStateChanged(PlaybackUiState.Ready(channelId))
                 onFirstFrame(channelId)
                 scheduleFrameProgressFallback()
                 scheduleStablePlayback()
-                emitFact(
-                    PlaybackDiagnosticReason.FIRST_FRAME,
-                    // Wait since this candidate started; the policy already tracks that boundary.
-                    firstFrameLatencyMs = healthPolicy.health().let { health ->
-                        health.firstFrameAtMs?.minus(sourceStartedAtMs)?.coerceAtLeast(0L) ?: -1L
-                    },
-                )
             }
             is PlaybackEvent.VideoProgress -> {
                 // 先记录"画面推进"，再重新布防：布防抓到的计数必须**已经包含这一次推进**，
@@ -439,27 +400,31 @@ class PlaybackCoordinator(
                 pictureProgressCount++
                 onPictureProgress()
                 if (renderedFirstFrame) {
-                    diagnostics.recordVideoProgress(event.sessionId, event.presentationTimeUs)
                     scheduleFrameProgressFallback()
                 }
-                observeGreyScreen(event.presentationTimeUs)
             }
             is PlaybackEvent.Technical -> {
-                diagnostics.recordTechnical(event.sessionId, event.update)
-                onDiagnosticFactsChanged()
-                if (event.update is PlaybackTechnicalUpdate.TracksDetected) onTracksChanged()
-                if (!renderedFirstFrame) {
-                    val next = when (val update = event.update) {
-                        PlaybackTechnicalUpdate.PreparingPlayback -> OpeningStage.PREPARING
-                        is PlaybackTechnicalUpdate.VideoDecoderSelected -> OpeningStage.PREPARING
-                        is PlaybackTechnicalUpdate.TracksDetected -> if (update.tracks.isNotEmpty()) OpeningStage.PREPARING else openingStage
-                        is PlaybackTechnicalUpdate.KernelSelected -> if (update.reason in setOf(KernelSelectionReason.DEFAULT, KernelSelectionReason.LEARNED_PREFERENCE)) openingStage else OpeningStage.TRYING_ALTERNATIVE
-                        else -> openingStage
+                val next = when (val update = event.update) {
+                    is PlaybackTechnicalUpdate.StreamDeliverySelected,
+                    is PlaybackTechnicalUpdate.RuntimeGeneration,
+                    -> openingStage
+                    PlaybackTechnicalUpdate.PreparingPlayback -> OpeningStage.PREPARING
+                    is PlaybackTechnicalUpdate.TracksDetected -> {
+                        trackSnapshot = PlaybackTrackSnapshot(event.sessionId, activeChannelId ?: return, update.tracks)
+                        onTracksChanged()
+                        if (update.tracks.isNotEmpty()) OpeningStage.PREPARING else openingStage
                     }
-                    if (next != openingStage) {
-                        openingStage = next
-                        onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
+                    is PlaybackTechnicalUpdate.KernelSelected -> {
+                        trackSnapshot = null
+                        when (update.reason) {
+                            KernelSelectionReason.DEFAULT, KernelSelectionReason.LEARNED_PREFERENCE -> openingStage
+                            else -> OpeningStage.TRYING_ALTERNATIVE
+                        }
                     }
+                }
+                if (!renderedFirstFrame && next != openingStage) {
+                    openingStage = next
+                    onStateChanged(PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage))
                 }
             }
             is PlaybackEvent.Ended -> handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, END_OF_LIVE_STREAM)
@@ -469,15 +434,12 @@ class PlaybackCoordinator(
 
     private fun handleFailure(kind: PlaybackErrorKind, errorCode: Int) {
         if (paused) return
-        diagnostics.record(activeSessionId, activeChannelId, DiagnosticType.ERROR, errorCode)
-        onDiagnosticFactsChanged()
         renderedFirstFrame = false
         bufferingGeneration++
         frameProgressGeneration++
         stablePlaybackGeneration++
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
-        emitFact(diagnosticReasonForError(errorCode, kind), errorCode = errorCode, errorKind = kind)
         if (kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW &&
             (!awaitingLiveRecoveryFrame || !hasBackupSource) && reserveRecoveryAttempt()
         ) {
@@ -520,7 +482,7 @@ class PlaybackCoordinator(
         if (!hasBackupSource) return false
         activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
         recordAttemptFailure(failureKind)
-        switchToNextSourceInternal(PlaybackDiagnosticReason.AUTO_SWITCH)
+        switchToNextSourceInternal()
         return true
     }
 
@@ -528,11 +490,10 @@ class PlaybackCoordinator(
         awaitingLiveRecoveryFrame = false
         sourceStartedAtMs = elapsedRealtimeMs()
         healthPolicy.beginSource(activeSessionId, sourceGeneration, sourceStartedAtMs)
-        greyScreen.reset()
         unstableCandidateHandled = false
     }
 
-    private fun startActiveSource(reason: PlaybackDiagnosticReason = PlaybackDiagnosticReason.SOURCE_START) {
+    private fun startActiveSource(notifySourceChange: Boolean = false) {
         val request = activeRequests.getOrNull(activeSourceIndex) ?: return
         renderedFirstFrame = false
         pendingRecoveryOnResume = false
@@ -540,17 +501,10 @@ class PlaybackCoordinator(
         frameProgressGeneration++
         stablePlaybackGeneration++
         beginSourceHealth()
-        diagnostics.beginSource(
-            sessionId = activeSessionId,
-            channelId = request.channelId,
-            sourceIndex = activeSourceIndex + 1,
-            sourceCount = activeRequests.size,
-        )
-        diagnostics.record(activeSessionId, request.channelId, DiagnosticType.SELECTED)
+        trackSnapshot = null
         openingStage = if (activeSourceIndex > 0) OpeningStage.TRYING_ALTERNATIVE else OpeningStage.CONNECTING
         onStateChanged(PlaybackUiState.Loading(request.channelId, openingStage))
-        if (reason != PlaybackDiagnosticReason.SOURCE_START) onActiveSourceChanged(request)
-        emitFact(reason)
+        if (notifySourceChange) onActiveSourceChanged(request)
         val player = ensureEngine()
         player.setHasBackupSource(hasBackupSource)
         scheduleFirstFrameFallback()
@@ -564,21 +518,14 @@ class PlaybackCoordinator(
      */
     private fun observeHealth(event: PlaybackEvent) {
         val verdict = healthPolicy.onEvent(event, elapsedRealtimeMs())
-        greyScreen.onEvent(event, elapsedRealtimeMs())
         if (verdict.event != null) {
-            diagnostics.recordRebuffer(event.sessionId, verdict.event.durationMs)
             // The hub feedback path needs this same evidence: a self-recovering rebuffer raises no
             // recovery action and no freeze segment, so nothing else in the report can see it.
             onRebufferCounted(verdict.event.durationMs)
-            emitFact(
-                PlaybackDiagnosticReason.REBUFFER_INTERVAL,
-                rebufferEvent = verdict.event,
-                health = healthPolicy.health(),
-            )
         }
         if (verdict.unstable && !unstableCandidateHandled) {
             unstableCandidateHandled = true
-            onCandidateUnstable(verdict.unstableReason)
+            onCandidateUnstable()
         }
     }
 
@@ -591,13 +538,7 @@ class PlaybackCoordinator(
      * user was already watching. So the same candidate is given the bounded in-place recovery budget
      * first, and the next candidate is tried only once that budget is spent.
      */
-    private fun onCandidateUnstable(reason: RebufferHealthPolicy.UnstableReason?) {
-        val health = healthPolicy.health()
-        emitFact(
-            PlaybackDiagnosticReason.REBUFFER_UNSTABLE,
-            health = health,
-            unstableReason = reason,
-        )
+    private fun onCandidateUnstable() {
         healthPolicy.endSource(elapsedRealtimeMs(), RebufferEndReason.SOURCE_SWITCHED)
         renderedFirstFrame = false
         bufferingGeneration++
@@ -609,44 +550,6 @@ class PlaybackCoordinator(
         scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
     }
 
-    private fun emitFact(
-        reason: PlaybackDiagnosticReason,
-        errorCode: Int? = null,
-        errorKind: PlaybackErrorKind? = null,
-        rebufferEvent: RebufferHealthPolicy.RebufferEvent? = null,
-        health: RebufferHealthPolicy.SessionHealth? = null,
-        unstableReason: RebufferHealthPolicy.UnstableReason? = null,
-        firstFrameLatencyMs: Long? = null,
-        greyScreenReason: GreyScreenEvidence? = null,
-        sessionIdOverride: Long = activeSessionId,
-        sourceOrdinalOverride: Int = if (activeRequests.isEmpty()) 0 else activeSourceIndex + 1,
-        sourceCountOverride: Int = activeRequests.size,
-        sourceHashOverride: String? = activeRequests.getOrNull(activeSourceIndex)
-            ?.let(SourcePlaybackProfileStore::sourceHash),
-    ) {
-        onDiagnostic(
-            PlaybackDiagnosticFact(
-                sessionId = sessionIdOverride,
-                sourceGeneration = sourceGeneration,
-                reason = reason,
-                sourceOrdinal = sourceOrdinalOverride,
-                sourceCount = sourceCountOverride,
-                sourceHash = sourceHashOverride.orEmpty(),
-                errorCode = errorCode,
-                errorKind = errorKind,
-                rebufferDurationMs = rebufferEvent?.durationMs,
-                rebufferReason = rebufferEvent?.reason,
-                rebufferCountWindow = health?.countedRebufferInWindow,
-                rebufferTotalMsWindow = health?.countedRebufferMsInWindow,
-                unstableReason = unstableReason,
-                // 候选健康分刻意不再计算：字段保留（接收侧要求精确字段集），恒为 null 表示「从未测量」。
-                healthScore = null,
-                firstFrameLatencyMs = firstFrameLatencyMs,
-                greyScreenReason = greyScreenReason,
-            ),
-        )
-    }
-
     /**
      * Read-only recovery budget check, so a caller can decide *before* spending the attempt.
      * [reserveRecoveryAttempt] mutates on success, which would burn two attempts if used as a probe.
@@ -655,45 +558,6 @@ class PlaybackCoordinator(
         val now = elapsedRealtimeMs()
         val startedAt = recoveryStartedAtMs ?: now
         return automaticReopens < policy.maxAutomaticReopens && now - startedAt <= policy.maxActiveRecoveryMs
-    }
-
-    private fun diagnosticReasonForError(
-        errorCode: Int,
-        kind: PlaybackErrorKind,
-    ): PlaybackDiagnosticReason = when {
-        kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW -> PlaybackDiagnosticReason.BEHIND_LIVE_WINDOW
-        errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE -> PlaybackDiagnosticReason.FIRST_FRAME_TIMEOUT
-        errorCode == FRAME_PROGRESS_TIMEOUT_ERROR_CODE -> PlaybackDiagnosticReason.FRAME_PROGRESS_TIMEOUT
-        errorCode == STALL_ERROR_CODE -> PlaybackDiagnosticReason.BUFFERING_STALL
-        else -> PlaybackDiagnosticReason.PLAYER_ERROR
-    }
-
-    /**
-     * Evidence for "grey screen": the player is ready but the picture never arrives, or the picture
-     * arrived and then stopped, or audio advances with no picture at all. Only counters are kept.
-     */
-    private fun observeGreyScreen(presentationTimeUs: Long) {
-        val snapshot = diagnostics.currentSnapshot() ?: return
-        // The audio clock delta is the same signal the sampler uses: it advances while sound is
-        // audible even when no picture ever renders, which is what separates "sound only" from
-        // "silent and frozen".
-        val audioAdvanced = diagnostics.audioClockDelta(activeSessionId) > 0L
-        diagnostics.markAudioClock(activeSessionId)
-        val evidence = greyScreen.observe(
-            nowMs = elapsedRealtimeMs(),
-            renderedFirstFrame = renderedFirstFrame,
-            presentationTimeUs = presentationTimeUs,
-            audioPresentedFrames = if (audioAdvanced) 1L else -1L,
-            ready = snapshot.tracks.isNotEmpty(),
-        ) ?: return
-        emitFact(PlaybackDiagnosticReason.GREY_SCREEN, greyScreenReason = evidence)
-    }
-
-    /** Called from the periodic sampler so a frozen picture is reported without new frames. */
-    fun sampleGreyScreenEvidence() {
-        if (activeRouteSession == null || paused || pendingRecoveryOnResume) return
-        val snapshot = diagnostics.currentSnapshot() ?: return
-        observeGreyScreen(snapshot.lastVideoPtsUs)
     }
 
     private fun scheduleReopenOrFail(kind: PlaybackErrorKind) {
@@ -715,7 +579,6 @@ class PlaybackCoordinator(
         val delay = policy.retryDelaysMs.getOrElse(automaticReopens - 1) { policy.retryDelaysMs.lastOrNull() ?: 0L }
         onStateChanged(PlaybackUiState.Recovering(activeChannelId.orEmpty(), automaticReopens))
         pendingRecoveryOnResume = true
-        emitFact(PlaybackDiagnosticReason.AUTO_REOPEN)
         scheduler.schedule(delay) {
             if (!paused && activeSessionId == observedSession && sourceGeneration == generation && pendingRecoveryOnResume) {
                 reopenActiveSource()
@@ -736,7 +599,6 @@ class PlaybackCoordinator(
         val due = cooldownDueMs ?: return
         val session = activeSessionId
         val generation = recoveryGeneration
-        emitFact(PlaybackDiagnosticReason.COOLDOWN_RETRY)
         scheduler.schedule((due - elapsedRealtimeMs()).coerceAtLeast(0L)) {
             if (!paused && activeSessionId == session && generation == recoveryGeneration && cooldownDueMs != null) {
                 cooldownDueMs = null
@@ -744,7 +606,7 @@ class PlaybackCoordinator(
                 activeSourceIndex = 0
                 sourceGeneration++
                 clearRecoveryBudget()
-                startActiveSource(PlaybackDiagnosticReason.COOLDOWN_RETRY)
+                startActiveSource(notifySourceChange = true)
             }
         }
     }
@@ -753,7 +615,6 @@ class PlaybackCoordinator(
         if (!renderedFirstFrame || paused) return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
-        emitFact(PlaybackDiagnosticReason.BUFFERING_STALL)
         scheduler.schedule(STALL_BEFORE_SOURCE_SWITCH_MS) {
             if (!paused && activeSessionId == observedSession && bufferingGeneration == observedGeneration) {
                 handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, STALL_ERROR_CODE)
@@ -788,12 +649,10 @@ class PlaybackCoordinator(
             if (paused || !renderedFirstFrame || activeSessionId != observedSession) return@schedule
             // 画面在此期间确实推进过 → 不是冻结。
             if (pictureProgressCount > observedProgressCount) return@schedule
-            // 无论代次都留痕：这一条是"画面不动但播放器自称就绪"的唯一直接证据。
-            emitFact(PlaybackDiagnosticReason.FRAME_PROGRESS_TIMEOUT)
             // 只有在本次布防仍然有效时才触发动作，避免与恢复阶梯重复触发。
             if (frameProgressGeneration != observedGeneration) return@schedule
             // 安全阀：真实广播本就有静止画面（字幕版、静止图、黑场），
-            // 6 秒不动只留痕、不动手；持续到 PICTURE_FREEZE_ACTION_MS 才进恢复阶梯。
+            // 持续到 PICTURE_FREEZE_ACTION_MS 才进恢复阶梯。
             val frozenForMs = elapsedRealtimeMs() - lastPictureProgressAtMs
             if (frozenForMs < PICTURE_FREEZE_ACTION_MS) {
                 scheduler.schedule(PICTURE_FREEZE_ACTION_MS - frozenForMs) {
@@ -825,12 +684,10 @@ class PlaybackCoordinator(
                 val pictureAdvanced = pictureProgressCount > observedProgressCount
                 val pictureMovingNow = elapsedRealtimeMs() - lastPictureProgressAtMs < FRAME_PROGRESS_TIMEOUT_MS
                 if (!pictureAdvanced || !pictureMovingNow) {
-                    emitFact(PlaybackDiagnosticReason.FRAME_PROGRESS_TIMEOUT)
                     return@schedule
                 }
                 engine?.onPlaybackStable(observedSession)
                 activeRequest()?.let(onPlaybackStable)
-                emitFact(PlaybackDiagnosticReason.PLAYBACK_STABLE, health = healthPolicy.health())
                 cooldownAttempt = 0
                 clearRecoveryBudget()
             }
@@ -842,7 +699,6 @@ class PlaybackCoordinator(
         val startedAt = recoveryStartedAtMs ?: now.also { recoveryStartedAtMs = it }
         if (automaticReopens >= policy.maxAutomaticReopens || now - startedAt > policy.maxActiveRecoveryMs) return false
         automaticReopens++
-        diagnostics.record(activeSessionId, activeChannelId, DiagnosticType.RECOVERY_ATTEMPT, automaticReopens)
         return true
     }
 
@@ -868,57 +724,6 @@ class PlaybackCoordinator(
     }
 }
 enum class OpeningStage { CONNECTING, PREPARING, TRYING_ALTERNATIVE }
-
-/**
- * Why the coordinator acted. A closed enum: the diagnostics journal stores the name, never text
- * derived from a source, a page, or an error message.
- */
-enum class PlaybackDiagnosticReason {
-    SOURCE_START,
-    FIRST_FRAME,
-    REBUFFER_INTERVAL,
-    REBUFFER_UNSTABLE,
-    PLAYER_ERROR,
-    BEHIND_LIVE_WINDOW,
-    FIRST_FRAME_TIMEOUT,
-    FRAME_PROGRESS_TIMEOUT,
-    BUFFERING_STARTED,
-    BUFFERING_STALL,
-    AUTO_SWITCH,
-    AUTO_REOPEN,
-    COOLDOWN_RETRY,
-    USER_PAUSE,
-    USER_RESUME,
-    PLAYBACK_STABLE,
-    GREY_SCREEN,
-    SESSION_ENDED,
-}
-
-/**
- * One candidate-level fact for the existing diagnostics journal. Every field is a count, an ordinal,
- * a duration, a fixed enum, or a SHA-256 digest prefix; there is no field able to carry a URI, a
- * request header, a cookie, a token, or media content.
- */
-data class PlaybackDiagnosticFact(
-    val sessionId: Long,
-    /** Changes on every candidate start, reopen, resume, and teardown. */
-    val sourceGeneration: Long,
-    val reason: PlaybackDiagnosticReason,
-    val sourceOrdinal: Int,
-    val sourceCount: Int,
-    val sourceHash: String,
-    val errorCode: Int? = null,
-    /** Media3-level classification, so the journal can separate renderer from network faults. */
-    val errorKind: PlaybackErrorKind? = null,
-    val rebufferDurationMs: Long? = null,
-    val rebufferReason: RebufferHealthPolicy.RebufferReason? = null,
-    val rebufferCountWindow: Int? = null,
-    val rebufferTotalMsWindow: Long? = null,
-    val unstableReason: RebufferHealthPolicy.UnstableReason? = null,
-    val healthScore: Int? = null,
-    val firstFrameLatencyMs: Long? = null,
-    val greyScreenReason: GreyScreenEvidence? = null,
-)
 
 sealed interface PlaybackUiState {
     data object Idle : PlaybackUiState

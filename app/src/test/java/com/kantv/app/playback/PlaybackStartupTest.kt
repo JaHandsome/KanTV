@@ -14,7 +14,6 @@ class PlaybackStartupTest {
     private val engine = FakeEngine()
     private val scheduler = FakeScheduler()
     private val states = mutableListOf<PlaybackUiState>()
-    private val facts = mutableListOf<PlaybackDiagnosticFact>()
     private val failed = mutableListOf<PlaybackRequest>()
     private val store = LocalRouteHealthStore(FakeSharedPreferences()) { now }
     private val primary = PlaybackRequest(
@@ -25,11 +24,9 @@ class PlaybackStartupTest {
     private val coordinator = PlaybackCoordinator(
         engineFactory = { engine },
         scheduler = scheduler,
-        diagnostics = PlaybackDiagnostics { now },
         elapsedRealtimeMs = { now },
         onStateChanged = states::add,
         onFirstFrame = {},
-        onDiagnostic = facts::add,
         isNetworkAvailable = { online },
         onSourceAttemptFailed = { request, _ ->
             failed += request
@@ -55,7 +52,9 @@ class PlaybackStartupTest {
         assertEquals(routes, engine.playedRequests)
         assertEquals(listOf(primary), failed)
         assertEquals(routes.reversed(), store.order(routes))
-        assertEquals(1, facts.count { it.reason == PlaybackDiagnosticReason.FIRST_FRAME_TIMEOUT })
+        assertEquals(backup, coordinator.activeRequest())
+        assertEquals(0, engine.alternativeAttempts)
+        assertEquals(PlaybackUiState.Loading("news", OpeningStage.TRYING_ALTERNATIVE), states.last())
         assertFalse(engine.backupAvailable)
         val lastDeadline = scheduler.tasks.single()
         assertEquals(15_000L, lastDeadline.delayMs)

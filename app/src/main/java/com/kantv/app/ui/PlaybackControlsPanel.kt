@@ -13,11 +13,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import com.kantv.app.BuildConfig
 import com.kantv.app.catalog.ChannelEntity
-import com.kantv.app.playback.PlaybackDiagnosticSnapshot
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackTrackKind
+import com.kantv.app.playback.PlaybackTrackSnapshot
 import com.kantv.app.playback.trackChoiceLabel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +41,7 @@ internal sealed interface SwitchChoice {
 internal fun switchChoices(
     requests: List<PlaybackRequest>,
     activeUri: String?,
-    snapshot: PlaybackDiagnosticSnapshot?,
+    snapshot: PlaybackTrackSnapshot?,
 ): Map<SwitchTab, List<SwitchChoice>> = buildMap {
     if (requests.size >= 2) {
         val labels = ChannelSourceLabels.labelsForRequests(requests, activeUri)
@@ -99,8 +98,7 @@ internal class PlaybackControlsPanel(
         fun selectSource(channel: ChannelEntity, target: ManualSourceSelection)
         fun isFavorite(channelId: String): Boolean
         fun toggleFavorite(channel: ChannelEntity): Boolean
-        fun reportBadSource()
-        fun snapshot(): PlaybackDiagnosticSnapshot?
+        fun snapshot(): PlaybackTrackSnapshot?
         fun selectTrack(sessionId: Long, kind: PlaybackTrackKind, id: String?): Boolean
     }
 
@@ -113,7 +111,6 @@ internal class PlaybackControlsPanel(
     private var favorite: Button? = null
     private var tabs: LinearLayout? = null
     private var options: LinearLayout? = null
-    private var report: Button? = null
     private var buttons = emptyList<Button>()
     private var favoriteState = false
     private var routesLoaded = false
@@ -163,16 +160,6 @@ internal class PlaybackControlsPanel(
             isFocusable = false
             addView(rows)
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
-        if (BuildConfig.KANTV_DIAGNOSTICS) {
-            report = ui.pillRow(
-                label = "报错",
-                heightDp = 44,
-                radiusDp = 10,
-                paddingHDp = 14,
-                textSp = 16f,
-                idleColor = ui.item,
-            ) { host.reportBadSource() }.also { card.addView(it) }
-        }
         val bounded = object : FrameLayout(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val limit = (resources.displayMetrics.heightPixels * 0.62f).toInt()
@@ -182,7 +169,7 @@ internal class PlaybackControlsPanel(
         }
         bounded.addView(card, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(bounded, ui.floatingLayout(340, Gravity.BOTTOM or Gravity.END))
-        buttons = listOfNotNull(toggle, report)
+        buttons = listOf(toggle)
         toggle.requestFocus()
         refreshTrackChoices()
         loadRoutes()
@@ -289,14 +276,14 @@ internal class PlaybackControlsPanel(
                 }
             }.also { rows.addView(it) }
         }
-        buttons = listOf(toggle) + entries + listOfNotNull(report)
+        buttons = listOf(toggle) + entries
         // 首次打开且用户还没动过焦点：等待线路首次加载完后落到当前选中项（优先线路页），按右键再确认即可换线路。
         val landing = !userMoved && entries.isNotEmpty() && (forceLand || (routesLoaded && !landed))
         if (landing) landed = true
         when {
             focusOptions -> entries.firstOrNull()?.requestFocus()
             landing -> (entries.firstOrNull { it.text.toString().startsWith("✓") } ?: entries.first()).requestFocus()
-            focus === toggle || focus === report -> Unit
+            focus === toggle || focus == null -> Unit
             else -> (entries.getOrNull(oldIndex - 1) ?: toggle).requestFocus()
         }
     }
@@ -342,7 +329,6 @@ internal class PlaybackControlsPanel(
         favorite = null
         tabs = null
         options = null
-        report = null
         buttons = emptyList()
         favoriteState = false
         routesLoaded = false

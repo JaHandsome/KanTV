@@ -281,6 +281,10 @@ class PlaybackUxPolicyTest {
         ) as PlaybackUxPolicy.NativeStatusDisplay.Spinner
         assertFalse("must not expose 1/2 retry cap", recovering.line.detail.contains("/2"))
         assertTrue(recovering.line.detail.contains("第 1 次尝试"))
+        assertEquals(
+            PlaybackUxPolicy.NativeStatusDisplay.Spinner(PlaybackStatusCopy.Line("正在缓冲", "请稍候")),
+            PlaybackUxPolicy.nativeStatusDisplay(PlaybackUiState.Buffering("c1"), "CCTV-1", 3L, false),
+        )
 
         val recovered = PlaybackUxPolicy.nativeStatusDisplay(
             state = PlaybackUiState.Ready("c1"),
