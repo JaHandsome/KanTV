@@ -84,8 +84,8 @@ android {
         minSdk = 26
         targetSdk = 36
         ndk { abiFilters += targetAbi }
-        versionCode = 63
-        versionName = "0.2.50"
+        versionCode = 64
+        versionName = "0.2.51"
         buildConfigField("String", "DEV_PLAYLIST_URL", "\"\"")
         buildConfigField("String", "UPDATE_DEFAULT_ENDPOINT", buildConfigString(pairedUpdateEndpoint))
         buildConfigField("String", "UPDATE_DEFAULT_TOKEN", buildConfigString(pairedUpdateToken))
