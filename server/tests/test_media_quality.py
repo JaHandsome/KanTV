@@ -313,8 +313,6 @@ class TestChannelHeight(ServerCase):
                 self.assertEqual((result['width'], result['height']), (width, height))
                 self.assertEqual(result.get('verdict_reason', ''), '' if accepted else 'below_min_resolution')
                 expected = 'ok' if accepted else 'abnormal'
-                # Independently classify raw facts without a cached probe verdict.
-                result.pop('verdict_reason', None)
                 self.assertEqual(classify_verdict(result, {}, quality)[0], expected)
                 sid = insert_source(self.db, url, key)
                 row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
@@ -323,6 +321,48 @@ class TestChannelHeight(ServerCase):
                 self.assertEqual(saved['quality_tier'], 'qualified' if accepted else 'rejected')
                 self.assertEqual(saved['status'], 'active' if accepted else 'candidate')
         self.assertEqual(self.quality('CCTV1')['min_deliverable_height'], 1080)
+
+    def test_global_probe_can_be_reclassified_and_recorded_at_channel_floor(self):
+        key = '岭南戏曲'
+        for width, height in ((960, 540), (720, 576)):
+            with self.subTest(height=height):
+                url = ROOT + str(height) + '/uhd'
+                result = probe(FakeNet(width=width, height=height), url)
+                self.assertEqual(result['verdict_reason'], 'below_min_resolution')
+                self.assertEqual(classify_verdict(result, {}, self.quality(key))[:3], ('ok', 'direct', ''))
+                self.assertEqual(classify_verdict(result, {})[2], 'below_min_resolution')
+                sid = insert_source(self.db, url, key)
+                row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                self.assertEqual(self.verifier.record(row, result, 1), 'ok')
+                saved = self.db.query_one('SELECT status, quality_tier, verdict_reason FROM sources WHERE id=?',
+                                          (sid,))
+                self.assertEqual(saved, dict(status='active', quality_tier='qualified', verdict_reason=None))
+
+    def test_reclassification_keeps_upstream_failures_and_rechecks_measured_facts(self):
+        quality = self.quality('岭南戏曲')
+        media = dict(HD_MEDIA, alive=True, av='video', width=960, height=540, container='hls')
+        for reason in ('below_min_resolution', 'low_bitrate', 'slow', 'no_audio', 'audio_only',
+                       'unverified_resolution', 'unsupported_codec'):
+            result = dict(media, verdict_reason=reason)
+            self.assertEqual(classify_verdict(result, {}, quality)[:3], ('ok', 'direct', ''), reason)
+            self.assertEqual(classify_verdict(dict(result, bitrate_kbps=100), {}, quality)[2], 'low_bitrate')
+        for reason in ('static_loop', 'init_undetermined', 'aes_undecryptable', 'encrypted_unverified',
+                       'key_unreachable', 'kid_mismatch', 'incomplete_samples'):
+            result = dict(media, verdict_reason=reason)
+            self.assertEqual(classify_verdict(result, {}, quality)[:3], ('abnormal', None, reason))
+
+        net = FakeNet(width=960, height=540)
+        net.data['uhd'] = b'#EXTM3U\n#EXTINF:1,\na\n'
+        self.assertEqual(classify_verdict(probe(net, ROOT+'uhd'), {}, quality)[2], 'incomplete_samples')
+
+    def test_audit_prefers_runtime_channel_floors_and_falls_back_for_empty_config(self):
+        net = FakeNet(width=720, height=576)
+        net.cfg = self.cfg
+        rows = [('岭南戏曲', 'hls-ts', ROOT+'uhd')]
+        self.cfg.channels['channel_min_height']['岭南戏曲'] = 720
+        self.assertEqual(audit.audit(rows, net)['qualified'], 0)
+        self.cfg.channels = {}
+        self.assertEqual(audit.audit(rows, net)['qualified'], 1)
 
     def test_channel_floor_preserves_other_quality_gates_and_flv_minimum(self):
         quality = self.quality('岭南戏曲')
@@ -401,6 +441,8 @@ class TestChannelHeight(ServerCase):
             ('广州综合', 'hls', 1280, 720, 1, True), ('广州综合', 'hls', 1280, 576, 1, False),
             ('岭南戏曲', 'flv', 720, 576, 1, False), ('广州新闻', 'flv', 1920, 720, 1, False),
             ('CCTV1', 'hls', 1280, 720, 1, False), ('CCTV1', 'hls', 720, 576, 1, False),
+            ('CCTV1', 'flv', 1280, 720, 1, False), ('CCTV1', 'flv', 1920, 720, 1, False),
+            ('CCTV1', 'flv', 1920, 1080, 1, True),
             ('CCTV1', 'hls', 1920, 1072, 1, True),
         ]
         expected = set()

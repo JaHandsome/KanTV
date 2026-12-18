@@ -37,6 +37,10 @@ COOLDOWN_DAYS = 30
 MEDIA_PROBE_SECONDS = 45
 MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS = 2.0
 RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
+_DERIVED_QUALITY_REASONS = frozenset({
+    'below_min_resolution', 'low_bitrate', 'slow', 'no_audio', 'audio_only',
+    'unverified_resolution', 'unsupported_codec',
+})
 # Only these floors accept width-based labels. SD and 720p labels do not prove height.
 RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
 # 在役源连续三次暂时性失败才降级，每次确认都受按源冷却保护。
@@ -822,7 +826,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
         if not out.get('has_video'):
             out.update(av='未判定', verdict_reason='encrypted_unverified')
         elif reason := _quality_reason(out, quality):
-            out['verdict_reason'] = reason
+            out.setdefault('verdict_reason', reason)
     else:
         _mark_quality(out, quality)
     return out
@@ -1261,7 +1265,10 @@ def _quality_reason(result, quality):
         q['min_deliverable_height'] = max(1080, q['min_deliverable_height'])
         q['min_video_bitrate_kbps'] = max(FLV_MIN_BITRATE_KBPS, q['min_video_bitrate_kbps'])
     reason = result.get('verdict_reason')
-    if reason in ('static_loop', 'init_undetermined', 'aes_undecryptable', 'encrypted_unverified'):
+    # The probe may have applied a different floor. Only measured facts survive a policy change.
+    if reason in _DERIVED_QUALITY_REASONS:
+        reason = None
+    elif reason and reason != 'incomplete_samples':
         return reason
     if not result.get('has_video', (result.get('av') or '').startswith('video')):
         return 'audio_only'
@@ -1269,8 +1276,6 @@ def _quality_reason(result, quality):
         result.get('audio_incomplete') or result.get('has_audio') is None)
     if q['require_audio'] and not result.get('has_audio') and not audio_unknown:
         return 'no_audio'
-    if reason and reason != 'incomplete_samples':
-        return reason
     if container == 'flv':
         if not supported_codecs(result):
             return 'unsupported_codec'
@@ -1318,21 +1323,23 @@ def _retry_resolution_sql(settings, channels):
     cases = []
     for key in channels.get('channel_min_height', {}):
         params.append(key)
-        cases.append(f"""WHEN ? THEN {condition(key)}
-                         AND (COALESCE(container, '') != 'flv'
-                              OR (width > 0 AND height >= ? AND has_audio = 1))""")
-        params.append(bitstream.FULL_HD_MIN_HEIGHT)
-    default = condition(None)
-    if not cases:
-        return default, params
-    return f"CASE channel_key {' '.join(cases)} ELSE {default} END", params
+        cases.append(f'WHEN ? THEN {condition(key)}')
+    resolution = condition(None)
+    if cases:
+        resolution = f"CASE channel_key {' '.join(cases)} ELSE {resolution} END"
+    params.append(bitstream.FULL_HD_MIN_HEIGHT)
+    return (f"({resolution}) AND (COALESCE(container, '') != 'flv' "
+            "OR (width > 0 AND height >= ? AND has_audio = 1))"), params
 
 
 def _mark_quality(result, quality):
     result['quality_label'] = quality_label_for(result.get('width'), result.get('height'))
     reason = _quality_reason(result, quality)
     if reason:
-        result.update(verdict='abnormal', verdict_reason=reason)
+        result['verdict'] = 'abnormal'
+        # Video can be regraded at a lower floor, but incomplete samples still block it.
+        if result.get('verdict_reason') != 'incomplete_samples' or reason == 'audio_only':
+            result['verdict_reason'] = reason
 
 
 def media_score(result, host):
@@ -1406,7 +1413,7 @@ def classify_verdict(result, client_caps, quality=None):
             if allowed and (failure := _quality_reason(result, quality)):
                 verdict, reason = 'abnormal', failure
             elif allowed:
-                verdict = 'ok'
+                verdict, reason = 'ok', ''
                 profile = delivery_profile(enc, drm)
             else:
                 verdict, profile = 'need_client_cap', 'unsupported-drm'

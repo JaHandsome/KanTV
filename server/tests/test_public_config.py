@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
 
 from app.config import Config, DEFAULT_CHANNELS, DEFAULT_SETTINGS, _merge_domain, effective_quality_for_channel
+from app.parser import ChannelParser
 from tools.init_config import initialize
 
 
@@ -45,6 +47,26 @@ class PublicConfigTests(unittest.TestCase):
         self.assertEqual(floors, {'岭南戏曲': 540, '广州综合': 720, '广州新闻': 720})
         self.assertLessEqual(floors.keys(), expected.keys())
         self.assertTrue(all(type(h) is int and h >= 240 for h in floors.values()))
+
+    def test_aliases_cannot_claim_other_targets_or_unrelated_local_services(self):
+        cfg = json.loads((SERVER / 'config/channels.json').read_text(encoding='utf-8'))
+        unrelated = ('经济科教', '北海经济科教', '温州经济科教', '河北经济科教频道',
+                     '石家庄经济科教', '绍兴经济科教频道', '广州台', '广州台竞赛',
+                     '广州台影视', '广州台法治', '广州台南国都市')
+        # Isolate each alias so an exact canonical match or a longer alias cannot mask a collision.
+        for alias, target in cfg['aliases'].items():
+            isolated = dict(cfg, channels=[target], aliases={alias: target}, weishi=[])
+            parser = ChannelParser(SimpleNamespace(channels=isolated))
+            forbidden = set(cfg['channels']).difference([target])
+            forbidden.update(unrelated)
+            if target == '广州综合':
+                forbidden.add('广州台新闻')
+            if cfg['channel_groups'][target] == '广东':
+                forbidden.update(name for name, key in cfg['aliases'].items() if key != target)
+            for name in sorted(forbidden):
+                self.assertEqual(parser.normalize_channel(name), '',
+                                 f'别名 {alias!r} 会把 {name!r} 误归到 {target!r}。'
+                                 '别名在所有分组做子串匹配，禁止缺少地域或频道限定的宽泛别名。')
 
     def test_channel_height_only_lowers_the_global_minimum(self):
         cfg = _merge_domain(DEFAULT_CHANNELS, {'channel_min_height': {'A': 240, 'B': 720}})

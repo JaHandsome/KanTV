@@ -95,9 +95,9 @@ class TestNormalizeChannel(unittest.TestCase):
             '广东体育': ('广东体育频道',),
             '岭南戏曲': ('岭南戏曲', '广东岭南戏曲', '岭南戏曲频道', '岭南戏曲台', '广东岭南戏曲频道'),
             '广东影视': ('广东影视频道', '广东影视台', '南方影视', '广东南方影视'),
-            '广东经济科教': ('经济科教', '广东经济科教频道', '广东经济', '南方经视', '广东经视'),
+            '广东经济科教': ('广东经济科教', '广东经济科教频道', '广东经济', '南方经视', '广东经视'),
             '广东少儿': ('广东少儿频道', '广东少儿台', '南方少儿'),
-            '广州综合': ('广州综合频道', '广州综合台', '广州台'),
+            '广州综合': ('广州综合', '广州综合频道', '广州综合台'),
             '广州新闻': ('广州新闻频道', '广州新闻台'),
             '深圳卫视': ('深圳卫视', '深圳卫视超清'),
             '香港卫视': ('香港卫视',),
@@ -108,6 +108,14 @@ class TestNormalizeChannel(unittest.TestCase):
                     self.assertEqual(self.p.normalize_channel(name), expected)
         translated = 'ＣＣＴＶ５'.translate(str.maketrans('ＣＣＴＶ', 'CCTV'))
         self.assertEqual(self.p.normalize_channel(translated), 'CCTV5')
+
+    def test_guangdong_aliases_do_not_claim_other_regions_or_sibling_services(self):
+        for name in ('经济科教', '北海经济科教', '温州经济科教', '河北经济科教频道',
+                     '石家庄经济科教', '绍兴经济科教频道', '广州台', '广州台竞赛',
+                     '广州台影视', '广州台法治', '广州台南国都市'):
+            with self.subTest(name=name):
+                self.assertEqual(self.p.normalize_channel(name), '')
+        self.assertNotEqual(self.p.normalize_channel('广州台新闻'), '广州综合')
 
     def test_noise_removed_channels_and_ambiguous_names_are_not_claimed(self):
         for name in (

@@ -63,7 +63,7 @@ class ChannelDirectoryTest {
         assertEquals("广东", ChannelDirectory.category("广东体育", "广东荔枝网"))
         assertEquals("未分类", ChannelDirectory.category("CGTN 法语频道", "央视频"))
         assertEquals("广东", ChannelDirectory.category("广东珠江", "导入"))
-        for (name in listOf("岭南戏曲", "嶺南戲曲", "广州综合", "广州新闻")) {
+        for (name in listOf("岭南戏曲", "嶺南戲曲", "广州综合", "广州新闻", "南方影视", "南方经视", "南方少儿")) {
             for (group in listOf(null, "广东荔枝网", "央视频·卫视", "导入")) {
                 assertEquals(name, "广东", ChannelDirectory.category(name, group))
             }
@@ -124,6 +124,8 @@ class ChannelDirectoryTest {
         assertEquals("卫视", ChannelDirectory.category("湖南卫视HD", "导入"))
         assertEquals("卫视", ChannelDirectory.category("重庆卫视", "导入"))
         assertEquals("广东", ChannelDirectory.category("广东体育高清", "导入"))
+        assertEquals("广东", ChannelDirectory.category("南方經視 HD", null))
+        assertEquals("未分类", ChannelDirectory.category("南方购物", null))
         // 服务端精确分组标题可承接未来新增频道，而不受第三方 provider 组名误导。
         assertEquals("港澳台", ChannelDirectory.category("未来新港台频道", "🌊港澳台"))
         assertEquals("卫视", ChannelDirectory.category("未来新财经频道", "📶省级卫视"))

@@ -107,7 +107,7 @@ object ChannelIdentity {
             "tvb财经", "tvb财经频道", "tvb財經", "tvb財經頻道", "tvbwebf" -> "tvb-finance"
             "翡翠台", "tvb翡翠台", "tvbjade", "jade" -> "tvb-jade"
             "广东珠江", "广东新闻", "广东民生", "广东体育", "大湾区卫视", "广东影视", "广东少儿",
-            "嘉佳卡通", "岭南戏曲", "广东移动", "广东台经典剧" -> "gdtv-$value"
+            "广东经济科教", "广州综合", "广州新闻", "嘉佳卡通", "岭南戏曲", "广东移动", "广东台经典剧" -> "gdtv-$value"
             else -> satelliteKey(value)
         }
     }

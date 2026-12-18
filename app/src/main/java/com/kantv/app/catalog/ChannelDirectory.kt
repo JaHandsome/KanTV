@@ -10,6 +10,7 @@ object ChannelDirectory {
         "☘️广东频道" to "广东",
         "🌊港澳台" to "港澳台",
     )
+    private val guangdongPrefixes = listOf("广东", "广州", "岭南戏曲", "南方影视", "南方经视", "南方少儿")
     private val hongKongMacauTaiwanKeywords = listOf(
         "TVB", "无线新闻", "无线财经", "翡翠", "明珠台", "凤凰",
         "HOY", "港台电视", "RTHK", "星河", "东森", "纬来",
@@ -23,8 +24,7 @@ object ChannelDirectory {
             normalized.startsWith("CCTV") || normalized.startsWith("央视") || normalized.startsWith("中央") -> "央视"
             hongKongMacauTaiwanKeywords.any { normalized.contains(it) } -> "港澳台"
             ChannelIdentity.knownKey(null, normalized) == "finance-yicai" || normalized.contains("卫视") -> "卫视"
-            normalized.startsWith("广东") || normalized.startsWith("广州") ||
-                normalized.startsWith("岭南戏曲") -> "广东"
+            guangdongPrefixes.any { normalized.startsWith(it) } -> "广东"
             else -> serverGroupTitles[originalGroup?.trim()] ?: "未分类"
         }
     }

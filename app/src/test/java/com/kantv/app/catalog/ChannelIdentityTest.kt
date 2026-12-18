@@ -26,6 +26,15 @@ class ChannelIdentityTest {
         )
     }
 
+    @Test fun guangdongServicesKeepDistinctIdentitiesAcrossProviders() {
+        for (name in listOf("岭南戏曲", "广东影视", "广东经济科教", "广东少儿", "广州综合", "广州新闻")) {
+            assertEquals("gdtv-$name", ChannelIdentity.knownKey(null, name))
+            assertEquals("gdtv-$name", ChannelIdentity.storageKey("shared", "$name HD"))
+        }
+        assertNull(ChannelIdentity.knownKey(null, "经济科教"))
+        assertNull(ChannelIdentity.knownKey(null, "广州台"))
+    }
+
     @Test fun distinctFinanceAndTvbServicesNeverMerge() {
         assertNotEquals(ChannelIdentity.knownKey(null, "第一财经"), ChannelIdentity.knownKey(null, "东方财经"))
         assertNotEquals(ChannelIdentity.knownKey(null, "TVB 新闻台"), ChannelIdentity.knownKey(null, "TVB 财经频道"))

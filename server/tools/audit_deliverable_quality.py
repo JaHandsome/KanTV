@@ -95,9 +95,12 @@ def _frames(data, interval):
 
 
 def audit(rows, net, ffmpeg=False):
-    config = _merge_domain(DEFAULT_CHANNELS, json.loads((ROOT / 'config/channels.json').read_text()))
+    cfg = getattr(net, 'cfg', None)
+    config = getattr(cfg, 'channels', None)
+    if not config:
+        config = _merge_domain(DEFAULT_CHANNELS, json.loads((ROOT / 'config/channels.json').read_text()))
     names = set(config['channels'])
-    settings = getattr(getattr(net, 'cfg', None), 'settings', DEFAULT_SETTINGS)
+    settings = getattr(cfg, 'settings', DEFAULT_SETTINGS)
     channels = {}
     for key, route, url in rows:
         if route not in MEDIA3_DELIVERABLE_ROUTES:
