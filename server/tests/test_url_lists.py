@@ -1076,6 +1076,37 @@ class TestIngestDedup(ConfigCase):
         n, d, b = self.disc.ingest(entries, 'qa')
         self.assertEqual((n, d, b), (0, 0, 0))
 
+    def test_parse_playlist_handles_txt_with_extm3u_banner(self):
+        """带 #EXTM3U 装饰头的 TVBox TXT 清单应回退 TXT 解析，不因伪头丢失全部条目。"""
+        from app.discovery import parse_playlist
+        hybrid = (
+            '#EXTM3U\n'
+            '#EXTINF:-1 tvg-name="地方台直播",地方台直播\n'
+            '广东频道,#genre#\n'
+            '岭南戏曲,http://live.example.invalid/lnxq.m3u8\n'
+            '广东影视,http://live.example.invalid/gdys.m3u8\n'
+        )
+        entries = parse_playlist(self.disc.parser, hybrid, 'tvbox/live/local.txt')
+        self.assertEqual([(e.name, e.group, e.url) for e in entries], [
+            ('岭南戏曲', '广东频道', 'http://live.example.invalid/lnxq.m3u8'),
+            ('广东影视', '广东频道', 'http://live.example.invalid/gdys.m3u8'),
+        ])
+
+        # 纯 M3U 含逗号 URL 仍走 M3U，不被 TXT 误切
+        m3u_comma = '#EXTM3U\n#EXTINF:-1,CCTV1\nhttp://live.example.invalid/a,b/index.m3u8\n'
+        entries_m3u = parse_playlist(self.disc.parser, m3u_comma, 'list.m3u')
+        self.assertEqual([(e.name, e.url) for e in entries_m3u], [
+            ('CCTV1', 'http://live.example.invalid/a,b/index.m3u8'),
+        ])
+
+        # UrlListProvider auto 模式同等兼容带 #EXTM3U 装饰头的 TXT 清单
+        provider = UrlListProvider(self.cfg, _NoNet(), self.disc.parser)
+        recs = provider._entries({'id': 'hybrid', 'url': 'https://example.invalid/local.txt', 'format': 'auto'}, hybrid)
+        self.assertEqual([(r['name'], r['url']) for r in recs], [
+            ('岭南戏曲', 'http://live.example.invalid/lnxq.m3u8'),
+            ('广东影视', 'http://live.example.invalid/gdys.m3u8'),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -94,11 +94,20 @@ _MINER_HOME_PATTERN = re.compile(
     r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?=[\s)\]`"\'<>?,;!]|$)')
 
 
+def _valid_url_count(entries):
+    return sum('://' in (e.url or '') and not (e.url or '').lstrip().startswith('://') for e in entries)
+
+
 def parse_playlist(parser, text, path):
     """按内容/扩展名选择解析器（RepoProvider 与 RepoMinerProvider 共用）。"""
     text = text.removeprefix('\ufeff')
     if text.lstrip().startswith('#EXTM3U') or (path or '').lower().endswith(('.m3u', '.m3u8')):
-        return parser.parse_m3u(text)
+        m3u = parser.parse_m3u(text)
+        txt = parser.parse_txt(text)
+        # 兼容带 #EXTM3U 装饰头的 TVBox TXT 混合清单（如首行 #EXTM3U + 后续 频道名,http://...）
+        if _valid_url_count(txt) > _valid_url_count(m3u):
+            return txt
+        return m3u
     return parser.parse_txt(text)
 
 
@@ -502,15 +511,18 @@ class UrlListProvider(object):
             props = ChannelParser.parse_kodiprop(text)
         else:
             parsed = ChannelParser.parse_m3u(text)
-            is_m3u = (
+            txt_parsed = self.parser.parse_txt(text)
+            if _valid_url_count(txt_parsed) > _valid_url_count(parsed):
+                parsed = txt_parsed
+                props = {}
+            elif (
                 bool(parsed)
                 or text.lstrip().startswith('#EXTM3U')
                 or urlsplit(item.get('url') or '').path.lower().endswith(('.m3u', '.m3u8'))
-            )
-            if is_m3u:
+            ):
                 props = ChannelParser.parse_kodiprop(text)
             else:
-                parsed = self.parser.parse_txt(text)
+                parsed = txt_parsed
                 props = {}
         out = []
         for e in parsed:
