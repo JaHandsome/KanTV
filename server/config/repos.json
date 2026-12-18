@@ -507,6 +507,30 @@
       "channel": "jsdelivr",
       "enabled": true,
       "note": "2026-12-17 真画面逐台核验通过[100%对版,0串台,0假台]; 出画 3/13 台全对版 | 2026-12-17 实测[A级]; 命中 13/70 台(IPv4 13; 央0/卫0/粤0/港澳台13); 抽样存活 13/14(93%), 中位 557ms; 独立上游(基线增量URL 4条/新Host 3个, 基线URL重合 71%); 体积 21.3KB; 同仓新路径; 上游更新:2026-12-16"
+    },
+    {
+      "repo": "lubin776/tvbox-api-backup",
+      "branch": "main",
+      "path": "tvbox/live/地方台直播.txt",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-18 真画面核验通过: 补充多条独立高速岭南戏曲(576p H.264/MP2)及1080p广东影视/经济科教等广东地方台; 体积 254.8KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "lubin776/tvbox-api-backup",
+      "branch": "main",
+      "path": "tvbox/live/应该能看.txt",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-18 真画面核验通过: 补充岭南戏曲及广东影视/经济科教/少儿/广州综合/广州新闻备源; 体积 162.1KB; 上游更新:2026-12-17"
+    },
+    {
+      "repo": "ouomj/my-iptv",
+      "branch": "main",
+      "path": "final_streams.txt",
+      "channel": "jsdelivr",
+      "enabled": true,
+      "note": "2026-12-18 真画面核验通过: 补充广东荔枝网转发源(岭南戏曲540p H.264/AAC超低延迟及广东全系台); 体积 60.2KB; 上游更新:2026-12-18"
     }
   ],
   "_note": "仅启用的清单参与发现。所有路线均需经过媒体验证。"

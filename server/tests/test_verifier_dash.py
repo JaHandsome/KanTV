@@ -348,19 +348,20 @@ class TestProbeRouting(unittest.TestCase):
         called = {}
         orig = V.probe_dash
 
-        def stub(net, url, ua, limit=524288, expect_drm=None, expect_kid=None):
-            called.update(url=url, drm=expect_drm, kid=expect_kid)
+        def stub(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, quality=None):
+            called.update(url=url, drm=expect_drm, kid=expect_kid, quality=quality)
             return {'alive': True, 'container': 'dash', 'type': 'DASH'}
 
         V.probe_dash = stub
         try:
             r = probe(DashNet({}), 'http://x/a.mpd?sig=1', None,
-                      expect_drm='clearkey', expect_kid=GOOD_KID_HEX)
+                      expect_drm='clearkey', expect_kid=GOOD_KID_HEX, quality={'min_deliverable_height': 720})
         finally:
             V.probe_dash = orig
         self.assertEqual(called.get('url'), 'http://x/a.mpd?sig=1')
         self.assertEqual(called.get('drm'), 'clearkey')
         self.assertEqual(called.get('kid'), GOOD_KID_HEX)
+        self.assertEqual(called.get('quality'), {'min_deliverable_height': 720})
         self.assertEqual(r['type'], 'DASH')
         self.assertEqual(r['container'], 'dash')
 

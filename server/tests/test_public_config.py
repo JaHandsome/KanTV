@@ -8,7 +8,7 @@ import unittest
 SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
 
-from app.config import Config, DEFAULT_SETTINGS
+from app.config import Config, DEFAULT_CHANNELS, DEFAULT_SETTINGS, _merge_domain, effective_quality_for_channel
 from tools.init_config import initialize
 
 
@@ -22,7 +22,8 @@ class PublicConfigTests(unittest.TestCase):
             '卫视': ['湖南卫视', '东方卫视', '浙江卫视', '江苏卫视', '广东卫视', '深圳卫视',
                    '大湾区卫视', '第一财经', '北京卫视', '天津卫视', '山东卫视', '安徽卫视',
                    '东南卫视', '湖北卫视', '河南卫视', '四川卫视'],
-            '广东': ['广东珠江', '广东体育', '广东民生', '广东新闻'],
+            '广东': ['广东珠江', '岭南戏曲', '广东体育', '广东民生', '广东新闻', '广东影视',
+                   '广东经济科教', '广东少儿', '广州综合', '广州新闻'],
             '港澳台': ['TVB翡翠台', 'TVB明珠台', 'TVB Plus', 'HOY TV', 'HOY资讯台', '港台电视31',
                     '港台电视32', '星河频道', '凤凰中文台', '凤凰资讯台', '凤凰香港台', 'TVBS',
                     '东森超视', '纬来体育', '香港卫视', '纬来育乐', 'Viutv', '三立台湾', '无线新闻',
@@ -30,7 +31,7 @@ class PublicConfigTests(unittest.TestCase):
                     '中天新闻', '天映频道', '公视', '民视', '台视'],
         }
         expected = {name: group for group, names in groups.items() for name in names}
-        self.assertEqual(len(expected), 70)
+        self.assertEqual(len(expected), 76)
         self.assertEqual(cfg['channels'], list(expected))
         self.assertEqual(cfg['order'], list(expected))
         self.assertEqual(cfg['channel_groups'], expected)
@@ -40,6 +41,28 @@ class PublicConfigTests(unittest.TestCase):
         self.assertEqual(cfg['weishi'], [name for name in groups['卫视'] if name != '第一财经'])
         self.assertFalse(set(cfg['aliases'].values()) - expected.keys())
         self.assertFalse(cfg['epg_names'].keys() - expected.keys())
+        floors = cfg['channel_min_height']
+        self.assertEqual(floors, {'岭南戏曲': 540, '广州综合': 720, '广州新闻': 720})
+        self.assertLessEqual(floors.keys(), expected.keys())
+        self.assertTrue(all(type(h) is int and h >= 240 for h in floors.values()))
+
+    def test_channel_height_only_lowers_the_global_minimum(self):
+        cfg = _merge_domain(DEFAULT_CHANNELS, {'channel_min_height': {'A': 240, 'B': 720}})
+        settings = {'quality': {'min_deliverable_height': 576, 'min_video_bitrate_kbps': 800}}
+        for key, height in [('A', 240), ('B', 576), ('C', 576)]:
+            quality = effective_quality_for_channel(settings, cfg, key)
+            self.assertEqual(quality, dict(DEFAULT_SETTINGS['quality'], min_deliverable_height=height,
+                                           min_video_bitrate_kbps=800))
+        self.assertEqual(settings['quality']['min_deliverable_height'], 576)
+
+    def test_invalid_channel_height_is_rejected_without_echo(self):
+        invalid = [None, [], 'sensitive', False, {1: 540}, {'': 540}, {' ': 540}]
+        invalid.extend({'sensitive': value} for value in (True, False, 239, -1, 540.0, '540', None))
+        for value in invalid:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'channel_min_height') as caught:
+                    _merge_domain(DEFAULT_CHANNELS, {'channel_min_height': value})
+                self.assertNotIn('sensitive', str(caught.exception))
 
     def test_documented_playlist_formats_match_client(self):
         for path in ('README.md', 'docs/CONFIGURATION.md', 'server/deploy/README.md'):
@@ -84,6 +107,8 @@ class PublicConfigTests(unittest.TestCase):
             self.assertEqual([], cfg.repos['repos'])
             self.assertEqual([], cfg.url_lists['lists'])
             self.assertEqual([], cfg.channels['channels'])
+            self.assertEqual({}, cfg.channels['channel_min_height'])
+            self.assertEqual({}, json.loads((Path(root) / 'config/channels.json').read_text())['channel_min_height'])
             self.assertEqual([], cfg.settings['network']['private_source_origins'])
             self.assertEqual('http://0.0.0.0:8420', cfg.http_base())
             self.assertFalse(hasattr(cfg, 'snippet_url'))

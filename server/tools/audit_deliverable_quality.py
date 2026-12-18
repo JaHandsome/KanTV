@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.config import DEFAULT_SETTINGS
+from app.config import DEFAULT_CHANNELS, DEFAULT_SETTINGS, _merge_domain, effective_quality_for_channel
 from app.delivery import MEDIA3_DELIVERABLE_ROUTES, collect_deliverable_lines, media3_deliverable_route
 from app.net import NetClient
 from app.verifier import probe_dash, probe_flv, probe_m3u8
@@ -95,7 +95,9 @@ def _frames(data, interval):
 
 
 def audit(rows, net, ffmpeg=False):
-    names = set(json.loads((ROOT / 'config/channels.json').read_text())['channels'])
+    config = _merge_domain(DEFAULT_CHANNELS, json.loads((ROOT / 'config/channels.json').read_text()))
+    names = set(config['channels'])
+    settings = getattr(getattr(net, 'cfg', None), 'settings', DEFAULT_SETTINGS)
     channels = {}
     for key, route, url in rows:
         if route not in MEDIA3_DELIVERABLE_ROUTES:
@@ -105,15 +107,16 @@ def audit(rows, net, ffmpeg=False):
         entry = {'route': route, 'qualified': False}
         channel['routes'].append(entry)
         capture = [] if ffmpeg else None
+        quality = effective_quality_for_channel(settings, config, key)
         try:
             if route == 'dash-clearkey':
-                media = probe_dash(net, url, net.ua, expect_drm='clearkey', capture=capture)
+                media = probe_dash(net, url, net.ua, expect_drm='clearkey', capture=capture, quality=quality)
             elif route == 'flv':
-                media = probe_flv(net, url, net.ua, capture=capture)
+                media = probe_flv(net, url, net.ua, capture=capture, quality=quality)
                 for field in ('media_duration_ms', 'stream_read_ms', 'video_codec', 'audio_codec', 'has_keyframe'):
                     entry[field] = media.get(field)
             else:
-                media = probe_m3u8(net, url, net.ua, capture=capture)
+                media = probe_m3u8(net, url, net.ua, capture=capture, quality=quality)
             for field in ('sample_count', 'width', 'height', 'fps', 'has_video', 'has_audio',
                           'bitrate_kbps', 'ttfb_ms', 'ratio', 'quality_label'):
                 entry[field] = media.get(field)

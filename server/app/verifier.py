@@ -18,7 +18,7 @@ from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.delivery import (REVERIFY_AFTER_META_PREFIX, active_routes, available_lines, channel_scope,
                           landing_key, parse_clearkey, pending_channels, select_lines)
 
-from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, throughput_max_bytes
+from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, effective_quality_for_channel, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, query_in_batches, utcnow
 from app.throughput import (THROUGHPUT_CLEAN_RATIO, THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             is_slow_window, is_transport_reason, throughput_factor)
@@ -37,6 +37,7 @@ COOLDOWN_DAYS = 30
 MEDIA_PROBE_SECONDS = 45
 MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS = 2.0
 RETRYABLE_MEDIA_REASONS = ('slow', 'incomplete_samples')
+# Only these floors accept width-based labels. SD and 720p labels do not prove height.
 RESOLUTION_LABELS = {1080: ('1080p', '4K'), 2160: ('4K',)}
 # 在役源连续三次暂时性失败才降级，每次确认都受按源冷却保护。
 DEFAULT_REVERIFY_CONFIRM_S = 600.0
@@ -721,7 +722,7 @@ def _measurement(idx, uri, data, ms, elapsed, first, final):
                 ms=ms, elapsed=elapsed, ttfb=first, host=urlkey.host(final))
 
 
-def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
+def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, quality=None):
     """Select a video rendition, then inspect up to three complete adjacent segments."""
     net, round_deadline, started = _playlist_net(net)
     variant = {}
@@ -813,15 +814,17 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None):
             if audio.get('sample_count'):
                 # 独立音轨的保护也约束整条线路，即使配置允许无音轨视频。
                 out.update(_strongest_hls_facts((out, audio)))
+    if quality is None:
+        quality = _settings_from_net(net).get('quality')
     if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
         # Admission for protected HLS must pass the key and capability gates first.
         out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
         if not out.get('has_video'):
             out.update(av='未判定', verdict_reason='encrypted_unverified')
-        elif reason := _quality_reason(out, _settings_from_net(net).get('quality')):
+        elif reason := _quality_reason(out, quality):
             out['verdict_reason'] = reason
     else:
-        _mark_quality(out, _settings_from_net(net).get('quality'))
+        _mark_quality(out, quality)
     return out
 
 
@@ -981,7 +984,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
     return out
 
 
-def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, capture=None):
+def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, capture=None, quality=None):
     """DASH/MPD 探测（最小子集，HK_MPD_ROUTE_DESIGN §5）。
 
     只接收动态 MPD。按最终落点、各层 BaseURL 和 SegmentTemplate 寻址，
@@ -1016,8 +1019,10 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
         video, audio, out = _dash_tracks(root, final, expect_drm, expect_kid)
         if not out['alive']:
             return out
-        return _dash_samples(media, video, audio, out, ua, deadline, capture,
-                             _settings_from_net(net), started)
+        settings = _settings_from_net(net)
+        if quality is not None:
+            settings = dict(settings, quality=quality)
+        return _dash_samples(media, video, audio, out, ua, deadline, capture, settings, started)
 
 
 def _fetch_dynamic_mpd(net, url, ua, limit, round_deadline):
@@ -1188,7 +1193,7 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, start
     return out
 
 
-def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None):
+def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None, quality=None):
     net, round_deadline, _ = _playlist_net(net)
     settings = _settings_from_net(net)
     with _media_phase(net, round_deadline) as (media, deadline, _):
@@ -1200,12 +1205,12 @@ def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None):
         except Exception as exc:
             return _fail_result(exc)
     if out['alive']:
-        _mark_quality(out, settings.get('quality'))
+        _mark_quality(out, settings.get('quality') if quality is None else quality)
     return out
 
 
 def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_bytes=None,
-          expect_drm=None, expect_kid=None, container=None):
+          expect_drm=None, expect_kid=None, container=None, quality=None):
     """入口探测（P0 R2：第一道为 scheme 前置拦截）。
 
     1) scheme ∈ rules.unsupported_schemes -> {'unsupported':True,...}（不发起任何网络请求）；
@@ -1232,17 +1237,17 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
     path = low.split('?', 1)[0]
     if (container or '').strip().lower() == 'flv' or '.flv' in path[-6:]:
         # 清单读取上限不足以覆盖连续流，FLV 使用独立的采样窗口。
-        r = probe_flv(net, url, ua)
+        r = probe_flv(net, url, ua, quality=quality)
         r['type'] = 'FLV'
         r['container'] = 'flv'
         return r
     if path.endswith('.mpd'):
         r = probe_dash(net, url, ua, limit=limit,
-                       expect_drm=expect_drm, expect_kid=expect_kid)
+                       expect_drm=expect_drm, expect_kid=expect_kid, quality=quality)
         r['type'] = 'DASH'
         r['container'] = r.get('container') or 'dash'
         return r
-    r = probe_m3u8(net, url, ua, limit=limit, aes_probe_bytes=aes_probe_bytes)
+    r = probe_m3u8(net, url, ua, limit=limit, aes_probe_bytes=aes_probe_bytes, quality=quality)
     r['type'] = 'HLS'
     r['container'] = r.get('container') or 'hls'
     return r
@@ -1294,6 +1299,33 @@ def _quality_reason(result, quality):
     if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio'], container):
         return 'slow'
     return ''
+
+
+def _retry_resolution_sql(settings, channels):
+    """Match measured height or the same cropped HD/UHD labels used by _quality_reason."""
+    params = []
+
+    def condition(key):
+        minimum = effective_quality_for_channel(settings, channels, key)['min_deliverable_height']
+        params.append(minimum)
+        labels = RESOLUTION_LABELS.get(minimum)
+        if not labels:
+            return 'height >= ?'
+        params.extend(labels)
+        marks = ','.join('?' * len(labels))
+        return f'(height >= ? OR quality_label IN ({marks}))'
+
+    cases = []
+    for key in channels.get('channel_min_height', {}):
+        params.append(key)
+        cases.append(f"""WHEN ? THEN {condition(key)}
+                         AND (COALESCE(container, '') != 'flv'
+                              OR (width > 0 AND height >= ? AND has_audio = 1))""")
+        params.append(bitstream.FULL_HD_MIN_HEIGHT)
+    default = condition(None)
+    if not cases:
+        return default, params
+    return f"CASE channel_key {' '.join(cases)} ELSE {default} END", params
 
 
 def _mark_quality(result, quality):
@@ -1521,8 +1553,9 @@ class Verifier(object):
         effective.update({'container': container, 'encryption': encryption,
                           'drm': drm, 'key_present': key_present})
 
+        quality = effective_quality_for_channel(self.cfg.settings, self.cfg.channels, _src('channel_key'))
         verdict, profile, verdict_reason, caps_required = classify_verdict(
-            effective, self._client_caps(), self.cfg.settings.get('quality'))
+            effective, self._client_caps(), quality)
         caps_json = json.dumps(caps_required, sort_keys=True)
         if verdict == 'abnormal' and verdict_reason:
             note = 'slow_throughput' if verdict_reason == 'slow' else verdict_reason
@@ -1585,7 +1618,7 @@ class Verifier(object):
             host = result.get('host') or urlkey.host(source['url'])
             base, score = media_score(effective, host)
             tier = 'qualified' if verdict == 'ok' else 'rejected'
-            if verdict == 'need_client_cap' and not _quality_reason(result, self.cfg.settings.get('quality')):
+            if verdict == 'need_client_cap' and not _quality_reason(effective, quality):
                 tier = 'qualified'
             conn.execute("""UPDATE sources SET width=?,height=?,fps=?,bitrate_kbps=?,
                 video_codec=?,audio_codec=?,has_audio=?,ttfb_ms=?,
@@ -1827,7 +1860,7 @@ class Verifier(object):
         if batch_size <= 0 or (recovery_only and not targets):
             return []
         settings = self.cfg.settings
-        quality = {**DEFAULT_SETTINGS['quality'], **settings.get('quality', {})}
+        quality = effective_quality_for_channel(settings, self.cfg.channels, None)
         cache_cutoff = iso_plus_hours(-int(settings['verify_cache_hours']))
         slow_hours = int(settings.get('slow_reverify_hours', DEFAULT_SETTINGS['slow_reverify_hours']))
         retry_cutoff = max(iso_plus_hours(-slow_hours), cache_cutoff)
@@ -1836,9 +1869,7 @@ class Verifier(object):
         covered, covered_channels = channel_scope(line_counts)
         # 候选选批沿用空清单时接受全部有名频道的规则。
         scope, channels = channel_scope(targets or None)
-        minimum = quality['min_deliverable_height']
-        labels = RESOLUTION_LABELS.get(minimum, ())
-        label_marks = ','.join('?' * len(labels)) or 'NULL'
+        resolution, resolution_params = _retry_resolution_sql(settings, self.cfg.channels)
         # 只取排序字段，整行（含 drm_key）留到入选后再取。旧库的一次性标记不参与判定。
         sql = f"""
             SELECT id, channel_key, score, last_verified, fast_retry FROM (
@@ -1846,7 +1877,7 @@ class Verifier(object):
                        CASE WHEN (quality_tier='qualified' AND (verdict_reason IS NULL
                                   OR verdict_reason IN ('init_undetermined', 'key_unreachable')))
                               OR (verdict_reason IN (?, ?)
-                                  AND (height >= ? OR quality_label IN ({label_marks}))
+                                  AND ({resolution})
                                   AND (? = 0 OR has_audio = 1))
                             THEN CASE WHEN {covered} THEN 1 ELSE 2 END
                             ELSE 0 END AS fast_retry
@@ -1856,7 +1887,7 @@ class Verifier(object):
             )
             WHERE (last_verified IS NULL
                OR last_verified <= CASE fast_retry WHEN 2 THEN ? WHEN 1 THEN ? ELSE ? END)"""
-        params = (*RETRYABLE_MEDIA_REASONS, minimum, *labels, quality['require_audio'],
+        params = (*RETRYABLE_MEDIA_REASONS, *resolution_params, quality['require_audio'],
                   *covered_channels, *channels, utcnow(), recovery_cutoff, retry_cutoff, cache_cutoff)
         if recovery_only:
             # 复活轮只做限量取数，优先断粮频道，不扫描普通候选的吞吐窗口。
@@ -2046,7 +2077,9 @@ class Verifier(object):
             try:
                 r = probe(net, row['url'], ua, limit=probe_limit,
                           unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
-                          expect_drm=row['drm'], expect_kid=row['kid'], container=row['container'])
+                          expect_drm=row['drm'], expect_kid=row['kid'], container=row['container'],
+                          quality=effective_quality_for_channel(self.cfg.settings, self.cfg.channels,
+                                                                row['channel_key']))
             except _RoundExpired:
                 return None
             except TimeoutError:

@@ -23,7 +23,8 @@ object ChannelDirectory {
             normalized.startsWith("CCTV") || normalized.startsWith("央视") || normalized.startsWith("中央") -> "央视"
             hongKongMacauTaiwanKeywords.any { normalized.contains(it) } -> "港澳台"
             ChannelIdentity.knownKey(null, normalized) == "finance-yicai" || normalized.contains("卫视") -> "卫视"
-            normalized.startsWith("广东") -> "广东"
+            normalized.startsWith("广东") || normalized.startsWith("广州") ||
+                normalized.startsWith("岭南戏曲") -> "广东"
             else -> serverGroupTitles[originalGroup?.trim()] ?: "未分类"
         }
     }

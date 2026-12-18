@@ -3,6 +3,7 @@ import re
 
 VIDEO = {1: 'MPEG1', 2: 'MPEG2', 0x1b: 'H.264', 0x24: 'H.265', 0xdb: 'H.264'}
 AUDIO = {3: 'MP2', 4: 'MP2', 15: 'AAC', 17: 'AAC(LATM)', 0x81: 'AC3', 0x87: 'EAC3', 0xcf: 'AAC'}
+FULL_HD_MIN_HEIGHT = 1060  # Allow cropped 1080p video.
 _TS_LIMIT = 32 << 20
 _ES_LIMIT = 4 << 20
 _SPS_WINDOW = 65536 + 4  # Keep a split Annex B prefix and the longest SPS we decode.
@@ -21,7 +22,7 @@ def quality_label_for(width, height):
     w, h = width or 0, height or 0
     if w >= 3840 or h >= 2160:
         return '4K'
-    if w >= 1900 or h >= 1060:
+    if w >= 1900 or h >= FULL_HD_MIN_HEIGHT:
         return '1080p'
     if w >= 1280 or h >= 720:
         return '720p'

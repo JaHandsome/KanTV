@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 
 from app import bitstream, schema
 from app.builder import OutputBuilder
+from app.config import effective_quality_for_channel
 from app.db import iso_plus_hours, iso_plus_seconds, utcnow
 from app.delivery import active_routes, collect_deliverable_lines, landing_key, migration_waiting
 from app.discovery import RepoMinerProvider, SourceDiscovery
@@ -29,7 +30,7 @@ from app.verifier import (
     probe, probe_m3u8,
 )
 from docker_private_sources_fixture import avc, make_ts_video, packet, rbsp, ue
-from offline_fixtures import (FlvNet, HD_MEDIA, LICENSE, QUALIFIED_FLV, ServerCase, insert_source, make_config,
+from offline_fixtures import (FlvNet, HD_MEDIA, KID_HEX, LICENSE, QUALIFIED_FLV, ServerCase, insert_source, make_config,
                               migrated_db, minimal_config)
 from tools import audit_deliverable_quality as audit
 from tools.nas_probe_real import _measurements
@@ -284,6 +285,135 @@ class TestBitstream(unittest.TestCase):
                                ((1900, 960), '1080p'), ((1720, 1060), '1080p'),
                                ((1280, 720), '720p'), ((640, 480), 'SD'), ((None, None), None)]:
             self.assertEqual(bitstream.quality_label_for(*size), expected)
+
+
+class TestChannelHeight(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.verifier = Verifier(self.cfg, self.db, None)
+
+    def quality(self, key):
+        return effective_quality_for_channel(self.cfg.settings, self.cfg.channels, key)
+
+    def test_hls_probe_classification_and_storage_agree(self):
+        cases = [
+            ('岭南戏曲', 960, 540, True), ('岭南戏曲', 720, 576, True),
+            ('岭南戏曲', 640, 360, False), ('岭南戏曲', 16, 32, False),
+            ('广州综合', 1280, 720, True), ('广州综合', 720, 576, False),
+            ('广州新闻', 1280, 576, False), ('广州新闻', 1280, 720, True),
+            ('CCTV1', 1280, 720, False), ('CCTV1', 720, 576, False),
+            ('CCTV1', 1920, 1080, True),
+        ]
+        for i, (key, width, height, accepted) in enumerate(cases):
+            with self.subTest(key=key, height=height, width=width):
+                url = ROOT + str(i) + '/uhd'
+                net = FakeNet(width=width, height=height)
+                quality = self.quality(key)
+                result = probe(net, url, quality=quality)
+                self.assertEqual((result['width'], result['height']), (width, height))
+                self.assertEqual(result.get('verdict_reason', ''), '' if accepted else 'below_min_resolution')
+                expected = 'ok' if accepted else 'abnormal'
+                # Independently classify raw facts without a cached probe verdict.
+                result.pop('verdict_reason', None)
+                self.assertEqual(classify_verdict(result, {}, quality)[0], expected)
+                sid = insert_source(self.db, url, key)
+                row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                self.assertEqual(self.verifier.record(row, result, 1), expected)
+                saved = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+                self.assertEqual(saved['quality_tier'], 'qualified' if accepted else 'rejected')
+                self.assertEqual(saved['status'], 'active' if accepted else 'candidate')
+        self.assertEqual(self.quality('CCTV1')['min_deliverable_height'], 1080)
+
+    def test_channel_floor_preserves_other_quality_gates_and_flv_minimum(self):
+        quality = self.quality('岭南戏曲')
+        media = dict(HD_MEDIA, alive=True, av='video', width=960, height=540, container='hls')
+        for change, reason in [(dict(has_audio=False), 'no_audio'), (dict(ratio=1.1), 'slow'),
+                               (dict(bitrate_kbps=100), 'low_bitrate'),
+                               (dict(declared_width=1280, declared_height=360), 'below_min_resolution')]:
+            self.assertEqual(classify_verdict(dict(media, **change), {}, quality)[2], reason)
+        for width, height in [(720, 576), (1280, 720), (1920, 720)]:
+            url = ROOT + str(width) + '.flv'
+            net = FlvNet(flv_body(width=width, height=height), 4)
+            with patch('app.flv.time', net):
+                result = probe(net, url, quality=quality)
+            self.assertEqual(result['verdict_reason'], 'below_min_resolution')
+            self.assertEqual(classify_verdict(result, {}, quality)[0], 'abnormal')
+            sid = insert_source(self.db, url, '岭南戏曲')
+            row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+            self.assertEqual(self.verifier.record(row, result, 1), 'abnormal')
+
+    def test_dash_measured_height_uses_channel_floor(self):
+        net = FakeNet()
+        protection = f'<ContentProtection schemeIdUri="mp4protection" default_KID="{KID_HEX}"/>'
+        mpd = DYNAMIC_MPD.replace(b'<Representation id="v"/>', protection.encode() + b'<Representation id="v"/>')
+        net.data.update({'live.mpd': mpd, 'v': b'init', 's': b'audio', 's3': b'sound'})
+        net.data.update({'v'+str(i): bytes([i])*60000 for i in (1, 2, 3)})
+        media = dict(HD_MEDIA, width=720, height=576)
+        with (patch.object(bitstream, 'inspect_mp4', return_value=media),
+              patch.object(bitstream, 'fragment_info', return_value=media)):
+            for key, verdict in [('岭南戏曲', 'ok'), ('广州综合', 'abnormal'), ('CCTV1', 'abnormal')]:
+                quality = self.quality(key)
+                result = probe(net, ROOT+'live.mpd', expect_drm='clearkey', expect_kid=KID_HEX, quality=quality)
+                self.assertEqual(classify_verdict(result, self.cfg.settings['client_caps'], quality)[0], verdict)
+
+    def test_capability_recheck_only_promotes_dash_meeting_channel_floor(self):
+        media = dict(HD_MEDIA, alive=True, av='video', container='dash', encryption='cenc',
+                     drm='clearkey', kid=KID_HEX, width=720, height=576)
+        caps = self.cfg.settings['client_caps']['caps']
+        caps['dash_clearkey'] = False
+        for i, key in enumerate(('岭南戏曲', '广州综合')):
+            sid = insert_source(self.db, ROOT+str(i)+'.mpd', key, drm_key=LICENSE)
+            row = self.db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
+            self.assertEqual(self.verifier.record(row, media, 1), 'need_client_cap')
+        caps['dash_clearkey'] = True
+        self.assertEqual(self.verifier.reevaluate_drm_pool(), {'scanned': 2, 'promoted': 1})
+        self.assertEqual(self.db.query_one("SELECT channel_key FROM sources WHERE status='active'")['channel_key'],
+                         '岭南戏曲')
+
+    def test_batch_and_active_reverify_deliver_only_qualified_hls(self):
+        self.verifier.net = FakeNet(width=720, height=576)
+        for i, key in enumerate(('岭南戏曲', '广州综合', 'CCTV1')):
+            insert_source(self.db, ROOT+str(i)+'/uhd', key)
+        stats = self.verifier.run()
+        self.assertEqual((stats['ok'], stats['abnormal']), (1, 2))
+        self.db.execute('UPDATE sources SET media_verified_at=?', (iso_plus_hours(-24),))
+        self.assertEqual(self.verifier.run_active_reverify()['ok'], 1)
+        self.verifier.net = FakeNet(width=1280, height=720)
+        insert_source(self.db, ROOT+'news/uhd', '广州新闻')
+        candidates = self.verifier._select_batch(10)
+        self.assertEqual([row['channel_key'] for row in candidates], ['广州新闻'])
+        self.assertEqual(self.verifier._run_batch(candidates)['ok'], 1)
+        HealthMonitor(self.cfg, self.db, None).rebuild_lineups()
+        builder = OutputBuilder(self.cfg, self.db)
+        expected = ['岭南戏曲', '广州新闻']
+        self.assertEqual([item['name'] for item in builder._collect_items()], expected)
+        self.assertEqual([item['key'] for item in builder._collect_media3_items()], expected)
+        channels = Hub(self.cfg, self.db).build_subscription('hls-ts')['channels']
+        self.assertEqual([c['channel_id'] for c in channels if c['routes']], expected)
+        coverage = StatusProvider(self.cfg, self.db)._coverage()
+        self.assertEqual((coverage['qualified'], coverage['1080p_plus']), (2, 0))
+        self.assertEqual(audit.audit(audit.from_db(self.cfg.db_path), self.verifier.net)['qualified'], 2)
+
+    def test_fast_retry_checks_channel_height_and_audio_in_both_queues(self):
+        cases = [
+            ('岭南戏曲', 'hls', 960, 540, 1, True), ('岭南戏曲', 'dash', 720, 576, 1, True),
+            ('岭南戏曲', 'hls', 640, 360, 1, False), ('岭南戏曲', 'hls', 960, 540, 0, False),
+            ('广州综合', 'hls', 1280, 720, 1, True), ('广州综合', 'hls', 1280, 576, 1, False),
+            ('岭南戏曲', 'flv', 720, 576, 1, False), ('广州新闻', 'flv', 1920, 720, 1, False),
+            ('CCTV1', 'hls', 1280, 720, 1, False), ('CCTV1', 'hls', 720, 576, 1, False),
+            ('CCTV1', 'hls', 1920, 1072, 1, True),
+        ]
+        expected = set()
+        for i, (key, container, w, h, audio, retry) in enumerate(cases):
+            sid = insert_source(self.db, ROOT+str(i), key, container=container, width=w, height=h,
+                                quality_label=bitstream.quality_label_for(w, h), has_audio=audio,
+                                last_verified=iso_plus_hours(-3),
+                                verdict_reason='slow' if i % 2 else 'incomplete_samples')
+            if retry:
+                expected.add(sid)
+        for recovery in (True, False):
+            batch = self.verifier._select_batch(20, recovery_only=recovery)
+            self.assertEqual({row['id'] for row in batch}, expected)
 
 
 class TestQuality(ServerCase):

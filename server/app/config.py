@@ -131,6 +131,7 @@ DEFAULT_CHANNELS = {
     'channels': [],
     'order': [],
     'channel_groups': {},
+    'channel_min_height': {},
     'groups': {},
     'group_index': {},
     'aliases': {},
@@ -245,12 +246,24 @@ def _merge_domain(default, data):
                 raise ValueError('network.private_source_origins: network must be an object')
             raise ValueError('%s must be an object' % key)
     if default is DEFAULT_CHANNELS:
+        for key, height in data.get('channel_min_height', {}).items():
+            if (not isinstance(key, str) or not key.strip()
+                    or type(height) is not int or height < 240):
+                raise ValueError('channel_min_height requires non-empty names and integer heights >= 240')
         for key, value in data.get('t2s_map', {}).items():
             if len(key) != 1 or not isinstance(value, str) or len(value) != 1:
                 raise ValueError('t2s_map must map single characters to single characters')
     if default is DEFAULT_SETTINGS:
         return _merge_settings(data)
     return _deep_merge(default, data)
+
+
+def effective_quality_for_channel(settings, channels, channel_key):
+    quality = {**DEFAULT_SETTINGS['quality'], **settings.get('quality', {})}
+    height = channels.get('channel_min_height', {}).get(channel_key)
+    if height is not None:
+        quality['min_deliverable_height'] = min(quality['min_deliverable_height'], height)
+    return quality
 
 
 def _merge_settings(data):

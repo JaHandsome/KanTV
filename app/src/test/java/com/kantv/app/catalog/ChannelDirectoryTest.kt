@@ -63,6 +63,11 @@ class ChannelDirectoryTest {
         assertEquals("广东", ChannelDirectory.category("广东体育", "广东荔枝网"))
         assertEquals("未分类", ChannelDirectory.category("CGTN 法语频道", "央视频"))
         assertEquals("广东", ChannelDirectory.category("广东珠江", "导入"))
+        for (name in listOf("岭南戏曲", "嶺南戲曲", "广州综合", "广州新闻")) {
+            for (group in listOf(null, "广东荔枝网", "央视频·卫视", "导入")) {
+                assertEquals(name, "广东", ChannelDirectory.category(name, group))
+            }
+        }
         assertEquals("未分类", ChannelDirectory.category("卡酷少儿", "导入"))
         assertEquals("未分类", ChannelDirectory.category("嘉佳卡通", "广东荔枝网"))
         assertEquals("未分类", ChannelDirectory.category("中国教育电视台 1 频道", "央视频·卫视"))
@@ -94,7 +99,7 @@ class ChannelDirectoryTest {
         val channels = config.getJSONArray("channels")
         assertEquals(listOf("央视", "卫视", "广东", "港澳台", "未分类"), ChannelDirectory.categories)
         assertEquals(ChannelDirectory.categories.dropLast(1).toSet(), groups.keys().asSequence().toSet())
-        assertEquals(70, channels.length())
+        assertEquals(76, channels.length())
         val rows = (0 until channels.length()).map { index ->
             val name = channels.getString(index)
             val expected = mapping.getString(name)
@@ -106,8 +111,8 @@ class ChannelDirectoryTest {
             }
             ChannelEntity(name, index, null, display, title, null, "")
         }
-        assertEquals(70, rows.distinctBy { it.id }.size)
-        assertEquals(listOf(20, 16, 4, 30), rows.groupingBy(ChannelDirectory::category).eachCount().values.toList())
+        assertEquals(76, rows.distinctBy { it.id }.size)
+        assertEquals(listOf(20, 16, 10, 30), rows.groupingBy(ChannelDirectory::category).eachCount().values.toList())
         assertEquals(rows, ChannelDirectory.ordered(rows.reversed()))
     }
 

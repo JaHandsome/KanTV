@@ -787,7 +787,7 @@ class TestMigrationWindow(unittest.TestCase):
         self.assertEqual([c['channel_id'] for c in channels], self.cfg.channels['channels'])
         self.assertEqual([c['channel_id'] for c in channels if c['coverage'] != 'missing'], ['CCTV1'])
         status = StatusProvider(self.cfg, self.db, None)
-        self.assertEqual(status._coverage()['total'], 70)
+        self.assertEqual(status._coverage()['total'], 76)
         self.assertEqual(status._pending_reverify_count(), 3)
         self.assertEqual(status._data_invariant(), {
             'active_video_profile_null': 0, 'active_video_direct_with_drm': 0})

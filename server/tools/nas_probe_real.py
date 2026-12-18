@@ -23,7 +23,7 @@ else:
     ROOT = os.getcwd()
 sys.path.insert(0, ROOT)
 
-from app.config import Config          # noqa: E402
+from app.config import Config, effective_quality_for_channel  # noqa: E402
 from app.net import NetClient          # noqa: E402
 from app.parser import ChannelParser, clearkey_kid  # noqa: E402
 from app import verifier               # noqa: E402
@@ -176,7 +176,8 @@ def report_one(cfg, p, net, entry, kodiprop, probe_limit):
     try:
         res = verifier.probe(net, url, net.ua, limit=probe_limit,
                              unsupported_schemes=[], aes_probe_bytes=None,
-                             expect_drm=exp_drm, expect_kid=exp_kid)
+                             expect_drm=exp_drm, expect_kid=exp_kid,
+                             quality=effective_quality_for_channel(cfg.settings, cfg.channels, p.entry_key(entry)))
     finally:
         net.fetch_ex = orig
     out['probe_calls'] = calls
