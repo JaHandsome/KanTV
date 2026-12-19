@@ -22,7 +22,7 @@ from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, effective_quality_for_ch
 from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, query_in_batches, utcnow
 from app.throughput import (THROUGHPUT_CLEAN_RATIO, THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
                             dual_qualified, is_slow_window, is_transport_reason, queue_factor, throughput_factor)
-from app.range_probe import plain_playlist
+from app.range_probe import RangeSample, plain_playlist
 from app.logutil import get_logger, redact_exc
 from app.net import (NetClient, NetBodyLimitError, completed_probes, ipv6_disabled,
                      retryable_status, stopping)
@@ -136,8 +136,8 @@ class _RoundNet:
             raise TimeoutError('验证预算已耗尽')
         return min(remaining, self.request_budget)
 
-    def fetch_ex(self, url, ua, limit):
-        return _fetch_ex(self.net, url, ua, limit, budget_s=self._budget())
+    def fetch_ex(self, url, ua, limit, **kwargs):
+        return _fetch_ex(self.net, url, ua, limit, budget_s=self._budget(), **kwargs)
 
     def fetch(self, url, ua, limit):
         return self.net.fetch(url, ua=ua, limit=limit, budget_s=self._budget())
@@ -519,13 +519,13 @@ def _is_signed_url(url, params):
     return bool(names & wanted)
 
 
-def _resolve_aes(net, base, ua, key, media_sequence, seg_index, probe_bytes):
+def _resolve_aes(net, base, ua, key, media_sequence, seg_index, probe_bytes, metrics):
     """保留密钥请求的异常类型和 HTTP 状态，缺失或长度错误不重试。"""
     if not key or not key.get('uri'):
         return None
     uri = key['uri']
     kurl = urljoin(base, net.enc(uri) if not uri.startswith('http') else uri)
-    _, kdata, _ = net.fetch(kurl, ua=ua, limit=64)
+    _, kdata, _, _ = metrics.fetch(net, kurl, ua, 64)
     if len(kdata) != 16:
         return None
     iv = _derive_hls_iv(media_sequence, seg_index, _parse_hls_iv(key.get('iv')))
@@ -612,15 +612,52 @@ def sniff_segment(net, url, ua, depth=0, limit=393216, aes=None):
     return '未知内容(%dB,%s)' % (len(data), ct[:18])
 
 
+class _ProbeTiming:
+    """One source only. Network clocks start after the local site and network gates."""
+
+    def __init__(self):
+        self.playlist_ms = None
+        self.startup_s = 0.0
+        self.first = None
+
+    def fetch(self, net, url, ua, limit, *, playlist=False):
+        raw = net.net if isinstance(net, _RoundNet) else net
+        if not isinstance(raw, NetClient):
+            return _fetch_ex(net, url, ua, limit)
+        timing = {}
+        started = time.monotonic()
+        response = _fetch_ex(net, url, ua, limit, timing=timing)
+        elapsed = time.monotonic() - timing.get('request_start', started)
+        if playlist:
+            self.playlist_ms = (self.playlist_ms or 0) + round(elapsed * 1000)
+        if self.first is None:
+            self.startup_s += elapsed
+        return response
+
+    def segment(self):
+        # A failed first request may have received a partial body or no bytes at all.
+        # Later attempts must never fill in or overwrite its timestamps.
+        timing = {}
+        if self.first is None:
+            self.first = timing
+        return timing
+
+    def refresh(self, round_deadline):
+        # Refresh restarts startup timing but all playlist requests count toward playlist_ms.
+        if time.monotonic() >= round_deadline:
+            raise _RoundExpired
+        self.startup_s = 0.0
+
+
 def _playlist_net(net):
     """清单请求只受单次请求预算和整轮截止时间约束。"""
     started = time.monotonic()
     if isinstance(net, _RoundNet):
-        return net, net.deadline, started
+        return net, net.deadline, _ProbeTiming()
     deadline = started + MEDIA_PROBE_SECONDS
     if isinstance(net, NetClient):
         net = _RoundNet(net, deadline, net.cfg.settings['limits']['timeout_s'])
-    return net, deadline, started
+    return net, deadline, _ProbeTiming()
 
 
 class _RoundExpired(TimeoutError):
@@ -650,7 +687,7 @@ def _media_phase(net, round_deadline):
             gate.release()
 
 
-def _sample(net, url, ua, size, deadline, timing=None):
+def _sample(net, url, ua, size, deadline, timing=None, range_sample=None):
     """Time one complete segment within the source's existing media slot."""
     started = time.monotonic()
     if isinstance(net, _RoundNet):
@@ -663,12 +700,12 @@ def _sample(net, url, ua, size, deadline, timing=None):
     if isinstance(raw, NetClient):
         budget = min(deadline - started, net._budget() if isinstance(net, _RoundNet) else 15)
         _, body, _, final = raw.fetch_ex(url, ua=ua, limit=size, budget_s=budget,
-                                         require_complete=True, timing=timing)
+                                         require_complete=True, timing=timing, range_sample=range_sample)
     else:
         _, body, _, final = _fetch_ex(net, url, ua, size)
         if len(body) >= size:
             raise NetBodyLimitError('partial sample')
-    started = timing.get('request_start', started)
+    started = timing.setdefault('request_start', started)
     elapsed = time.monotonic() - started
     if not body:
         raise ValueError('empty segment')
@@ -701,16 +738,16 @@ def _inspect(data, init):
     return bitstream.inspect_ts(data)
 
 
-def _metrics(out, samples, expected, started, first_timing):
+def _metrics(out, samples, expected, metrics):
     """Weight both download ratio and bitrate by playable duration."""
     measured = [s for s in samples if s['ms'] and s['ms'] > 0]
     out['sample_count'] = len(measured)
-    # 首片首字节覆盖清单、重定向和必要的初始化请求，剔除本机媒体槽排队。
-    first_byte = first_timing.get('first_byte')
-    if started is not None and 'request_start' in first_timing:
-        out['playlist_ms'] = round((first_timing['request_start'] - started) * 1000)
-    out['startup_ms'] = (round((first_byte - started) * 1000)
-                         if samples and started is not None and first_byte is not None else None)
+    out['playlist_ms'] = metrics.playlist_ms
+    first = metrics.first or {}
+    out['startup_ms'] = None
+    if samples and first.get('first_byte') is not None and 'request_start' in first:
+        ttfb = first['first_byte'] - first['request_start']
+        out['startup_ms'] = round((metrics.startup_s + ttfb) * 1000)
     if measured:
         out['ttfb_ms'] = max((s['ttfb'] for s in measured if s['ttfb'] is not None), default=None)
         out['host'] = measured[-1]['host']
@@ -738,12 +775,14 @@ def _measurement(idx, uri, data, ms, elapsed, first, final):
 def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, quality=None,
                allow_range=False):
     """Select a video rendition, then inspect up to three complete adjacent segments."""
-    net, round_deadline, started = _playlist_net(net)
+    net, round_deadline, metrics = _playlist_net(net)
+    if quality is None:
+        quality = _settings_from_net(net).get('quality')
     variant = {}
     audio_url = None
     req_url = net.enc(url) if re.search(r'[^\x00-\x7f]', url) else url
     try:
-        _st, pl, _ct, final = _fetch_ex(net, req_url, ua, limit)
+        _st, pl, _ct, final = metrics.fetch(net, req_url, ua, limit, playlist=True)
     except Exception as e:  # noqa: BLE001
         return _fail_result(e)
     pl = pl.removeprefix(b'\xef\xbb\xbf')
@@ -771,7 +810,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
             return {'alive': False, 'why': 'master循环'}
         seen.add(nxt)
         try:
-            _st, pl, _ct, final = _fetch_ex(net, nxt, ua, limit)
+            _st, pl, _ct, final = metrics.fetch(net, nxt, ua, limit, playlist=True)
         except Exception as e:  # noqa: BLE001
             return _fail_result(e, '变体:')
         pl = pl.removeprefix(b'\xef\xbb\xbf')
@@ -788,32 +827,33 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
         return {'alive': False, 'why': '点播(ENDLIST)'}
     with _media_phase(net, round_deadline) as (media, deadline, waited_s):
         if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
-            started = time.monotonic()
+            metrics.refresh(round_deadline)
             try:
-                _, pl, _, cur = _fetch_ex(media, cur, ua, limit)
+                _, pl, _, cur = metrics.fetch(media, cur, ua, limit, playlist=True)
             except Exception as exc:
                 if time.monotonic() >= round_deadline:
                     raise _RoundExpired from exc
                 return _fail_result(exc)
-        else:
-            started += waited_s
-        sample = []
         eligible = allow_range and len(pl) < limit and plain_playlist(pl)
-        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, started,
-                           sample if eligible else None)
-        if not out.get('alive'):
-            return out
-        out.update(codecs=codecs_all, declared_width=variant.get('width'),
-                   declared_height=variant.get('height'))
-        out['fps'] = out.get('fps') or variant.get('fps')
-        if sample and _quality_reason(out, quality) == 'slow':
-            raw = media.net
-            out['dual_ratio'] = raw.range_probe.measure(raw, out, sample[0], ua, media.timeout, deadline)
+        with RangeSample() as sample:
+            out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, metrics,
+                               sample if eligible else None)
+            if not out.get('alive'):
+                return out
+            out.update(codecs=codecs_all, declared_width=variant.get('width'),
+                       declared_height=variant.get('height'))
+            out['fps'] = out.get('fps') or variant.get('fps')
+            if sample.segment and _quality_reason(out, quality) == 'slow':
+                raw = media.net
+                out['dual_ratio'] = raw.range_probe.measure(
+                    raw, out, sample.segment, ua, media.timeout, deadline, lease=sample.lease)
         if audio_url and out.get('has_video') and not out.get('has_audio'):
             # Separate audio renditions must also contain live, downloadable media.
             try:
-                _, audio_body, _, audio_base = _fetch_ex(media, audio_url, ua, limit)
-                audio = _hls_samples(media, audio_base, audio_body, ua, deadline, aes_probe_bytes, None)
+                _, audio_body, _, audio_base = metrics.fetch(media, audio_url, ua, limit, playlist=True)
+                out['playlist_ms'] = metrics.playlist_ms
+                audio = _hls_samples(media, audio_base, audio_body, ua, deadline, aes_probe_bytes,
+                                     None, _ProbeTiming())
             except Exception as exc:
                 if time.monotonic() >= round_deadline:
                     raise _RoundExpired from exc
@@ -836,8 +876,6 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
             if audio.get('sample_count'):
                 # 独立音轨的保护也约束整条线路，即使配置允许无音轨视频。
                 out.update(_strongest_hls_facts((out, audio)))
-    if quality is None:
-        quality = _settings_from_net(net).get('quality')
     if out.get('encryption') in ('sample-aes', 'cenc', 'cbcs'):
         # Admission for protected HLS must pass the key and capability gates first.
         out['quality_label'] = quality_label_for(out.get('width'), out.get('height'))
@@ -867,7 +905,7 @@ def _strongest_hls_facts(facts):
                 keyformat=strongest['keyformat'], key_present=present)
 
 
-def _hls_init(net, base, ua, mapping):
+def _hls_init(net, base, ua, mapping, metrics):
     uri, key = mapping
     if not uri:
         raise ValueError('missing MAP URI')
@@ -876,14 +914,14 @@ def _hls_init(net, base, ua, mapping):
         # RFC 8216 §4.3.2.5：初始化段没有可用于推导 IV 的分片序号。
         if _parse_hls_iv(key['iv']) is None:
             raise ValueError('encrypted MAP requires explicit IV')
-        aes = _resolve_aes(net, base, ua, key, 0, 0, 524288)
+        aes = _resolve_aes(net, base, ua, key, 0, 0, 524288, metrics)
         if not aes:
             raise ValueError('missing MAP key')
-    _, data, _, _ = _fetch_ex(net, urljoin(base, net.enc(uri)), ua, 524288)
+    _, data, _, _ = metrics.fetch(net, urljoin(base, net.enc(uri)), ua, 524288)
     return _aes_cbc_decrypt(data, aes['key'], aes['iv']) if aes else data
 
 
-def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=None, range_sample=None):
+def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, metrics, range_sample=None):
     settings = _settings_from_net(net)
     pl = pl.removeprefix(b'\xef\xbb\xbf')
     if not pl.startswith(b'#EXTM3U') or b'#EXT-X-STREAM-INF' in pl:
@@ -909,7 +947,6 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
     init = last_map = None
     samples = []
     infos = []
-    first_timing = {}
     previous_idx = last_audio = None
     jumps = []
     failure = None
@@ -919,7 +956,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
         mapping = kv['maps'][idx]
         if mapping is not None and mapping is not last_map:
             try:
-                init = _hls_init(net, cur, ua, mapping)
+                init = _hls_init(net, cur, ua, mapping, metrics)
             except Exception as exc:
                 return dict(out, **_fail_result(exc), verdict_reason='init_undetermined')
             last_map = mapping
@@ -929,7 +966,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
         aes = None
         if classify_encryption(key)[0] == 'aes128':
             try:
-                aes = _resolve_aes(net, cur, ua, key, kv['media_sequence'], idx, probe_bytes)
+                aes = _resolve_aes(net, cur, ua, key, kv['media_sequence'], idx, probe_bytes, metrics)
             except Exception as exc:
                 return dict(out, **_fail_result(exc), verdict_reason='key_unreachable')
             if not aes:
@@ -938,12 +975,13 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
             facts['key_present'] = True
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
-            timing = first_timing if not samples else {}
-            data, elapsed, first, final = _sample(net, uri, ua, size, deadline, timing)
+            timing = metrics.segment()
+            last = range_sample if idx == len(segs) - 1 else None
+            data, elapsed, first, final = _sample(net, uri, ua, size, deadline, timing, last)
             duration = durations[idx] if durations[idx] is not None else target_ms
             measurement = _measurement(idx, uri, data, duration, elapsed, first, final)
-            if range_sample is not None and idx == len(segs) - 1 and timing.get('range_validator'):
-                range_sample.append((final, data, duration, timing['range_validator']))
+            if last is not None and timing.get('range_validator'):
+                last.segment = (final, data, duration, timing['range_validator'])
             captured = data if capture is not None else None
             if aes:
                 try:
@@ -1004,7 +1042,7 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
         out['note'] = out.get('video_codec') or out.get('audio_codec') or ''
         if len(infos) < len(samples):
             out['verdict_reason'] = 'incomplete_samples'
-    _metrics(out, samples, expected, started, first_timing)
+    _metrics(out, samples, expected, metrics)
     return out
 
 
@@ -1024,8 +1062,8 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
 
     返回 dict（键名与 HLS 路径对齐，供 record() 复用）。
     """
-    net, round_deadline, started = _playlist_net(net)
-    root, final, error = _fetch_dynamic_mpd(net, url, ua, limit, round_deadline)
+    net, round_deadline, metrics = _playlist_net(net)
+    root, final, error = _fetch_dynamic_mpd(net, url, ua, limit, round_deadline, metrics)
     if error:
         return error
     _, _, out = _dash_tracks(root, final, expect_drm, expect_kid)
@@ -1033,12 +1071,10 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
         return out
     with _media_phase(net, round_deadline) as (media, deadline, waited_s):
         if waited_s >= MEDIA_PLAYLIST_REFRESH_WAIT_SECONDS:
-            started = time.monotonic()
-            root, final, error = _fetch_dynamic_mpd(media, final, ua, limit, round_deadline)
+            metrics.refresh(round_deadline)
+            root, final, error = _fetch_dynamic_mpd(media, final, ua, limit, round_deadline, metrics)
             if error:
                 return error
-        else:
-            started += waited_s
         # Even a short wait can advance a wall-clock SegmentTemplate by one segment.
         video, audio, out = _dash_tracks(root, final, expect_drm, expect_kid)
         if not out['alive']:
@@ -1046,18 +1082,18 @@ def probe_dash(net, url, ua, limit=524288, expect_drm=None, expect_kid=None, cap
         settings = _settings_from_net(net)
         if quality is not None:
             settings = dict(settings, quality=quality)
-        return _dash_samples(media, video, audio, out, ua, deadline, capture, settings, started)
+        return _dash_samples(media, video, audio, out, ua, deadline, capture, settings, metrics)
 
 
-def _fetch_dynamic_mpd(net, url, ua, limit, round_deadline):
+def _fetch_dynamic_mpd(net, url, ua, limit, round_deadline, metrics):
     def invalid(why, **extra):
         return None, None, dict(alive=False, why=why, container='dash', type='DASH', **extra)
 
     try:
         # MPD 抓取下限 4MB：TVB 某些 MPD（SegmentTimeline 密集）>512KB，按调用方 limit 会截断
-        _st, body, _ct, final = _fetch_ex(
+        _st, body, _ct, final = metrics.fetch(
             net, net.enc(url) if re.search(r'[^\x00-\x7f]', url) else url, ua,
-            max(limit, _MPD_FETCH_LIMIT))
+            max(limit, _MPD_FETCH_LIMIT), playlist=True)
     except Exception as exc:
         if time.monotonic() >= round_deadline:
             raise _RoundExpired from exc
@@ -1160,13 +1196,13 @@ def _dash_facts(video, expect_drm, expect_kid, audio=None):
                 av='未判定(init段未判定)', note='MPD:dynamic')
 
 
-def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, started):
+def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, metrics):
     size = throughput_max_bytes(settings)
     for track, kind in ((video, 'video'), (audio, 'audio')):
         if not track or not track['init']:
             continue
         try:
-            _, init, _, _ = _fetch_ex(net, track['init'], ua, 524288)
+            _, init, _, _ = metrics.fetch(net, track['init'], ua, 524288)
         except Exception as exc:
             # MPD 存活与初始化片可达性分开记录。
             out = {**out, **_fail_result(exc), 'verdict_reason': 'init_undetermined'}
@@ -1183,12 +1219,10 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, start
                 if capture is not None:
                     capture.append(init)
             samples = []
-            first_timing = {}
             segments = track['segments']
             for idx, (uri, ms) in enumerate(segments if kind == 'video' else segments[-1:]):
                 try:
-                    data, elapsed, first, landed = _sample(net, uri, ua, size, deadline,
-                                                          first_timing if not samples else None)
+                    data, elapsed, first, landed = _sample(net, uri, ua, size, deadline, metrics.segment())
                 except (OSError, ValueError, http.client.HTTPException):
                     if kind == 'audio':
                         raise
@@ -1204,7 +1238,7 @@ def _dash_samples(net, video, audio, out, ua, deadline, capture, settings, start
                 else:
                     out.update(has_audio=True, audio_codec=info['audio_codec'])
             if kind == 'video':
-                _metrics(out, samples, len(segments), started, first_timing)
+                _metrics(out, samples, len(segments), metrics)
         except Exception:
             out.setdefault('verdict_reason', 'incomplete_samples')
             if kind == 'audio':

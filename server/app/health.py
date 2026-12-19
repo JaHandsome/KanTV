@@ -14,7 +14,7 @@ from app.flv import sample_flv
 from app.manifests import best_variant, dash_track, parse_media_playlist
 from app.logutil import get_logger, redact_exc
 from app.net import NetBodyLimitError, NetClient, completed_probes, stopping
-from app.range_probe import plain_playlist
+from app.range_probe import RangeSample, plain_playlist
 from app.throughput import (THROUGHPUT_REALTIME_RATIO, assessed_tier, is_transport_reason, score_factor)
 
 log = get_logger('health')
@@ -237,6 +237,10 @@ class HealthMonitor(object):
     # ---------- 分片吞吐探测（v10） ----------
     def probe_throughput(self, row):
         """测量完整分片下载比或 FLV 连续流推进比，成功时带回最终落点摘要。"""
+        with RangeSample() as sample:
+            return self._probe_throughput(row, sample)
+
+    def _probe_throughput(self, row, sample):
         h = self.cfg.settings['health']
         n_segs = max(1, int(h.get('throughput_segments', 2)))
         seg_timeout = float(h.get('throughput_seg_timeout_s', 15))
@@ -286,7 +290,7 @@ class HealthMonitor(object):
         if not picked:
             return 0, None, None, None, '媒体列表无分片'
         duration_total = download_total = transfer_total = 0
-        for uri, dur_ms in picked:
+        for index, (uri, dur_ms) in enumerate(picked):
             seg_url = NetClient.enc(urljoin(cur, uri))
             if dur_ms is None:
                 dur_ms = target_ms
@@ -297,7 +301,7 @@ class HealthMonitor(object):
                 if fetch_ex is not None:
                     status, data, _, landed = fetch_ex(
                         seg_url, ua=ua, limit=max_bytes, timeout=seg_timeout, require_complete=True,
-                        timing=timing)
+                        timing=timing, range_sample=sample if plain and index == len(picked) - 1 else None)
                 else:
                     landed = seg_url
                     status, data, _ = self.net.fetch(
@@ -329,9 +333,10 @@ class HealthMonitor(object):
         row.update(sampled_landing=landing_key(final), transfer_ms=transfer_total)
         if (plain and timing.get('range_validator')
                 and row.get('quality_tier') in ('qualified', 'slow', 'dual')):
-            sample = (final, data, dur_ms, timing['range_validator'])
+            sample.segment = (final, data, dur_ms, timing['range_validator'])
             row['dual_ratio'] = self.net.range_probe.measure(
-                self.net, dict(row, ratio=ratio, container=container), sample, ua, seg_timeout)
+                self.net, dict(row, ratio=ratio, container=container), sample.segment, ua, seg_timeout,
+                lease=sample.lease)
         return 1, ratio, duration_total, download_total, ''
 
     def _throughput_targets(self):
@@ -542,7 +547,7 @@ class HealthMonitor(object):
         marks = ','.join('?' * len(statuses))
         rows = self.db.query(f"""
             SELECT id,url,status,fail_streak,ok_streak,channel_key,dead_backoff_until,
-                   container,encryption,drm,av,profile,video_codec,audio_codec,has_audio,
+                   container,encryption,drm,keyformat,av,profile,video_codec,audio_codec,has_audio,
                    quality_tier,media_verified_at,width,height,bitrate_kbps,
                    EXISTS(SELECT 1 FROM lineups WHERE channel_key=s.channel_key
                           AND source_id=s.id) AS main

@@ -1052,7 +1052,7 @@ class Hub(object):
         report_keys = {r['url_key'] for r in agg if r['url_key']}
         rows = query_in_batches(
             self.db.query, 'SELECT channel_key, url_key, status, av, profile, last_verified, '
-            'quality_tier, container, encryption, drm, url, video_codec, audio_codec, has_audio, '
+            'quality_tier, container, encryption, drm, keyformat, url, video_codec, audio_codec, has_audio, '
             'media_verified_at, width, height, bitrate_kbps '
             'FROM sources WHERE url_key IN ({marks})', report_keys)
         probe = {r['url_key']: r for r in rows}

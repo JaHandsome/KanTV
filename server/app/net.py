@@ -733,7 +733,7 @@ class NetClient(object):
 
     def fetch_ex(self, url, ua=None, limit=None, timeout=None, budget_s=None,
                  require_complete=False, timing=None, redirect_hops=None, stream_window_s=None,
-                 range_part=None):
+                 range_part=None, range_sample=None):
         """单次 GET，额外暴露重定向后的**最终 URL**：返回 (status, body, ct, final_url)。
 
         - final_url 取自 ``response.geturl()``；Python 3.9 urllib 默认跟随
@@ -742,6 +742,8 @@ class NetClient(object):
           为基准解析（否则分片 403 —— 见 HK_MPD_ROUTE_DESIGN §3 / H1 实测）。
         - redirect_hops 非 None 时逐跳追加重定向记录，仅供诊断工具使用。
         - stream_window_s 仅用于连续流，从首字节起限时收样，提前结束记入 timing['eof']。
+        - range_sample 仅用于最后一个整片。可校验时由调用方的上下文接管落点锁，
+          当前请求仍在返回前释放全局名额。
         - limit=None 时取 393216（保持 fetch 的历史默认）。
         - require_complete=True 时，已知长度须完全匹配，未知长度须读到 EOF；
           未知长度恰好触顶无法证明完整则保守拒绝，读取量不超过 limit。
@@ -844,6 +846,11 @@ class NetClient(object):
                                        stream_window_s, range_part.cancelled if range_part else None)
                 if require_complete and timing is not None:
                     timing['range_validator'] = range_validator(status, r.headers, len(body))
+                    if (range_sample is not None and timing['range_validator']
+                            and site == landing_key(final_url)):
+                        # Transfer only the final site. Both Range workers need the global gate.
+                        range_sample.lease = (self.range_probe, site)
+                        site = None
                 return (status, body, ct, final_url)
         except urllib.error.HTTPError as exc:
             if site and exc.code in (403, 429):

@@ -17,7 +17,7 @@ from app.net import NetClient, _PinnedRedirectHandler
 from app.range_probe import plain_playlist, range_validator
 from app.status import StatusProvider
 from app.throughput import peak_start
-from app.verifier import Verifier
+from app.verifier import Verifier, probe, probe_m3u8
 from docker_private_sources_fixture import make_ts_video
 from offline_fixtures import OutputCase, QUALIFIED_FLV, insert_source
 
@@ -185,6 +185,19 @@ class TestPeak(OutputCase):
             self.assertEqual(self.monitor._run_throughput_round(1), dict(probed=4, ok=4, fail=0))
         self.assertEqual(overlap, [])
 
+    def test_dual_keyformat_disqualifies_spare_for_frequent_checks_and_feedback(self):
+        key = 'a' * 40
+        sid = self._add('https://media.invalid/live.m3u8', 'A', url_key=key,
+                        **dict(HD, quality_tier='dual'))
+        hub = Hub(self.cfg, self.db)
+        hub.record_feedback({'results': [dict(channel_id='A', url_key=key, outcome='ok')]})
+        for keyformat, ids, probe in (('', [sid], 'ok'), ('identity', [], 'fail')):
+            with self.subTest(keyformat=keyformat):
+                self.db.execute('UPDATE sources SET keyformat=? WHERE id=?', (keyformat, sid))
+                targets = self.monitor._probe_targets(['active'], sid + 1)
+                self.assertEqual([row['id'] for row in targets], ids)
+                self.assertEqual(hub.feedback_summary()['channels'][0]['routes'][0]['probe'], probe)
+
 
 class Response:
     """Feed NetClient._read_body without any socket connection or listening port."""
@@ -314,6 +327,182 @@ class TestRange(OutputCase):
         self.assertAlmostEqual(check['dual_ratio'], .51)
         self.monitor.rebuild_lineups()
         self.assertEqual(collect_deliverable_lines(self.db, ['A'], 1)['A'][0]['id'], row['id'])
+
+    def test_range_uses_configured_quality_unless_explicitly_overridden(self):
+        self.edge = 'https://entry.invalid/'
+        self.cfg.settings['quality']['min_deliverable_height'] = 2160
+        result = probe_m3u8(self.net, self.url, None, allow_range=True)
+        self.assertEqual(result['verdict_reason'], 'below_min_resolution')
+        self.assertFalse(self.net.range_probe._busy)
+        self.assertFalse(self.ranges)
+        result = probe_m3u8(self.net, self.url, None, allow_range=True, quality={'min_deliverable_height': 1080})
+        self.assertAlmostEqual(result['dual_ratio'], .51)
+        self.assertEqual(len(self.ranges), 2)
+
+    def test_hls_and_dash_keep_first_attempt_timing_and_exclude_gate_init_and_key_from_playlist(self):
+        from test_verifier_dash import _dash_net
+
+        dash = _dash_net()
+        hls = dict(self.segments, c=make_ts_video(marker=2, padding=5600), init=b'init', key=bytes(16))
+        hls['live.m3u8'] = (b'#EXTM3U\n#EXT-X-MAP:URI="init"\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n'
+                            b'#EXTINF:2,\na\n#EXTINF:2,\nb\n#EXTINF:2,\nc\n')
+        acquire = self.net.gate.acquire
+
+        def queued(timeout):
+            self.now += .75
+            return acquire(timeout=timeout)
+
+        def respond(request, timeout):
+            url = request.full_url
+            name = url.rsplit('/', 1)[-1]
+            body = dash.fetch_ex(url)[1] if url.startswith('http://x/') else hls[name]
+            first = name in ('a', 'seg-1.cmfv')
+            if first and failure == 'timeout':
+                self.now += 2.8
+                raise TimeoutError
+            short = first and failure == 'short'
+            headers = {'Content-Length': str(len(body) + int(short))}
+            if name.endswith(('.mpd', '.m3u8')) or name in ('init', 'init.cmfv', 'key'):
+                self.now += .1 if name.endswith(('.mpd', '.m3u8')) else .25
+                return Response(url, 200, headers, body, lambda: None, lambda: None)
+            start = self.now
+            return Response(url, 200, headers, body,
+                            lambda: setattr(self, 'now', start + (.05 if first else .2)),
+                            lambda: setattr(self, 'now', start + (2.8 if short else .4)))
+
+        self.net.gate.acquire = queued
+        self.net._opener.open = respond
+        for url, startup in ((self.url, 650), ('http://x/v.mpd', 400)):
+            for failure in (None, 'timeout', 'short'):
+                with (self.subTest(url=url, failure=failure),
+                      patch('app.verifier._aes_cbc_decrypt', side_effect=lambda data, *a, **kw: data)):
+                    result = probe(self.net, url)
+                    self.assertEqual(result['sample_count'], 2 if failure else 3)
+                    self.assertEqual(result['playlist_ms'], 100)
+                    self.assertEqual(result['startup_ms'], None if failure == 'timeout' else startup)
+                    self.assertEqual(result['ttfb_ms'], 200)
+                    self.assertEqual(result['download_ms'], 800 if failure else 1200)
+                    self.assertFalse(self.net.range_probe._busy)
+
+    def test_retry_after_is_bounded_for_seconds_dates_and_invalid_values(self):
+        probe = self.net.range_probe
+        for i, (value, seconds) in enumerate((
+                ('', 3600), ('-9', 3600), ('0', 3600), ('3599', 3600), ('3601', 3601),
+                ('NaN', 3600), ('inf', 3600), ('-inf', 3600), ('1e300', 3600),
+                (float('nan'), 3600), (float('inf'), 3600), (None, 3600),
+                ('86400', 86400), ('86401', 86400), ('9' * 10000, 86400),
+                ('0' * 10000 + '7200', 7200), ('Thu, 01 Jan 1970 02:00:00 GMT', 7200),
+                ('Fri, 31 Dec 9999 23:59:59 GMT', 86400))):
+            with self.subTest(case=i):
+                probe.cooldown(i, {'Retry-After': value})
+                self.assertEqual(probe._until[i] - self.now, seconds)
+                probe.cooldown(i, None)
+                self.assertEqual(probe._until[i] - self.now, seconds)
+
+    def test_concurrent_reverification_excludes_site_wait_and_keeps_last_site_through_range(self):
+        # Real worker threads, site lock and two global permits, with virtual response times.
+        self.cfg.settings['limits'].update(net_concurrency=2, media_concurrency=2)
+        net = NetClient(self.cfg)
+        slow = 'https://other.invalid/live.m3u8'
+        self._add(slow, 'A', **HD)
+        dual = self._add(self.url, 'A', **dict(HD, quality_tier='dual'))
+        self.playlist = self.playlist.replace(b',\n', b',\n' + self.edge.encode())
+        source = threading.local()
+        slow_started, dual_waiting = threading.Event(), threading.Event()
+        dual_last, slow_waiting = threading.Event(), threading.Event()
+        acquire, release = net.range_probe.acquire, net.range_probe.release
+        waits, released_after = [], []
+
+        def respond(request, timeout):
+            if request.full_url in (slow, self.url):
+                source.slow = request.full_url == slow
+                source.index = 0
+                if source.slow:
+                    body = self.playlist.replace(b'EXTINF:2', b'EXTINF:6')
+                    return Response(slow, 200, {'Content-Length': str(len(body))}, body,
+                                    lambda: None, lambda: None)
+            return self.open(request, timeout)
+
+        def take(site, timeout):
+            source.index += 1
+            if source.slow and source.index == 1:
+                acquire(site, timeout)
+                slow_started.set()
+                self.assertTrue(dual_waiting.wait(3))
+            elif not source.slow and source.index == 1:
+                self.assertTrue(slow_started.wait(3))
+                before = self.now
+                dual_waiting.set()
+                acquire(site, timeout)
+                waits.append(self.now - before)
+            elif source.slow:
+                self.assertTrue(dual_last.wait(3))
+                slow_waiting.set()
+                acquire(site, timeout)
+            else:
+                acquire(site, timeout)
+                dual_last.set()
+                self.assertTrue(slow_waiting.wait(3))
+
+        def give_back(site):
+            if not source.slow and source.index == 2:
+                released_after.append(len(self.ranges))
+            release(site)
+
+        net._opener.open = respond
+        net.range_probe.acquire = take
+        net.range_probe.release = give_back
+        stats = Verifier(self.cfg, self.db, net).run_active_reverify()
+        self.assertEqual((stats['batch'], stats['ok'], stats['abnormal']), (2, 2, 0))
+        self.assertGreaterEqual(waits[0], 2.5)
+        self.assertEqual(released_after, [2])
+        row = self.db.query_one('''SELECT s.quality_tier,s.startup_ms,s.base_score,s.score,
+                                  t.playlist_ms,t.ttfb_ms,t.dual_ratio FROM sources s
+                                  JOIN throughput_checks t ON t.source_id=s.id WHERE s.id=?''', (dual,))
+        self.assertEqual((row['playlist_ms'], row['startup_ms'], row['ttfb_ms']), (120, 320, 200))
+        self.assertGreaterEqual(row['base_score'], 600)
+        self.assertEqual(row['score'], round(row['base_score'] * .05))
+        self.assertEqual(row['quality_tier'], 'dual')
+        self.assertAlmostEqual(row['dual_ratio'], .51)
+        self.assertFalse(net.range_probe._busy)
+
+    def test_redirect_retains_only_the_final_site_and_releases_on_rejection_and_cooldown(self):
+        handler = _PinnedRedirectHandler(self.net)
+        handler.parent = Mock()
+        handler.parent.open.side_effect = self.open
+        site = landing_key(self.edge)
+        acquire = self.net.range_probe.acquire
+
+        def queued(target, timeout):
+            if target == site:
+                self.now += 2.6
+            acquire(target, timeout)
+
+        def redirect(request, timeout):
+            if request.full_url == self.url or request.has_header('Range'):
+                return self.open(request, timeout)
+            self.now += .04
+            request.timeout = timeout
+            headers = http.client.HTTPMessage()
+            headers['Location'] = self.edge + request.full_url.rsplit('/', 1)[-1]
+            return handler.http_error_302(request, io.BytesIO(), 302, 'Found', headers)
+
+        self.net._opener.open = redirect
+        self.net.range_probe.acquire = queued
+        self.error = 429
+        result = probe_m3u8(self.net, self.url, None, allow_range=True)
+        self.assertEqual((result['playlist_ms'], result['startup_ms'], result['ttfb_ms']), (120, 360, 240))
+        self.assertEqual(result['verdict_reason'], 'slow')
+        self.assertEqual(len(self.ranges), 2)
+        self.assertEqual(set(self.net.range_probe._until), {site})
+        self.assertFalse(self.net.range_probe._busy)
+        self.error = None
+        self.assertIsNone(self.measure()['dual_ratio'])
+        self.assertEqual(len(self.ranges), 2)
+        self.assertFalse(self.net.range_probe._busy)
+        self.now += 7201
+        self.assertAlmostEqual(self.measure()['dual_ratio'], .51)
+        self.assertFalse(self.net.range_probe._busy)
 
     def test_feedback_preserves_backup_but_failed_range_reverification_revokes_it(self):
         insert_source(self.db, self.url, 'A', container='hls', url_key='a' * 40)

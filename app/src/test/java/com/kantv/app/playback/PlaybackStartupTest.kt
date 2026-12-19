@@ -118,6 +118,8 @@ class PlaybackStartupTest {
         val rotated = primary.copy(uri = "https://media.invalid/rotated")
         assertTrue(store.isCoolingDown(rotated))
         coordinator.updateCandidates(listOf(backup, rotated))
+        assertFalse(engine.backupAvailable)
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
         engine.emit(PlaybackEvent.FirstFrame(session))
         engine.emit(PlaybackEvent.Loading(session))
         assertEquals(25_000L, scheduler.tasks.last().delayMs)
@@ -126,10 +128,43 @@ class PlaybackStartupTest {
         assertEquals(PlaybackUiState.Recovering("news", 1), states.last())
         scheduler.runNextWithDelay(1_000)
         assertEquals(1, engine.reopenCount)
+        assertFalse(engine.backupAvailable)
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
+        engine.emit(PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback))
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
+        now += 15_000
+        scheduler.runNext()
+        assertEquals(PlaybackUiState.Recovering("news", 2), states.last())
+        assertEquals(backup, coordinator.activeRequest())
         assertEquals(routes, engine.playedRequests)
         assertEquals(listOf(primary), failed)
         now += LocalRouteHealthPolicy.HUB_COOLDOWN_MS
         assertFalse(store.isCoolingDown(rotated))
+        scheduler.runNext()
+        assertTrue(engine.backupAvailable)
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        now += 5_500
+        scheduler.runNext()
+        assertEquals(rotated, coordinator.activeRequest())
+    }
+
+    @Test fun automaticErrorsSkipCoolingCandidatesButManualSwitchStillPicksTheNextLine() {
+        store.recordFailure(primary)
+        val third = backup.copy(uri = "https://media.invalid/three", hubUrlKey = "3".repeat(40))
+        coordinator.select(backup)
+        coordinator.updateCandidates(listOf(backup, primary, third))
+        assertTrue(engine.backupAvailable)
+        assertEquals(5_500L, scheduler.tasks.single().delayMs)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
+        assertEquals(third, coordinator.activeRequest())
+        coordinator.updateCandidates(listOf(third, primary))
+        assertFalse(engine.backupAvailable)
+        engine.emit(PlaybackEvent.Error(engine.lastSession, PlaybackErrorKind.TEMPORARY_NETWORK, 2001))
+        assertEquals(PlaybackUiState.Recovering("news", 1), states.last())
+        assertEquals(third, coordinator.activeRequest())
+        assertTrue(coordinator.switchToNextSource())
+        assertEquals(primary, coordinator.activeRequest())
+        assertEquals(listOf(backup), failed)
     }
 
     @Test fun formatRetryGetsOneNewProgressAllowance() {

@@ -51,7 +51,7 @@ class PlaybackCoordinator(
     private var activeRouteSession: RouteSession? = null
     private var desiredPictureMode = PictureMode.FILL
     private var released = false
-    private val healthPolicy = RebufferHealthPolicy(hasBackupSource = { nextStallBackup() != null })
+    private val healthPolicy = RebufferHealthPolicy(hasBackupSource = { hasBackupSource })
     /** Increments on every candidate start, reopen, resume, and session teardown. */
     private var sourceGeneration = 0L
     private var sourceStartedAtMs = 0L
@@ -80,10 +80,8 @@ class PlaybackCoordinator(
         activeRouteSession = session.copy(route = session.route.copy(requests = merged))
         activeRequests = merged
         activeSourceIndex = 0
-        if (previouslyHadBackup != hasBackupSource) {
-            engine?.setHasBackupSource(hasBackupSource)
-            scheduleFirstFrameFallback()
-        }
+        val available = hasBackupSource
+        if (previouslyHadBackup != available) scheduleFirstFrameFallback(available)
         scheduleStallFallbackIfNeeded()
         return true
     }
@@ -113,9 +111,9 @@ class PlaybackCoordinator(
     private var activeChannelId: String? = null
     private var activeRequests: List<PlaybackRequest> = emptyList()
     private var activeSourceIndex = 0
-    private val hasBackupSource get() = activeSourceIndex < activeRequests.lastIndex
+    private val hasBackupSource get() = nextAvailableBackup() != null
     // A catalogue refresh can append the just-failed source again, even when sorted last.
-    private fun nextStallBackup(): Int? = (activeSourceIndex + 1..activeRequests.lastIndex)
+    private fun nextAvailableBackup(): Int? = (activeSourceIndex + 1..activeRequests.lastIndex)
         .firstOrNull { !isSourceCoolingDown(activeRequests[it]) }
 
     private var awaitingLiveRecoveryFrame = false
@@ -472,8 +470,8 @@ class PlaybackCoordinator(
             engine?.recoverToLive(activeSessionId)
             return
         }
-        if (errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE && switchAfterFailure(kind)) return
-        if (errorCode == STALL_ERROR_CODE && switchAfterFailure(kind, nextStallBackup())) return
+        val timeout = errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE || errorCode == STALL_ERROR_CODE
+        if (timeout && switchAfterFailure(kind)) return
         if (engine?.tryAlternative(activeSessionId, kind, errorCode) == true) {
             pendingRecoveryOnResume = false
             sourceGeneration++
@@ -482,7 +480,7 @@ class PlaybackCoordinator(
             scheduleFirstFrameFallback()
             return
         }
-        if (errorCode != STALL_ERROR_CODE && switchAfterFailure(kind)) return
+        if (!timeout && switchAfterFailure(kind)) return
         if (kind == PlaybackErrorKind.AUTHORIZATION || kind == PlaybackErrorKind.UNSUPPORTED_FORMAT) {
             recordAttemptFailure(kind)
             terminalFailure = true
@@ -499,8 +497,8 @@ class PlaybackCoordinator(
         activeRequest()?.let { onSourceAttemptFailed(it, kind) }
     }
 
-    private fun switchAfterFailure(failureKind: PlaybackErrorKind, index: Int? = activeSourceIndex + 1): Boolean {
-        if (index == null || index !in activeRequests.indices) return false
+    private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
+        val index = nextAvailableBackup() ?: return false
         activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
         recordAttemptFailure(failureKind)
         switchToNextSourceInternal(index)
@@ -528,7 +526,6 @@ class PlaybackCoordinator(
         onStateChanged(PlaybackUiState.Loading(request.channelId, openingStage))
         if (notifySourceChange) onActiveSourceChanged(request)
         val player = ensureEngine()
-        player.setHasBackupSource(hasBackupSource)
         scheduleFirstFrameFallback()
         player.play(activeSessionId, request)
     }
@@ -560,7 +557,7 @@ class PlaybackCoordinator(
         stablePlaybackGeneration++
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
-        if (switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK, nextStallBackup())) return
+        if (switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK)) return
         scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
     }
 
@@ -629,12 +626,13 @@ class PlaybackCoordinator(
     }
 
     // Arm on candidate start, not on Loading. A lineup change may change the limit, never the start.
-    private fun scheduleFirstFrameFallback() {
+    private fun scheduleFirstFrameFallback(available: Boolean = hasBackupSource) {
+        engine?.setHasBackupSource(available)
         if (renderedFirstFrame || paused || terminalFailure || pendingRecoveryOnResume || cooldownDueMs != null) return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
         val timeoutMs = when {
-            !hasBackupSource -> LAST_SOURCE_FIRST_FRAME_MS
+            !available -> LAST_SOURCE_FIRST_FRAME_MS
             receivedMediaProgress -> FIRST_FRAME_WITH_PROGRESS_MS
             else -> FIRST_FRAME_WITH_BACKUP_MS
         }

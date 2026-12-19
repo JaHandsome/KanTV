@@ -333,6 +333,7 @@ class Media3PlaybackEngine(
             return
         }
         httpSession?.reset()
+        rebuffered = false
         progress = MediaProgressSignals()
         loadErrorPolicy.renderedFirstFrame = false
         player.seekToDefaultPosition()

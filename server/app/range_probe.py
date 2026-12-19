@@ -4,6 +4,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
@@ -14,6 +15,7 @@ _UNSAFE = re.compile(rb'^[ \t]*#EXT-X-(?:KEY|SESSION-KEY|BYTERANGE|MAP|PART|PREL
                      rb'SERVER-CONTROL|RENDITION-REPORT|SKIP|I-FRAMES-ONLY)', re.I | re.M)
 _ETAG = re.compile(r'"[!#-~]*"')
 _COOLDOWN_S = 3600
+_MAX_COOLDOWN_S = 86400
 
 
 def plain_playlist(body):
@@ -81,6 +83,21 @@ class RangePart:
             raise ValueError('invalid partial response')
 
 
+class RangeSample(AbstractContextManager):
+    """Hold only the last segment's actual site through the optional Range measurement."""
+
+    def __init__(self):
+        self.segment = None
+        self.lease = None
+
+    def __exit__(self, *exc):
+        if self.lease is not None:
+            probe, site = self.lease
+            probe.release(site)
+            self.lease = None
+        self.segment = None
+
+
 class RangeProbe:
     """Shared by verification and throughput workers of one NetClient."""
 
@@ -101,16 +118,19 @@ class RangeProbe:
             self._lock.notify_all()
 
     def cooldown(self, site, headers):
-        retry = headers.get('Retry-After', '').strip() if headers else ''
+        retry = headers.get('Retry-After') if headers else None
+        retry = retry.strip() if isinstance(retry, str) else ''
         if retry.isascii() and retry.isdigit():
-            delay = float(retry)
+            # Skip leading zeros and cap before converting untrusted, arbitrarily long integers.
+            digits = retry.lstrip('0')
+            delay = _MAX_COOLDOWN_S if len(digits) > len(str(_MAX_COOLDOWN_S)) else int(digits or '0')
         else:
             delay = (_date(retry) or 0) - time.time()
-        until = time.monotonic() + max(_COOLDOWN_S, delay)
+        until = time.monotonic() + min(_MAX_COOLDOWN_S, max(_COOLDOWN_S, delay))
         with self._lock:
             self._until[site] = max(self._until.get(site, 0), until)
 
-    def measure(self, net, row, sample, ua, timeout, deadline=None):
+    def measure(self, net, row, sample, ua, timeout, deadline=None, *, lease=None):
         """Only one extra segment per source, no redirects, retries or speculative requests."""
         if not sample or not dual_candidate(row) or net.concurrency < 2:
             return None
@@ -119,9 +139,15 @@ class RangeProbe:
             return None
         site = landing_key(url)
         with self._lock:
-            if site in self._busy or self._until.get(site, 0) > time.monotonic():
+            if self._until.get(site, 0) > time.monotonic():
                 return None
-            self._busy.add(site)
+            if lease is not None:
+                if lease != (self, site) or site not in self._busy:
+                    return None
+            else:
+                if site in self._busy:
+                    return None
+                self._busy.add(site)
         try:
             start = time.monotonic()
             end = start + timeout
@@ -159,4 +185,5 @@ class RangeProbe:
                 self.cooldown(site, None)
             return None
         finally:
-            self.release(site)
+            if lease is None:
+                self.release(site)

@@ -1433,6 +1433,7 @@ class TestQuality(ServerCase):
                 url = 'http://x/v.mpd' if dash else 'https://entry.invalid/master'
                 result = probe(_RoundNet(client, 60, 8, gate), url)
                 self.assertEqual(call.call_count, 5)
+                self.assertEqual(result['playlist_ms'], 200 if dash else 400)
                 self.assertEqual(result['startup_ms'], 525)
                 self.assertEqual(result['ttfb_ms'], 600)
                 if not dash:
@@ -1471,6 +1472,7 @@ class TestQuality(ServerCase):
                 clock.monotonic.side_effect = lambda: now
                 result = probe(_RoundNet(client, 60, 8, gate), 'http://x/v.mpd' if dash else ROOT+'master')
                 self.assertEqual(call.call_count, 6)
+                self.assertEqual(result['playlist_ms'], 400 if dash else 600)
                 # One new playlist, DASH init if applicable, then first media byte.
                 self.assertEqual(result['startup_ms'], 450 if dash else 250)
 

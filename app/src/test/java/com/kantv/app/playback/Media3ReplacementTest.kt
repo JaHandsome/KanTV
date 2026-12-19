@@ -194,6 +194,29 @@ class Media3ReplacementTest {
     }
 
     @Test
+    fun inPlaceRecoveryClearsRebufferEvidenceBeforeTheSeekOnlyForTheActiveSession() {
+        val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
+        engine.field("activeSessionId").setLong(engine, 7)
+        engine.field("activeRequest").set(engine, PlaybackRequest("one", "https://example.invalid/live.m3u8"))
+        engine.field("loadErrorPolicy").set(engine, StartupLoadErrorPolicy())
+        engine.field("rebuffered").setBoolean(engine, true)
+        val calls = mutableListOf<String>()
+        val player = Proxy.newProxyInstance(
+            javaClass.classLoader, arrayOf(ExoPlayer::class.java),
+        ) { _, method, _ ->
+            assertFalse(engine.field("rebuffered").getBoolean(engine))
+            calls += method.name
+            null
+        }
+        engine.field("player").set(engine, player)
+        engine.recoverToLive(6)
+        assertTrue(engine.field("rebuffered").getBoolean(engine))
+        engine.recoverToLive(7)
+        assertEquals(listOf("seekToDefaultPosition", "prepare", "setPlayWhenReady"), calls)
+        assertFalse(engine.field("rebuffered").getBoolean(engine))
+    }
+
+    @Test
     fun seekToLiveKeepsTheItemAndSelectionChangeSilencesItWithoutStopping() {
         val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
         val policy = StartupLoadErrorPolicy().apply {
