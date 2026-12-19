@@ -33,6 +33,8 @@ package com.kantv.app.playback
  * [GRACE_AFTER_FIRST_FRAME_MS] after the first frame is diagnostic-only, one interruption of at
  * least [SINGLE_REBUFFER_LIMIT_MS], or [UNSTABLE_COUNT_IN_WINDOW] counted interruptions, or
  * [UNSTABLE_TOTAL_MS] of counted interruptions inside [WINDOW_MS] declares the candidate unstable.
+ * With a healthy backup the shorter [BACKUP_REBUFFER_LIMIT_MS] applies to both a single stall
+ * and the accumulated time lost in that window.
  *
  * A stutter loop that never fills [WINDOW_MS] on its own is caught by the longer
  * [SUSTAINED_WINDOW_MS] rule instead: [SUSTAINED_COUNT_IN_WINDOW] counted interruptions totalling
@@ -50,7 +52,12 @@ class RebufferHealthPolicy(
     private val sustainedWindowMs: Long = SUSTAINED_WINDOW_MS,
     private val sustainedCountInWindow: Int = SUSTAINED_COUNT_IN_WINDOW,
     private val sustainedTotalMs: Long = SUSTAINED_TOTAL_MS,
+    private val hasBackupSource: () -> Boolean = { false },
 ) {
+    internal val bufferingStartedAtMs: Long? get() = pending?.startedAtMs
+    internal val stallLimitMs: Long
+        get() = if (hasBackupSource()) BACKUP_REBUFFER_LIMIT_MS else singleRebufferLimitMs
+
     enum class RebufferReason {
         /** The player reported a fresh buffering episode after playback had already started. */
         PLAYER_BUFFERING,
@@ -311,12 +318,15 @@ class RebufferHealthPolicy(
         val longest = counted.maxOfOrNull { it.durationMs } ?: 0L
         val total = counted.sumOf { it.durationMs }
         val sustained = countedInWindow(nowMs, sustainedWindowMs)
+        val withBackup = hasBackupSource()
         // The sustained arm is last so a pattern the shorter window already catches keeps the reason it
         // always reported; this arm only adds the verdict the shorter window cannot reach.
         unstableReason = when {
-            longest >= singleRebufferLimitMs -> UnstableReason.SINGLE_LONG_REBUFFER
+            longest >= (if (withBackup) BACKUP_REBUFFER_LIMIT_MS else singleRebufferLimitMs) ->
+                UnstableReason.SINGLE_LONG_REBUFFER
             counted.size >= unstableCountInWindow -> UnstableReason.REPEATED_REBUFFERS
-            total >= unstableTotalMs -> UnstableReason.ACCUMULATED_DURATION
+            total >= (if (withBackup) BACKUP_REBUFFER_LIMIT_MS else unstableTotalMs) ->
+                UnstableReason.ACCUMULATED_DURATION
             sustained.size >= sustainedCountInWindow &&
                 sustained.sumOf { it.durationMs } >= sustainedTotalMs -> UnstableReason.REPEATED_REBUFFERS
             else -> null
@@ -413,16 +423,9 @@ class RebufferHealthPolicy(
         /** Shorter interruptions are discarded entirely: a single short jitter never switches. */
         const val MIN_COUNTED_REBUFFER_MS = 600L
 
-        /**
-         * One user-visible interruption this long justifies testing another candidate.
-         *
-         * Deliberately patient. A stall of a few seconds is a network hiccup that resolves on its
-         * own, and switching candidates is not free: live candidates sit at different live edges, so
-         * the picture jumps. The old 6 s value meant an ordinary hiccup abandoned a working source
-         * and moved the user somewhere else on the timeline, which is exactly what a viewer notices
-         * and dislikes. A stall this long is no longer a hiccup.
-         */
+        /** The last candidate retains the full in-place recovery budget. */
         const val SINGLE_REBUFFER_LIMIT_MS = 25_000L
+        const val BACKUP_REBUFFER_LIMIT_MS = 12_000L
 
         /** Cumulative counted rebuffering inside [WINDOW_MS] that justifies another candidate. */
         const val UNSTABLE_TOTAL_MS = 30_000L
@@ -435,8 +438,7 @@ class RebufferHealthPolicy(
          *
          * [WINDOW_MS] measures one burst; a stutter loop that buffers for 1.5-2.5 s every 15-20 s
          * never puts more than three or four interruptions or ten seconds of loss into any 60 s, and
-         * each episode ends well before the 25 s single-interruption limit or the coordinator's 25 s
-         * stall fallback, so every threshold the shorter window owns stays quiet while the viewer is
+         * each episode ends well before either single-interruption limit. The viewer is
          * interrupted every few seconds for minutes on end. What makes that loop unacceptable is its
          * duty cycle, not the size of any single episode, and a duty cycle is only visible over a
          * window that spans many episodes — hence minutes rather than seconds.

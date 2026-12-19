@@ -62,6 +62,7 @@ DEFAULT_SETTINGS = {
         'dead_probe_every_rounds': 4,
         'probe_read_limit': 512,
         'throughput_enabled': True,
+        'peak_hours_cst': [20, 23],        # 北京时间，起点含、终点不含
         'throughput_concurrency': 3,       # 吞吐轮独立限流，避免整片下载争抢带宽
         'throughput_every_rounds': 2,
         'throughput_extra_candidates': 2,  # 每频道探测 lineups 名额(3)+2 个候补
@@ -268,6 +269,10 @@ def effective_quality_for_channel(settings, channels, channel_key):
 
 def _merge_settings(data):
     settings = _deep_merge(DEFAULT_SETTINGS, data)
+    hours = settings['health']['peak_hours_cst']
+    if not (isinstance(hours, list) and len(hours) == 2
+            and all(type(hour) is int for hour in hours) and 0 <= hours[0] < hours[1] <= 24):
+        raise ValueError('health.peak_hours_cst requires integer hours 0 <= start < end <= 24')
     # 老配置只指定了吞吐门槛时，准入和排线也沿用该值。显式质量门槛优先。
     health = data.get('health', {})
     quality = data.get('quality', {})

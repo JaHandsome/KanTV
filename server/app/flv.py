@@ -49,7 +49,7 @@ def sample_flv(net, url, ua, *, timeout, deadline=None, limit=FLV_MAX_BYTES, cap
     first = timing.get('first_byte')
     stalled = False
     if first is not None:
-        info['ttfb_ms'] = round((first - started) * 1000)
+        info['ttfb_ms'] = round((first - timing.get('request_start', started)) * 1000)
         info['stream_read_ms'] = round((finished - first) * 1000)
         # A large cached GOP followed by silence can appear realtime. When the whole
         # window elapsed, require arrivals spanning at least the minimum sample time.

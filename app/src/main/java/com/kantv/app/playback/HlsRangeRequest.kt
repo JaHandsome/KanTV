@@ -1,9 +1,16 @@
 package com.kantv.app.playback
 
+import java.io.EOFException
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
+import java.net.ProtocolException
 import java.net.URI
 import java.net.URL
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
@@ -14,9 +21,29 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 private const val MIB = 1024 * 1024
+private const val MIN_LIMIT_MS = 300_000L
+private const val MAX_LIMIT_MS = 86_400_000L
+
+internal class HlsRateLimit(val durationMs: Long) : IOException()
+
+internal fun retryAfterMs(value: String?, wallTimeMs: Long = System.currentTimeMillis()): Long {
+    val text = value?.trim()?.takeIf { it.isNotEmpty() } ?: return MIN_LIMIT_MS
+    val delay = if (text.all { it in '0'..'9' }) {
+        (text.toLongOrNull() ?: Long.MAX_VALUE).coerceAtMost(MAX_LIMIT_MS / 1_000) * 1_000
+    } else {
+        try {
+            ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() - wallTimeMs
+        } catch (_: DateTimeParseException) {
+            return MIN_LIMIT_MS
+        }
+    }
+    return delay.coerceIn(MIN_LIMIT_MS, MAX_LIMIT_MS)
+}
+
+private fun URL.origin() = "${protocol.lowercase()}://${host.lowercase()}:${if (port == -1) defaultPort else port}"
 
 // Reject ambiguous validators and length fields, including mixed-case duplicates.
-private fun Map<out String?, List<String>>.header(name: String): String? {
+internal fun Map<out String?, List<String>>.header(name: String): String? {
     var value: String? = null
     for ((key, values) in this) {
         if (!name.equals(key, ignoreCase = true)) continue
@@ -36,6 +63,7 @@ internal class HlsRangeRequest private constructor(
     private val etag: String?,
     private val modified: String?,
 ) {
+    val origin = url.origin()
     val mid = total / 2
     private val size = total - mid
 
@@ -63,8 +91,7 @@ internal class HlsRangeRequest private constructor(
             if (tag == null && modified == null) return null
             val original = httpUrl(originalUri) ?: return null
             val target = httpUrl(finalUri) ?: return null
-            val sameOrigin = original.protocol.equals(target.protocol, true) &&
-                original.host.equals(target.host, true) && original.effectivePort() == target.effectivePort()
+            val sameOrigin = original.origin() == target.origin()
             val headers = requestHeaders.filterKeys { key ->
                 when (key.lowercase()) {
                     "authorization", "proxy-authorization", "cookie" -> sameOrigin
@@ -75,7 +102,7 @@ internal class HlsRangeRequest private constructor(
             return HlsRangeRequest(target, headers, length, tag, modified)
         }
 
-        private fun URL.effectivePort() = if (port == -1) defaultPort else port
+        fun originOf(uri: String): String? = httpUrl(uri)?.origin()
 
         private fun httpUrl(uri: String): URL? = try {
             URI.create(uri).takeIf {
@@ -90,7 +117,7 @@ internal class HlsRangeRequest private constructor(
     }
 
     // Inspect status before opening the stream. DefaultHttpDataSource would skip mid bytes on a 200.
-    fun download(connection: HttpURLConnection): ByteArray? {
+    fun download(connection: HttpURLConnection): ByteArray {
         connection.instanceFollowRedirects = false
         connection.connectTimeout = HttpTimeouts.MEDIA.connectMs
         connection.readTimeout = HttpTimeouts.MEDIA.readMs
@@ -98,25 +125,29 @@ internal class HlsRangeRequest private constructor(
         connection.setRequestProperty("Accept-Encoding", "identity")
         connection.setRequestProperty("Range", "bytes=$mid-${total - 1}")
         connection.setRequestProperty("If-Range", etag ?: requireNotNull(modified))
-        if (connection.responseCode != 206) return null
+        when (connection.responseCode) {
+            403, 429 -> throw HlsRateLimit(retryAfterMs(connection.headerFields.header("Retry-After")))
+            206 -> Unit
+            else -> throw ProtocolException()
+        }
         val response = connection.headerFields
         if (!response.identityEncoded() ||
             response.header("Content-Range") != "bytes $mid-${total - 1}/$total" ||
             response.header("Content-Length")?.let { it.toIntOrNull() != size } == true ||
             etag != null && response.header("ETag")?.let { it != etag } == true ||
             modified != null && response.header("Last-Modified")?.let { it != modified } == true
-        ) return null
+        ) throw ProtocolException()
         check(size <= 8 * MIB)
         val buffer = ByteArray(size)
         connection.inputStream.use { input ->
             var offset = 0
             while (offset < size) {
-                if (Thread.currentThread().isInterrupted) return null
+                if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
                 val count = input.read(buffer, offset, size - offset)
-                if (count <= 0) return null
+                if (count <= 0) throw ProtocolException()
                 offset += count
             }
-            if (input.read() != -1) return null
+            if (input.read() != -1) throw ProtocolException()
         }
         return buffer
     }
@@ -133,8 +164,39 @@ internal class HlsRangeWorker(
     // Keep the slot while Media3 drains a completed tail, including across concurrent renditions.
     private val owner = AtomicReference<Task?>()
 
-    fun start(request: HlsRangeRequest, onFailure: () -> Unit): Task? {
-        val task = Task(request, onFailure)
+    // The engine retains this worker across opens. Store only the actual HTTP origin.
+    private val blockedUntil = mutableMapOf<String, Long>()
+
+    @Synchronized
+    private fun limit(origin: String, nowMs: Long, durationMs: Long): Long {
+        blockedUntil.values.removeAll { it <= nowMs }
+        val deadline = maxOf(blockedUntil[origin] ?: 0L, nowMs + durationMs)
+        blockedUntil[origin] = deadline
+        return deadline
+    }
+
+    @Synchronized
+    fun limitFromMain(origin: String, nowMs: Long, durationMs: Long): Long {
+        val deadline = limit(origin, nowMs, durationMs)
+        owner.get()?.takeIf { it.origin == origin && it.result == null }?.cancel()
+        return deadline
+    }
+
+    @Synchronized
+    fun start(request: HlsRangeRequest, nowMs: () -> Long, onRejection: (IOException) -> Unit): Task? {
+        val until = blockedUntil[request.origin]
+        if (until != null) {
+            val remaining = until - nowMs()
+            if (remaining > 0) {
+                onRejection(HlsRateLimit(remaining))
+                return null
+            }
+            blockedUntil.remove(request.origin)
+        }
+        val task = Task(request) { failure ->
+            if (failure is HlsRateLimit) limit(request.origin, nowMs(), failure.durationMs)
+            onRejection(failure)
+        }
         if (!owner.compareAndSet(null, task)) return null
         return try {
             executor.execute(task.job)
@@ -164,30 +226,38 @@ internal class HlsRangeWorker(
         closer.shutdown()
     }
 
-    inner class Task(request: HlsRangeRequest, onFailure: () -> Unit) {
+    inner class Task(request: HlsRangeRequest, onRejection: (IOException) -> Unit) {
+        val origin = request.origin
         private val active = AtomicReference<HttpURLConnection?>()
         @Volatile private var cancelled = false
         @Volatile var result: ByteArray? = null
             private set
 
         val job = FutureTask<Unit> {
-            val tail = try {
+            try {
                 val connection = connect(request.url)
                 active.set(connection)
-                if (cancelled) null else request.download(connection)
-            } catch (_: Exception) {
-                // All secondary network failures are local to this optimization.
-                null
+                if (!cancelled) {
+                    val tail = request.download(connection)
+                    if (!cancelled) result = tail
+                }
+            } catch (failure: Exception) {
+                // Even a retiring request can have received an authoritative ban. Report it
+                // before disconnect(), which may block while the player moves to the next item.
+                when (failure) {
+                    is HlsRateLimit -> onRejection(failure)
+                    is ProtocolException -> if (!cancelled) onRejection(failure)
+                    is EOFException -> if (!cancelled) onRejection(failure)
+                    // The loader accounts for an unsuccessful tail exactly once, even when
+                    // the main GET finishes while this worker is still disconnecting.
+                    else -> Unit
+                }
             } finally {
                 disconnect()
             }
-            if (!cancelled) {
-                if (tail == null) onFailure() else result = tail
-            }
         }
 
-        val isFinished: Boolean get() = job.isDone
-        val failed: Boolean get() = isFinished && !job.isCancelled && result == null
+        val failed: Boolean get() = job.isDone && result == null
 
         fun cancel() {
             cancelled = true

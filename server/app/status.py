@@ -24,7 +24,7 @@ from app.delivery import (REVERIFY_AFTER_META_PREFIX, active_routes, available_l
                           migration_waiting)
 from app.logutil import get_logger
 from app.schema import URL_KEY_REBUILD_STATS_META
-from app.throughput import THROUGHPUT_REALTIME_RATIO, effective_window_ratio, is_slow_ratio
+from app.throughput import THROUGHPUT_REALTIME_RATIO, assessed_tier, effective_window_ratio
 
 log = get_logger('status')
 
@@ -262,7 +262,8 @@ class StatusProvider(object):
     def _coverage(self):
         with self.cfg.lock:
             ch = self.cfg.channels
-            window = max(1, int(self.cfg.settings['health'].get('throughput_window', 3)))
+            health = self.cfg.settings['health']
+            window = max(1, int(health.get('throughput_window', 3)))
             limit = self.cfg.settings.get('quality', {}).get('max_deliverable_ratio', THROUGHPUT_REALTIME_RATIO)
             max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         grouped, lines, best, qualified = {}, {}, {}, set()
@@ -273,16 +274,15 @@ class StatusProvider(object):
 
         targets = [k for k in (ch.get('channels') or []) if k]
         slow_routes = 0
-        for row in active_routes(self.db, targets, window):
-            ratio = effective_window_ratio(row['ratios'])
-            if row['quality_tier'] == 'slow' or (
-                    row['quality_tier'] not in ('pending', 'rejected')
-                    and is_slow_ratio(ratio, limit, row['container'])):
+        for row in active_routes(self.db, targets, window, recent_checks=True,
+                                 peak_hours_cst=health.get('peak_hours_cst')):
+            row['quality_tier'] = assessed_tier(row, limit)
+            if row['quality_tier'] == 'slow':
                 slow_routes += 1
                 continue
             if row['quality_tier'] in ('pending', 'rejected'):
                 continue
-            if row['quality_tier'] == 'qualified':
+            if row['quality_tier'] in ('qualified', 'dual'):
                 qualified.add(row['id'])
             grouped.setdefault(row['channel_key'], []).append(row)
         for key, rows in grouped.items():

@@ -16,7 +16,7 @@ import time
 
 from app.db import DELIVERABLE_PROFILES, utcnow
 from app.delivery import (collect_deliverable_lines, deliverable_container,
-                          lineup_slot_counts, media3_deliverable_route, migration_waiting, parse_clearkey)
+                          migration_waiting, parse_clearkey)
 from app.hub import Hub
 from app.logutil import get_logger
 from app.parser import clearkey_kid
@@ -39,85 +39,16 @@ class OutputBuilder(object):
 
     # ---------- 数据收集 ----------
     def _collect_items(self, profiles=('direct',)):
-        """收集每频道线路 -> 排序后的 [{name, cat, urls}]（P0 R5 投递隔离）。
-
-        lineups 为主数据源。冷启动没有 lineups，或快照行数已到 max_lines 但 direct
-        不足（其它 profile、死线占着名额）时，按分数补 sources；已经入选的直链保持
-        rank。快照没排满时不补，避免打乱既有次序。两处均按同一口径过滤：
-        status='active' AND av LIKE 'video%'（lineups 只是重排快照，源被判 dead/flaky
-        或改判音频后、下一轮 rebuild_lineups 之前的窗口期内不得投递，见 delivery.py）；
-        NULL 视为不匹配（profile 迁移已回填，回填缺失时由 status._data_invariant 告警；av NULL 正常流程不会以 active 态出现，见 186fa0e reviewer 复核记录）。
-        render_txt/render_m3u 调用方默认只传 ('direct',) —— DRM 源物理隔离在 live.txt 外。
-        """
+        """M3U 仅取 direct 的 HLS，按共享排线规则选主线与备线。"""
         max_lines = int(self.cfg.settings['limits']['max_lines_per_channel'])
         channels = [key for key in (self.cfg.channels.get('channels') or []) if key]
         groups = self.cfg.channels.get('channel_groups') or {}
-        if max_lines <= 0:
-            return []
-        marks = ','.join('?' * len(profiles))
-
-        urls_by_key = {}
-        slot_count = lineup_slot_counts(self.db, channels)
-        allowed = set(profiles)
-
-        def direct_route(row):
-            return media3_deliverable_route(row['container'], row['encryption'], row['drm'],
-                                            row['url']) in ('hls-ts', 'hls-aes128')
-
-        # 先看全部 profile 的 lineups，才能分辨「名额被其它画像占满」和「本来就没排满」。
-        rows = self.db.query(
-            'SELECT l.channel_key AS k, s.url, s.profile, s.container, s.encryption, s.drm '
-            'FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
-            "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
-            'ORDER BY l.channel_key, l.rank')
-        for r in rows:
-            if r['profile'] in allowed and direct_route(r):
-                urls_by_key.setdefault(r['k'], []).append(r['url'])
-
-        # 回退补 sources：没有 lineups，或快照已满但 direct 被滤短。
-        # 已入选直链保持 rank，只追加还没出现的 URL。没排满的频道不补。
-        # 名额按 lineups 表行数计，死线也占名额。
-        short = []
-        seen_short = set()
-        for key in channels:
-            if key in seen_short:
-                continue
-            have = urls_by_key.get(key) or []
-            if len(have) >= max_lines:
-                continue
-            if have and slot_count.get(key, 0) < max_lines:
-                continue
-            seen_short.add(key)
-            short.append(key)
-        if short:
-            key_marks = ','.join('?' * len(short))
-            rows = self.db.query(
-                'SELECT channel_key, url, container, encryption, drm FROM sources WHERE channel_key IN (%s) '
-                "AND status='active' AND av LIKE 'video%%' AND COALESCE(quality_tier,'') NOT IN ('pending','slow','rejected') AND profile IN (%s) "
-                'ORDER BY channel_key, score DESC, id ASC' % (key_marks, marks),
-                tuple(short) + tuple(profiles))
-            grouped = {}
-            for r in rows:
-                if direct_route(r):
-                    grouped.setdefault(r['channel_key'], []).append(r['url'])
-            for key in short:
-                have = list(urls_by_key.get(key) or [])
-                seen_urls = set(have)
-                for url in grouped.get(key, ()):
-                    if url in seen_urls:
-                        continue
-                    have.append(url)
-                    seen_urls.add(url)
-                    if len(have) >= max_lines:
-                        break
-                if have:
-                    urls_by_key[key] = have
-
+        lines = collect_deliverable_lines(self.db, channels, max_lines, profiles, direct_only=True)
         order = {v: i for i, v in enumerate(self.cfg.channels.get('order') or [])}
         gidx = self.cfg.channels.get('group_index') or {}
         items = []
         for key in channels:
-            urls = urls_by_key.get(key) or []
+            urls = [row['url'] for row in lines.get(key, ())]
             if not urls:
                 continue
             items.append({'name': key, 'cat': groups.get(key) or '卫视',
@@ -133,7 +64,7 @@ class OutputBuilder(object):
 
         候选集取数唯一实现为共享叶子 `delivery.collect_deliverable_lines`
         （与 hub 同源：lineups 优先、sources 兜底、profile 过滤、
-        按实测媒体准入，HLS/DASH 不足 max_lines 才补一条 FLV）；
+        按实测媒体准入，主线不足时依次补双连接 HLS 和一条 FLV）；
         本方法只做 PRD 附件 A line 投影与 (group_index, order, name) 频道排序。
         """
         if profiles is None:

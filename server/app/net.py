@@ -29,7 +29,9 @@ from concurrent.futures import FIRST_COMPLETED, as_completed, wait
 from urllib.parse import quote, urljoin, urlparse, urlsplit, urlunparse
 
 from app.config import _compile_private_source_origins
+from app.delivery import landing_key
 from app.logutil import get_logger, redact_url
+from app.range_probe import RangeProbe, range_validator
 
 log = get_logger('net')
 
@@ -362,6 +364,8 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         if scheme != 'http':
             raise NetPolicyError('http handler got %r URL' % (scheme,))
         addrs = self._client._resolve_target(scheme, host, port)
+        if req.has_header('Range'):
+            addrs = addrs[:1]
 
         def factory(host_arg, timeout=None, **kwargs):
             deadline = getattr(req, _DEADLINE_ATTR, None)
@@ -389,6 +393,8 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         if scheme != 'https':
             raise NetPolicyError('https handler got %r URL' % (scheme,))
         addrs = self._client._resolve_target(scheme, host, port)
+        if req.has_header('Range'):
+            addrs = addrs[:1]
 
         def factory(host_arg, timeout=None, **kwargs):
             deadline = getattr(req, _DEADLINE_ATTR, None)
@@ -460,6 +466,8 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
                 'cannot safely close redirect response: %r' % (exc,)) from exc
 
     def http_error_302(self, req, fp, code, msg, headers):
+        if req.has_header('Range'):
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
         # 以下 Location/URI 规范化与 Python 3.9 标准库逐行一致。
         if "location" in headers:
             newurl = headers["location"]
@@ -498,6 +506,9 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
 
         # 关键：只 close，不 drain。慢滴响应体不再能占住 gate。
         self._close_redirect_response(fp)
+        if hasattr(req, 'media_site'):
+            new.media_site = req.media_site
+            new.media_site(new.full_url)
 
         deadline = getattr(req, _DEADLINE_ATTR, None)
         if deadline is None:
@@ -553,8 +564,9 @@ class NetClient(object):
             _PinnedHTTPSHandler(self, self._ssl_ctx),
         )
         # 并发闸门：全局 ≤ net_concurrency（改配置需重启进程生效，见部署说明）
-        self.gate = threading.BoundedSemaphore(
-            int(cfg.settings['limits']['net_concurrency']))
+        self.concurrency = int(cfg.settings['limits']['net_concurrency'])
+        self.gate = threading.BoundedSemaphore(self.concurrency)
+        self.range_probe = RangeProbe()
 
     @property
     def ipv4_only(self):
@@ -649,7 +661,7 @@ class NetClient(object):
         return getattr(r, 'length', None) == 0
 
     def _read_body(self, r, limit, deadline, per_read_timeout, require_complete=False, timing=None,
-                   stream_window_s=None):
+                   stream_window_s=None, cancelled=None):
         """响应体分块读取：每次阻塞读前把 socket 超时收紧到剩余预算内。"""
         expected_length = getattr(r, 'length', None)
         if require_complete and expected_length is not None and expected_length > limit:
@@ -664,7 +676,7 @@ class NetClient(object):
         eof = False
         window_end = None
         while total < limit:
-            if stopping(self):
+            if stopping(self) or (cancelled is not None and cancelled.is_set()):
                 raise InterruptedError('scheduler stopped')
             if self._body_complete(r):
                 eof = True
@@ -720,7 +732,8 @@ class NetClient(object):
         return b''.join(chunks)
 
     def fetch_ex(self, url, ua=None, limit=None, timeout=None, budget_s=None,
-                 require_complete=False, timing=None, redirect_hops=None, stream_window_s=None):
+                 require_complete=False, timing=None, redirect_hops=None, stream_window_s=None,
+                 range_part=None):
         """单次 GET，额外暴露重定向后的**最终 URL**：返回 (status, body, ct, final_url)。
 
         - final_url 取自 ``response.geturl()``；Python 3.9 urllib 默认跟随
@@ -762,39 +775,84 @@ class NetClient(object):
         req = urllib.request.Request(
             safe_url,
             headers={'User-Agent': ua or self.ua, 'Accept-Encoding': 'identity'})
+        if range_part is not None:
+            req.add_header('Range', f'bytes={range_part.start}-{range_part.end}')
+            req.add_header('If-Range', range_part.validator[1])
         # 初始请求携带全局 deadline，重定向链每一跳都会继承它。
         setattr(req, _DEADLINE_ATTR, deadline)
         if redirect_hops is not None:
             req.redirect_hops = redirect_hops
 
+        site = None
         acquired = False
-        try:
+
+        def acquire_gate():
+            nonlocal acquired
             remaining = self._remaining(deadline)
             if remaining <= 0:
                 raise TimeoutError('net budget exhausted before gate')
-            # 闸门等待同样使用剩余预算
             acquired = self.gate.acquire(timeout=remaining)
             if not acquired:
                 raise TimeoutError('net budget exhausted while waiting for gate')
 
+        def media_site(target):
+            # 入口不同的清单可能落到同一 CDN。重定向关闭旧连接后再换站点，
+            # 不跨站持锁，本机等待也不计入源端排队。
+            nonlocal site, acquired
+            new = landing_key(target)
+            if new == site:
+                return
+            switching = site is not None
+            if switching:
+                self.range_probe.release(site)
+                site = None
+                # 新落点的持有者可能正在等全局名额。换站时保持先站点后全局的加锁顺序。
+                self.gate.release()
+                acquired = False
+            before = time.monotonic()
+            self.range_probe.acquire(new, deadline - before)
+            site = new
+            if switching:
+                acquire_gate()
+                timing['request_start'] += time.monotonic() - before
+
+        try:
+            if timing is not None and (require_complete or stream_window_s is not None):
+                req.media_site = media_site
+                media_site(safe_url)
+            acquire_gate()
+
             remaining = self._remaining(deadline)
             if remaining <= 0:
                 raise TimeoutError('net budget exhausted before connect')
-            if stopping(self):
+            if stopping(self) or (range_part is not None and range_part.cancelled.is_set()):
                 raise InterruptedError('scheduler stopped')
+            if timing is not None:
+                timing['request_start'] = time.monotonic()
             # opener.open 的 timeout 不得超过剩余预算
             connect_timeout = min(timeout, remaining)
             with self._opener.open(req, timeout=connect_timeout) as r:
                 status = r.status
                 ct = r.headers.get('Content-Type', '')
                 final_url = r.geturl()
+                if range_part is not None:
+                    try:
+                        range_part.check(status, r.headers)
+                    except ValueError as exc:
+                        raise urllib.error.HTTPError(final_url, status, str(exc), r.headers, None) from exc
                 body = self._read_body(r, limit, deadline, timeout, require_complete, timing,
-                                       stream_window_s)
+                                       stream_window_s, range_part.cancelled if range_part else None)
+                if require_complete and timing is not None:
+                    timing['range_validator'] = range_validator(status, r.headers, len(body))
                 return (status, body, ct, final_url)
         except urllib.error.HTTPError as exc:
+            if site and exc.code in (403, 429):
+                self.range_probe.cooldown(site, exc.headers)
             exc.close()
             raise
         finally:
+            if site:
+                self.range_probe.release(site)
             if acquired:
                 self.gate.release()
 

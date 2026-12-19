@@ -65,6 +65,7 @@ class Media3PlaybackEngine(
     private val httpFactoryCache = RequestHttpFactoryCache()
     private val rangeWorker = HlsRangeWorker()
     private var httpSession: PlaybackHttpSession? = null
+    private var rebuffered = false
 
     /**
      * 玩家自己的 MediaSourceFactory，掛了 DrmSessionManagerProvider。
@@ -151,7 +152,10 @@ class Media3PlaybackEngine(
             override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
                 val sessionId = sessionIdFor(eventTime) ?: return
                 when (state) {
-                    Player.STATE_BUFFERING -> listener(PlaybackEvent.Loading(sessionId))
+                    Player.STATE_BUFFERING -> {
+                        if (playbackRequested && loadErrorPolicy.renderedFirstFrame) rebuffered = true
+                        listener(PlaybackEvent.Loading(sessionId))
+                    }
                     Player.STATE_READY -> listener(PlaybackEvent.Ready(sessionId))
                     Player.STATE_ENDED -> listener(PlaybackEvent.Ended(sessionId))
                 }
@@ -290,6 +294,8 @@ class Media3PlaybackEngine(
     }
 
     override fun play(sessionId: Long, request: PlaybackRequest) {
+        // AdaptivePlaybackEngine gives a retry a fresh private id and the same request object.
+        val recovery = recoveryLiveConfiguration(request)
         playbackRequested = true
         activeSessionId = sessionId
         firstFrameSessionGate.begin(sessionId, SystemClock.elapsedRealtime())
@@ -307,17 +313,25 @@ class Media3PlaybackEngine(
                     .build(),
             )
             .build()
-        forceHlsForActiveSession = false
-        open(request)
+        forceHlsForActiveSession = recovery != null && forceHlsForActiveSession
+        open(request, liveConfiguration = recovery)
     }
 
     override fun reopen(sessionId: Long) {
         if (sessionId != activeSessionId) return
-        activeRequest?.let { open(it, reopened = true) }
+        activeRequest?.let { open(it, reopened = true, liveConfiguration = recoveryLiveConfiguration(it)) }
     }
 
     override fun recoverToLive(sessionId: Long) {
-        if (sessionId != activeSessionId || activeRequest?.isFlv() == true) return
+        val request = activeRequest ?: return
+        if (sessionId != activeSessionId || request.isFlv()) return
+        val recovery = recoveryLiveConfiguration(request)
+        if (recovery != null && player.currentMediaItem?.liveConfiguration != recovery) {
+            // HlsMediaSource cannot update liveConfiguration in place. Rebuild only when
+            // the previous window supports a safer target. Otherwise keep the normal seek.
+            open(request, reopened = true, liveConfiguration = recovery)
+            return
+        }
         httpSession?.reset()
         progress = MediaProgressSignals()
         loadErrorPolicy.renderedFirstFrame = false
@@ -403,7 +417,31 @@ class Media3PlaybackEngine(
         player.release()
     }
 
-    private fun open(request: PlaybackRequest, reopened: Boolean = false) {
+    private fun recoveryLiveConfiguration(request: PlaybackRequest): MediaItem.LiveConfiguration? {
+        val session = httpSession ?: return null
+        if (activeRequest !== request || request.isFlv() || request.drm != null ||
+            (!forceHlsForActiveSession && !request.isHls())
+        ) return null
+        val range = session.policy ?: return null
+        if (!rebuffered) {
+            val mode = range.modeAt(session.nowMs())
+            if (mode != HlsRangePolicy.Mode.PROBING && mode != HlsRangePolicy.Mode.DUAL) return null
+        }
+        val timeline = player.currentTimeline
+        if (timeline.windowCount != 1) return null
+        val window = timeline.getWindow(0, Timeline.Window())
+        if (window.mediaItem.mediaId != "$activeSessionId:$openGeneration" || !window.isDynamic || !window.isLive) {
+            return null
+        }
+        return weakHlsLiveConfiguration(window.durationMs, window.liveConfiguration?.targetOffsetMs ?: C.TIME_UNSET)
+    }
+
+    private fun open(
+        request: PlaybackRequest,
+        reopened: Boolean = false,
+        liveConfiguration: MediaItem.LiveConfiguration? = null,
+    ) {
+        rebuffered = false
         httpSession?.close()
         httpSession = null
         // Every explicit open (including a format retry) owns exactly one original MediaItem.
@@ -431,6 +469,7 @@ class Media3PlaybackEngine(
             .setMediaId("$observedSessionId:$observedGeneration")
             .setUri(request.uri)
             .apply { request.mimeType?.let(::setMimeType) }
+            .apply { liveConfiguration?.let(::setLiveConfiguration) }
             .build()
         val useHls = !request.isFlv() && (forceHlsForActiveSession || request.isHls())
         debugLog(
@@ -676,6 +715,18 @@ internal fun Context.hasPlaybackNetwork(): Boolean {
 internal fun PlaybackRequest.isHls(): Boolean =
     mimeType?.contains("mpegurl", ignoreCase = true)
         ?: uri.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+
+/** Leave the oldest part of the sliding playlist unused and respect larger server hold-backs. */
+internal fun weakHlsLiveConfiguration(windowMs: Long, currentTargetMs: Long): MediaItem.LiveConfiguration? {
+    if (windowMs < 20_000L) return null
+    val targetMs = minOf(15_000L, windowMs - 8_000L)
+    if (currentTargetMs !in 0L..targetMs) return null
+    return MediaItem.LiveConfiguration.Builder()
+        .setTargetOffsetMs(targetMs)
+        .setMinOffsetMs(10_000L)
+        .setMaxOffsetMs(minOf(30_000L, windowMs - 6_000L))
+        .build()
+}
 
 /** Media3 asks for a retry count when starting a load and for a delay when that load fails. */
 @OptIn(UnstableApi::class)

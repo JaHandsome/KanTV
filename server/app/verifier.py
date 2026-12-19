@@ -21,7 +21,8 @@ from app.delivery import (REVERIFY_AFTER_META_PREFIX, active_routes, available_l
 from app.config import DEFAULT_RULES, DEFAULT_SETTINGS, effective_quality_for_channel, throughput_max_bytes
 from app.db import delivery_profile, iso_plus_hours, iso_plus_seconds, query_in_batches, utcnow
 from app.throughput import (THROUGHPUT_CLEAN_RATIO, THROUGHPUT_REALTIME_RATIO, is_slow_ratio,
-                            is_slow_window, is_transport_reason, throughput_factor)
+                            dual_qualified, is_slow_window, is_transport_reason, queue_factor, throughput_factor)
+from app.range_probe import plain_playlist
 from app.logutil import get_logger, redact_exc
 from app.net import (NetClient, NetBodyLimitError, completed_probes, ipv6_disabled,
                      retryable_status, stopping)
@@ -667,6 +668,7 @@ def _sample(net, url, ua, size, deadline, timing=None):
         _, body, _, final = _fetch_ex(net, url, ua, size)
         if len(body) >= size:
             raise NetBodyLimitError('partial sample')
+    started = timing.get('request_start', started)
     elapsed = time.monotonic() - started
     if not body:
         raise ValueError('empty segment')
@@ -705,13 +707,20 @@ def _metrics(out, samples, expected, started, first_timing):
     out['sample_count'] = len(measured)
     # 首片首字节覆盖清单、重定向和必要的初始化请求，剔除本机媒体槽排队。
     first_byte = first_timing.get('first_byte')
+    if started is not None and 'request_start' in first_timing:
+        out['playlist_ms'] = round((first_timing['request_start'] - started) * 1000)
     out['startup_ms'] = (round((first_byte - started) * 1000)
                          if samples and started is not None and first_byte is not None else None)
     if measured:
         out['ttfb_ms'] = max((s['ttfb'] for s in measured if s['ttfb'] is not None), default=None)
         out['host'] = measured[-1]['host']
         duration = sum(s['ms'] for s in measured)
-        out['ratio'] = sum(s['elapsed'] for s in measured) / duration
+        elapsed = sum(s['elapsed'] for s in measured)
+        out['ratio'] = elapsed / duration
+        out['media_duration_ms'] = duration
+        out['download_ms'] = round(elapsed)
+        if all(s['ttfb'] is not None for s in measured):
+            out['transfer_ms'] = max(0, round(elapsed - sum(s['ttfb'] for s in measured)))
         out['bitrate_kbps'] = int(sum(s['size'] for s in measured) * 8 / duration)
     for a, b in zip(samples, samples[1:]):
         if a['idx'] + 1 == b['idx'] and a['uri'] != b['uri'] and a['sha'] == b['sha']:
@@ -726,7 +735,8 @@ def _measurement(idx, uri, data, ms, elapsed, first, final):
                 ms=ms, elapsed=elapsed, ttfb=first, host=urlkey.host(final))
 
 
-def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, quality=None):
+def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, quality=None,
+               allow_range=False):
     """Select a video rendition, then inspect up to three complete adjacent segments."""
     net, round_deadline, started = _playlist_net(net)
     variant = {}
@@ -740,6 +750,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
     if not pl.startswith(b'#EXTM3U'):
         return {'alive': False, 'why': '非m3u8'}
     # ★ base 必须用【最终 URL】（302 落点）：否则带会话/签名的重定向源分片全部 403。
+    allow_range = allow_range and len(pl) < limit and plain_playlist(pl)
     cur, depth, codecs_all = (final or url), 0, []
     # 循环检测：请求 URL 与 _fetch_ex 的 final_url 都计入（自引用 / A->B->A）
     seen = {req_url, cur}
@@ -766,6 +777,7 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
         pl = pl.removeprefix(b'\xef\xbb\xbf')
         if not pl.startswith(b'#EXTM3U'):
             return {'alive': False, 'why': '变体非m3u8'}
+        allow_range = allow_range and len(pl) < limit and plain_playlist(pl)
         # 每级跟随都更新 base 到该级的最终 URL（多级 master 同样可能 302）
         cur = final or nxt
         if cur != nxt and cur in seen:
@@ -785,12 +797,18 @@ def probe_m3u8(net, url, ua, limit=393216, aes_probe_bytes=None, capture=None, q
                 return _fail_result(exc)
         else:
             started += waited_s
-        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, started)
+        sample = []
+        eligible = allow_range and len(pl) < limit and plain_playlist(pl)
+        out = _hls_samples(media, cur, pl, ua, deadline, aes_probe_bytes, capture, started,
+                           sample if eligible else None)
         if not out.get('alive'):
             return out
         out.update(codecs=codecs_all, declared_width=variant.get('width'),
                    declared_height=variant.get('height'))
         out['fps'] = out.get('fps') or variant.get('fps')
+        if sample and _quality_reason(out, quality) == 'slow':
+            raw = media.net
+            out['dual_ratio'] = raw.range_probe.measure(raw, out, sample[0], ua, media.timeout, deadline)
         if audio_url and out.get('has_video') and not out.get('has_audio'):
             # Separate audio renditions must also contain live, downloadable media.
             try:
@@ -865,7 +883,7 @@ def _hls_init(net, base, ua, mapping):
     return _aes_cbc_decrypt(data, aes['key'], aes['iv']) if aes else data
 
 
-def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=None):
+def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=None, range_sample=None):
     settings = _settings_from_net(net)
     pl = pl.removeprefix(b'\xef\xbb\xbf')
     if not pl.startswith(b'#EXTM3U') or b'#EXT-X-STREAM-INF' in pl:
@@ -920,10 +938,12 @@ def _hls_samples(net, cur, pl, ua, deadline, aes_probe_bytes, capture, started=N
             facts['key_present'] = True
         uri = urljoin(cur, net.enc(segs[idx]))
         try:
-            data, elapsed, first, final = _sample(net, uri, ua, size, deadline,
-                                                 first_timing if not samples else None)
+            timing = first_timing if not samples else {}
+            data, elapsed, first, final = _sample(net, uri, ua, size, deadline, timing)
             duration = durations[idx] if durations[idx] is not None else target_ms
             measurement = _measurement(idx, uri, data, duration, elapsed, first, final)
+            if range_sample is not None and idx == len(segs) - 1 and timing.get('range_validator'):
+                range_sample.append((final, data, duration, timing['range_validator']))
             captured = data if capture is not None else None
             if aes:
                 try:
@@ -1214,7 +1234,7 @@ def probe_flv(net, url, ua, limit=FLV_MAX_BYTES, capture=None, quality=None):
 
 
 def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_bytes=None,
-          expect_drm=None, expect_kid=None, container=None, quality=None):
+          expect_drm=None, expect_kid=None, container=None, quality=None, allow_range=False):
     """入口探测（P0 R2：第一道为 scheme 前置拦截）。
 
     1) scheme ∈ rules.unsupported_schemes -> {'unsupported':True,...}（不发起任何网络请求）；
@@ -1251,7 +1271,8 @@ def probe(net, url, ua=None, limit=393216, unsupported_schemes=None, aes_probe_b
         r['type'] = 'DASH'
         r['container'] = r.get('container') or 'dash'
         return r
-    r = probe_m3u8(net, url, ua, limit=limit, aes_probe_bytes=aes_probe_bytes, quality=quality)
+    r = probe_m3u8(net, url, ua, limit=limit, aes_probe_bytes=aes_probe_bytes, quality=quality,
+                   allow_range=allow_range)
     r['type'] = 'HLS'
     r['container'] = r.get('container') or 'hls'
     return r
@@ -1301,7 +1322,7 @@ def _quality_reason(result, quality):
         return reason
     if (result.get('bitrate_kbps') or 0) < q['min_video_bitrate_kbps']:
         return 'low_bitrate'
-    if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio'], container):
+    if is_slow_ratio(result.get('ratio'), q['max_deliverable_ratio'], container) and not dual_qualified(result):
         return 'slow'
     return ''
 
@@ -1376,7 +1397,8 @@ def media_score(result, host):
     base += min(20, max(0, ChannelParser.host_score(host) // 5))
     base = max(1, min(1000, base))
     container = result.get('container') or _CONTAINER_BY_TYPE.get(result.get('type'))
-    return base, round(base * throughput_factor(result.get('ratio'), container))
+    wait = max(result.get('ttfb_ms') or 0, result.get('playlist_ms') or 0)
+    return base, round(base * throughput_factor(result.get('ratio'), container) * queue_factor(wait))
 
 
 def _has_clearkey(raw, kid):
@@ -1426,6 +1448,16 @@ def classify_verdict(result, client_caps, quality=None):
     else:
         verdict = 'fail'
     return verdict, profile, reason, caps_required
+
+
+def _record_throughput(conn, sid, now, result):
+    conn.execute("""INSERT INTO throughput_checks(source_id,ts,ratio,ok,reason,
+                    seg_duration_ms,download_ms,ttfb_ms,playlist_ms,transfer_ms,dual_ratio)
+                    VALUES (?,?,?,1,'verify',?,?,?,?,?,?)""",
+                 (sid, now, result['ratio'], result.get('media_duration_ms'),
+                  result.get('download_ms', result.get('stream_read_ms')),
+                  result.get('ttfb_ms'), result.get('playlist_ms'),
+                  result.get('transfer_ms', result.get('stream_read_ms')), result.get('dual_ratio')))
 
 
 class Verifier(object):
@@ -1517,7 +1549,7 @@ class Verifier(object):
         if conn.execute("SELECT 1 FROM sources WHERE id=? AND status='blacklisted' "
                         "AND verdict_reason LIKE 'manual-offline:%'", (source['id'],)).fetchone():
             return None
-        now = utcnow()
+        now = result.get('_measured_at') or utcnow()
         alive = bool(result.get('alive'))
         av = result.get('av')
         note = (result.get('note') or result.get('why') or '')[:80]
@@ -1595,6 +1627,12 @@ class Verifier(object):
                 saved = conn.execute('SELECT value FROM meta WHERE key=?', (retry_key,)).fetchone()
                 streak = int(saved[0] if saved and saved[0] else 0) + 1
                 if streak < 3:
+                    if _src('quality_tier') == 'dual' and verdict_reason == 'slow':
+                        # 仍给复验确认机会，但新实测不及格时不能继续用旧的双连接凭据。
+                        _record_throughput(conn, sid, now, result)
+                        conn.execute("UPDATE sources SET quality_tier='slow' WHERE id=?", (sid,))
+                        if self._record_flags is not None:
+                            self._record_flags['media_cleared'] = True
                     # FLV 的验证时间同时是投递凭据。确认期间保留它，单用复验时间排队。
                     if container != 'flv':
                         before_clear = conn.total_changes
@@ -1625,6 +1663,8 @@ class Verifier(object):
             host = result.get('host') or urlkey.host(source['url'])
             base, score = media_score(effective, host)
             tier = 'qualified' if verdict == 'ok' else 'rejected'
+            if verdict == 'ok' and dual_qualified(effective):
+                tier = 'dual'
             if verdict == 'need_client_cap' and not _quality_reason(effective, quality):
                 tier = 'qualified'
             conn.execute("""UPDATE sources SET width=?,height=?,fps=?,bitrate_kbps=?,
@@ -1638,10 +1678,7 @@ class Verifier(object):
                                                'av_pts_skew_ms', 'audio_pts_jumps'))
                 + (label, tier, now, base, score, sid))
             if result.get('ratio') is not None:
-                conn.execute("""INSERT INTO throughput_checks(source_id,ts,ratio,ok,reason,
-                                seg_duration_ms,download_ms) VALUES (?,?,?,1,'verify',?,?)""",
-                             (sid, now, result['ratio'], result.get('media_duration_ms'),
-                              result.get('stream_read_ms')))
+                _record_throughput(conn, sid, now, result)
             if result.get('host'):
                 conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
                              ('landing:' + str(sid), landing_key(host)))
@@ -1757,14 +1794,15 @@ class Verifier(object):
         keys = list(out)
         for start in range(0, len(keys), 500):
             grouped = {}
-            for row in active_routes(self.db, keys[start:start + 500], window):
+            for row in active_routes(self.db, keys[start:start + 500], window,
+                                     peak_hours_cst=h.get('peak_hours_cst')):
                 if row['quality_tier'] in ('pending', 'slow', 'rejected'):
                     continue
                 grouped.setdefault(row['channel_key'], []).append(row)
             for key, rows in grouped.items():
                 picked = select_lines(rows, limit if limit >= 0 else len(rows), diversify=False)
-                out[key] = sum(not is_slow_window(r['ratios'], min(realtime, THROUGHPUT_CLEAN_RATIO),
-                                                  r['container']) for r in picked)
+                out[key] = sum(r['quality_tier'] != 'dual' and not is_slow_window(
+                    r['ratios'], min(realtime, THROUGHPUT_CLEAN_RATIO), r['container']) for r in picked)
         return out
 
     def _target_channels(self):
@@ -2085,6 +2123,8 @@ class Verifier(object):
                 r = probe(net, row['url'], ua, limit=probe_limit,
                           unsupported_schemes=schemes, aes_probe_bytes=probe_bytes,
                           expect_drm=row['drm'], expect_kid=row['kid'], container=row['container'],
+                          allow_range=(not row['drm'] and not row['encryption'] and not row['keyformat']
+                                       and self.cfg.settings['health'].get('throughput_enabled', True)),
                           quality=effective_quality_for_channel(self.cfg.settings, self.cfg.channels,
                                                                 row['channel_key']))
             except _RoundExpired:
@@ -2096,7 +2136,7 @@ class Verifier(object):
             finished = time.monotonic()
             if finished >= deadline:
                 return None  # 整轮耗尽预算不能作为单源失败证据
-            return row, r, int((finished - t0) * 1000)
+            return row, dict(r, _measured_at=utcnow()), int((finished - t0) * 1000)
 
         results = []
         ex = ThreadPoolExecutor(max_workers=concurrency)

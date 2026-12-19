@@ -1,9 +1,11 @@
 package com.kantv.app.playback
 
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -92,7 +94,87 @@ class Media3ReplacementTest {
         assertEquals(1_500, profile.playbackBufferMs)
         assertEquals(5_500, profile.rebufferMs)
         assertFalse(open.contains("setLiveTargetOffsetMs"))
-        assertFalse(open.contains("setLiveConfiguration"))
+        assertTrue(open.contains("liveConfiguration: MediaItem.LiveConfiguration? = null"))
+        assertTrue(open.contains("liveConfiguration?.let(::setLiveConfiguration)"))
+        assertEquals(1, open.split("setLiveConfiguration").size - 1)
+    }
+
+    @Test
+    fun weakLiveTargetLeavesRoomInsideThePlaylistAndNeverShortensALongerHoldback() {
+        assertNull(weakHlsLiveConfiguration(C.TIME_UNSET, 6_000))
+        assertNull(weakHlsLiveConfiguration(19_999, 6_000))
+        assertNull(weakHlsLiveConfiguration(40_000, C.TIME_UNSET))
+        assertNull(weakHlsLiveConfiguration(40_000, 18_000))
+        val small = checkNotNull(weakHlsLiveConfiguration(20_000, 6_000))
+        assertEquals(10_000L, small.minOffsetMs)
+        assertEquals(12_000L, small.targetOffsetMs)
+        assertEquals(14_000L, small.maxOffsetMs)
+        assertNull(weakHlsLiveConfiguration(20_000, 15_000))
+        assertEquals(15_000L, weakHlsLiveConfiguration(25_000, 15_000)?.targetOffsetMs)
+        val big = checkNotNull(weakHlsLiveConfiguration(90_000, 12_000))
+        assertEquals(15_000L, big.targetOffsetMs)
+        assertEquals(30_000L, big.maxOffsetMs)
+        assertTrue(big.maxOffsetMs < BufferProfile.UPSTREAM_BASELINE.maxBufferMs)
+    }
+
+    @Test
+    fun onlyWeakRetriesOfTheCurrentHlsLiveItemGetExtraHeadroom() {
+        val engine = withoutAndroidConstructor(Media3PlaybackEngine::class.java)
+        val worker = HlsRangeWorker()
+        val http = PlaybackHttpSession(emptyMap(), worker, { _, _ -> error("unused") }, { 123L })
+        try {
+            val request = PlaybackRequest("one", "https://example.invalid/live.m3u8")
+            engine.field("activeRequest").set(engine, request)
+            engine.field("activeSessionId").setLong(engine, 7)
+            engine.field("openGeneration").setLong(engine, 3)
+            engine.field("httpSession").set(engine, http)
+            val method = engine.javaClass.getDeclaredMethod("recoveryLiveConfiguration", PlaybackRequest::class.java)
+                .apply { isAccessible = true }
+            fun recovery(candidate: PlaybackRequest = request) =
+                method.invoke(engine, candidate) as MediaItem.LiveConfiguration?
+
+            // Startup, a healthy retry and switching away must not even read the timeline.
+            assertNull(recovery())
+            http.firstFrame(123)
+            assertNull(recovery())
+            engine.field("rebuffered").setBoolean(engine, true)
+            assertNull(recovery(request.copy()))
+            for (other in listOf(
+                request.copy(hubRoute = "flv"),
+                request.copy(mimeType = "application/dash+xml"),
+                request.copy(drm = DrmRequest("unused", "{}")),
+            )) {
+                engine.field("activeRequest").set(engine, other)
+                assertNull(recovery(other))
+            }
+            engine.field("activeRequest").set(engine, request)
+            var owner = "7:2"
+            var live = true
+            val player = Proxy.newProxyInstance(
+                javaClass.classLoader, arrayOf(ExoPlayer::class.java),
+            ) { _, call, _ ->
+                assertEquals("getCurrentTimeline", call.name)
+                val item = MediaItem.Builder().setMediaId(owner).build()
+                val config = MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(6_000).build()
+                SinglePeriodTimeline(
+                    C.TIME_UNSET, C.TIME_UNSET, C.TIME_UNSET, C.TIME_UNSET,
+                    45_000_000, 0, 39_000_000, true, live, false, null, item, if (live) config else null,
+                )
+            }
+            engine.field("player").set(engine, player)
+            assertNull(recovery())
+            owner = "7:3"
+            live = false
+            assertNull(recovery())
+            live = true
+            assertEquals(15_000L, recovery()?.targetOffsetMs)
+            engine.field("rebuffered").setBoolean(engine, false)
+            http.probe()
+            assertEquals(15_000L, recovery()?.targetOffsetMs)
+        } finally {
+            http.close()
+            worker.release()
+        }
     }
 
     @Test

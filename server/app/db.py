@@ -172,6 +172,8 @@ class Database(object):
                     schema._apply_ddl_v13(self.conn)
                 elif version == 14:
                     schema._apply_ddl_v14(self.conn)
+                elif version == 15:
+                    schema._apply_ddl_v15(self.conn)
                 post = schema._MIGRATION_POST.get(version)
                 if post:
                     post(self.conn, settings)     # 版本后置钩子（v5 回填 + 碰撞消解）

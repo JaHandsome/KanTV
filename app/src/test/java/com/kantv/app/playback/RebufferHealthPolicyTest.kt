@@ -9,6 +9,46 @@ import org.junit.Test
 
 class RebufferHealthPolicyTest {
     @Test
+    fun backupBudgetCountsCompletedStallsInOneMinuteAndKeepsTheGraceWindow() {
+        var backup = true
+        val policy = RebufferHealthPolicy(hasBackupSource = { backup })
+        policy.beginSource(1, 1, 0)
+        policy.onEvent(PlaybackEvent.FirstFrame(1), 0)
+        fun episode(start: Long, duration: Long): RebufferHealthPolicy.Verdict {
+            policy.onEvent(PlaybackEvent.Loading(1), start)
+            return policy.onEvent(PlaybackEvent.Ready(1), start + duration)
+        }
+        assertFalse(episode(100, 7_000).unstable)
+        assertFalse(episode(8_000, 2_500).unstable)
+        assertFalse(episode(12_000, 2_500).unstable)
+        assertFalse(episode(80_000, 6_000).unstable)
+        assertFalse(episode(90_000, 5_999).unstable)
+        backup = false
+        assertEquals(25_000L, policy.stallLimitMs)
+        assertFalse(episode(100_000, 4_000).unstable)
+        backup = true
+        assertEquals(12_000L, policy.stallLimitMs)
+        val verdict = episode(110_000, 1_000)
+        assertEquals(RebufferHealthPolicy.UnstableReason.ACCUMULATED_DURATION, verdict.unstableReason)
+        assertEquals(16_999L, verdict.countedRebufferMs)
+        assertEquals(4, verdict.countedRebuffer)
+    }
+
+    @Test
+    fun twelveSecondsInOneEpisodeNeedsABackupToBeUnstable() {
+        for (backup in listOf(true, false)) {
+            val policy = RebufferHealthPolicy(hasBackupSource = { backup })
+            policy.beginSource(1, 1, 0)
+            policy.onEvent(PlaybackEvent.FirstFrame(1), 0)
+            policy.onEvent(PlaybackEvent.Loading(1), 10_000)
+            val verdict = policy.onEvent(PlaybackEvent.VideoProgress(1, 123), 22_000)
+            assertEquals(backup, verdict.unstable)
+            assertEquals(if (backup) RebufferHealthPolicy.UnstableReason.SINGLE_LONG_REBUFFER else null, verdict.unstableReason)
+            assertEquals(12_000L, verdict.event?.durationMs)
+        }
+    }
+
+    @Test
     fun repeatedLoadingInsideOneEpisodeDoesNotRestartTheMeasurement() {
         val policy = RebufferHealthPolicy()
         policy.beginSource(sessionId = 7L, generation = 3L, nowMs = 0L)

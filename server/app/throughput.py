@@ -6,6 +6,7 @@
 抽为本叶子模块并改为公开名（原私有名随本次重构一并改名，无兼容出口）。
 """
 import statistics
+from datetime import datetime, timedelta, timezone
 
 # 传输层异常名白名单（probe_alive 无 .code 时 reason = type(e).__name__）。
 #
@@ -88,3 +89,79 @@ def throughput_window_factor(ratios, realtime_ratio=THROUGHPUT_REALTIME_RATIO, c
     if is_slow_ratio(ratio, realtime_ratio, container):
         return THROUGHPUT_FACTORS[-1][1]
     return throughput_factor(ratio, container)
+
+
+def peak_start(now, hours):
+    """UTC 起点。一天内的北京时间窗口可跨 UTC 日期。"""
+    instant = datetime.fromisoformat(now)
+    local = instant.astimezone(timezone(timedelta(hours=8)))
+    if hours[0] <= local.hour < hours[1]:
+        start = local.replace(hour=hours[0], minute=0, second=0, microsecond=0)
+        return start.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return None
+
+
+def queue_factor(latency_ms):
+    if latency_ms >= 4500:
+        return .04
+    if latency_ms >= 2500:
+        return .20
+    return 1.
+
+
+def severe_sample(row):
+    threshold = 1.50 if row['container'] == 'flv' else 1.15
+    return any(value >= threshold for value in row.get('recent_ratios', ()))
+
+
+def score_factor(row, realtime):
+    """窗口决定基准，近两次内的严重排队或超实时优先降权，避免一次好转即抢回主线。"""
+    ratios, container = row['ratios'], row['container']
+    factor = throughput_window_factor(ratios, realtime, container)
+    if severe_sample(row):
+        factor = min(factor, .10)
+    return factor * queue_factor(row['queue_ms'])
+
+
+def dual_media(row):
+    """双连接补位不沿用个别频道放宽的分辨率门槛。"""
+    return (row.get('container') in ('hls', 'm3u8') and not row.get('encryption')
+            and not row.get('drm') and not row.get('keyformat')
+            and (row.get('height') or 0) >= 1080 and (row.get('width') or 0) > 0
+            and row.get('has_audio') == 1 and (row.get('bitrate_kbps') or 0) >= 450)
+
+
+def dual_candidate(row):
+    return (dual_media(row) and .95 <= (row.get('ratio') or 0) <= 2.2
+            and row.get('ttfb_ms') is not None and 0 <= row['ttfb_ms'] < 1500
+            and (row.get('playlist_ms') or 0) < 1500)
+
+
+def dual_qualified(row):
+    return (row.get('dual_ratio') is not None and 0 < row['dual_ratio'] <= .80
+            and row.get('latest_ok', 1) and dual_candidate(row))
+
+
+def assessed_tier(row, limit):
+    """单次异动先扣分。已撤线或双连接备线须连续两次单连接达标才能回主线。"""
+    tier = row['quality_tier']
+    ratios = row['ratios']
+    if tier in ('pending', 'rejected'):
+        return tier
+    if not ratios:
+        return 'slow' if tier == 'dual' else tier
+    if dual_qualified(row):
+        return 'dual'
+    container = row['container']
+    slow = is_slow_window(ratios, limit, container)
+    recent = row['recent_ratios']
+    if tier in ('slow', 'dual'):
+        if (slow or row['queue_ms'] >= 2500
+                or any(is_slow_ratio(v, limit, container) for v in recent)
+                or (len(recent) < 2 and not row['verified_sample'])):
+            return 'slow'
+        return 'qualified'
+    confirmed = len(recent) == 2 and all(is_slow_ratio(v, limit, container) for v in recent)
+    if slow and (row['verified_sample'] or confirmed):
+        return 'slow'
+    return tier

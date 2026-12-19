@@ -62,7 +62,7 @@ object LocalRouteHealthPolicy {
         append(value.length).append(':').append(value)
     }
 
-    private fun fingerprint(request: PlaybackRequest): String {
+    internal fun fingerprint(request: PlaybackRequest): String {
         val key = request.hubUrlKey
         if (request.routeSourceKind != RouteSourceKind.HUB || key.isNullOrBlank()) {
             return sourceFingerprint(request)
@@ -109,6 +109,12 @@ class LocalRouteHealthStore internal constructor(
         val channel = requests.firstOrNull()?.channelId ?: return requests
         val state = synchronized(this) { states[channel] }
         return LocalRouteHealthPolicy.order(requests, state, clock())
+    }
+
+    fun isCoolingDown(request: PlaybackRequest): Boolean {
+        val state = synchronized(this) { states[request.channelId] } ?: return false
+        val until = state.failedUntilMs[LocalRouteHealthPolicy.fingerprint(request)] ?: return false
+        return until > clock()
     }
 
     fun recordStable(request: PlaybackRequest) = record(request, stable = true)

@@ -469,7 +469,7 @@ class TestHealth(ConfigCase):
 
         check(.52, 'qualified', 84)
         check(.69, 'qualified', 68)
-        check(None, 'qualified', 51)
+        check(None, 'qualified', 10)
         check(1.8, 'slow', 5)
         check(.34, 'slow', 5)
         check(.37, 'qualified', 84)
@@ -493,11 +493,15 @@ class TestHealth(ConfigCase):
 
         check(800)
         handshake(2500)
-        check(640)
+        check(160)
         self.db.execute('INSERT INTO throughput_checks(source_id,ts,ok) VALUES (?,?,0)', (sid, now))
-        check(480)
+        check(16)
         handshake(2499)
-        check(600)
+        check(16)  # 单次探活恢复不抹去上次排队
+        handshake(50)
+        check(80)
+        self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,.02,1)', (sid, now))
+        check(80)  # 一次快速吞吐也不足以恢复
         self.db.execute('INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,.02,1)', (sid, now))
         check(800)
 

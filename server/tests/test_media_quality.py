@@ -542,7 +542,7 @@ class TestQuality(ServerCase):
         self.assertEqual(self.db.query_one('SELECT quality_tier FROM sources')['quality_tier'], 'qualified')
         self.assertTrue(self.db.query('SELECT * FROM lineups'))
         self.db.executemany("INSERT INTO throughput_checks(source_id,ts,ratio,ok) VALUES (?,?,2,1)",
-                            [(row['id'], '2099-01-01T00:00:00Z')] * 2)
+                            [(row['id'], utcnow())] * 2)
         self.health.apply_throughput_scores()
         self.assertEqual(self.db.query_one('SELECT quality_tier FROM sources')['quality_tier'], 'slow')
 
@@ -1123,8 +1123,11 @@ class TestQuality(ServerCase):
         db.execute("INSERT INTO lineups VALUES ('CCTV1',?,1,?)", (hls, now))
         self.assertFalse(db.query('SELECT * FROM throughput_checks'))
         self.assertEqual({r['id'] for r in active_routes(db)}, {hls, legacy[0]})
-        db.migrate()
+        with patch.object(schema, 'SCHEMA_VERSION', 14):
+            db.migrate()
         self.assertEqual(db.get_meta('schema_version'), '14')
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '15')
         self.assertEqual([r['id'] for r in active_routes(db)], [hls])
         lines = collect_deliverable_lines(db, channels, 3)
         self.assertEqual(list(lines), ['CCTV1'])
@@ -1936,7 +1939,7 @@ class TestQuality(ServerCase):
         self.assertEqual(self.db.get_meta('schema_version'), str(schema.SCHEMA_VERSION))
         self.assertEqual(len(self.db.query('SELECT * FROM source_origins WHERE source_id=?',
                                            (row['id'],))), 2)
-        self.assertEqual(schema.SCHEMA_VERSION, 14)
+        self.assertEqual(schema.SCHEMA_VERSION, 15)
 
     def test_feedback_cannot_reintroduce_pre_verification_outages_into_scores(self):
         row = self.activate(ratio=.02)

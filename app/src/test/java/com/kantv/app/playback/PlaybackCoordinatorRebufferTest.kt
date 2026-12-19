@@ -85,7 +85,7 @@ class PlaybackCoordinatorRebufferTest {
     }
 
     @Test
-    fun aLongRebufferRecoversInPlaceBeforeSwitchingCandidate() {
+    fun aLongRebufferSwitchesImmediatelyEvenWhenReadyArrivesBeforeTheTimer() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
         val stateAtSwitch = mutableListOf<PlaybackUiState>()
@@ -99,19 +99,16 @@ class PlaybackCoordinatorRebufferTest {
         advance(26_000)
         engine.emit(PlaybackEvent.Ready(session))
 
-        // A backup candidate exists, but a stall is still treated as something to recover from first:
-        // reopening the same source resumes at its own live edge, which is continuous with what the
-        // viewer was watching. Switching is the fallback once the recovery budget is spent.
-        assertEquals(1, engine.playedRequests.size)
+        assertEquals(2, engine.playedRequests.size)
         assertEquals(session, engine.lastSession)
         assertEquals(listOf(26_000L), counted)
-        assertEquals(PlaybackUiState.Recovering("one", 1), stateAtSwitch.last())
-        assertEquals(1, coordinator.sourceIndex)
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), stateAtSwitch.last())
+        assertEquals(2, coordinator.sourceIndex)
         assertEquals(2, coordinator.sourceCount)
-        assertTrue(engine.reopenCount + scheduler.tasks.size > 0)
-        scheduler.runNext()
-        assertEquals(1, engine.reopenCount)
-        assertEquals(request("one", "primary"), coordinator.activeRequest())
+        assertEquals(15_000L, scheduler.tasks.single().delayMs)
+        assertFalse(stateAtSwitch.any { it is PlaybackUiState.Recovering })
+        assertEquals(0, engine.reopenCount)
+        assertEquals(request("one", "backup"), coordinator.activeRequest())
     }
 
     @Test
@@ -307,15 +304,15 @@ class PlaybackCoordinatorRebufferTest {
         engine.emit(PlaybackEvent.Loading(session))
         advance(9_000)
         scheduler.runNextWithDelay(9_000)
-        advance(15_999)
+        advance(2_999)
         assertEquals(0, engine.alternativeAttempts)
         assertEquals(primary, coordinator.activeRequest())
         assertEquals(PlaybackUiState.Buffering("one"), observedStates.last())
 
         advance(1)
-        scheduler.runNextWithDelay(25_000)
-        assertEquals(1, engine.alternativeAttempts)
-        assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, engine.lastAlternativeKind)
+        scheduler.runNextWithDelay(12_000)
+        assertEquals(0, engine.alternativeAttempts)
+        assertEquals(0, engine.reopenCount)
         assertEquals(backup, coordinator.activeRequest())
     }
 
@@ -344,6 +341,119 @@ class PlaybackCoordinatorRebufferTest {
     }
 
     @Test
+    fun repeatedLongRebuffersSettleFeedbackAndCooldownOnceBeforeStartingTheBackup() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val primary = request("one", "primary")
+        val backup = request("one", "backup")
+        val events = mutableListOf<String>()
+        val coordinator = PlaybackCoordinator(
+            engineFactory = { engine }, scheduler = scheduler, elapsedRealtimeMs = ::now,
+            onStateChanged = observedStates::add, onFirstFrame = {},
+            onRebufferCounted = { events += "buffer $it" },
+            onNativeSourceFailed = { request, kind ->
+                assertEquals(primary, request)
+                assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, kind)
+                events += "failure"
+            },
+            onSourceAttemptFailed = { request, _ ->
+                assertEquals(primary, request)
+                events += "cooldown"
+            },
+            onActiveSourceChanged = {
+                assertEquals(backup, it)
+                events += "switch"
+            },
+        )
+        coordinator.select(listOf(primary, backup))
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        repeat(3) {
+            advance(7_000)
+            assertEquals(primary, coordinator.activeRequest())
+            engine.emit(PlaybackEvent.Loading(session))
+            advance(4_000)
+            engine.emit(PlaybackEvent.Ready(session))
+        }
+        assertEquals(listOf("buffer 4000", "buffer 4000", "buffer 4000", "failure", "cooldown", "switch"), events)
+        assertEquals(backup, coordinator.activeRequest())
+        assertEquals(0, engine.reopenCount)
+        assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), observedStates.last())
+    }
+
+    @Test
+    fun repeatedLoadingAndLineupChangesCannotRestartTheStallClock() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = coordinator(engine, scheduler)
+        val primary = request("one", "primary")
+        val backup = request("one", "backup")
+        coordinator.select(primary)
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        val original = scheduler.tasks.last()
+        assertEquals(25_000L, original.delayMs)
+        advance(5_000)
+        engine.emit(PlaybackEvent.Loading(session))
+        assertEquals(original, scheduler.tasks.last())
+        coordinator.updateCandidates(listOf(primary, backup))
+        val fast = scheduler.tasks.last()
+        assertEquals(7_000L, fast.delayMs)
+        advance(3_000)
+        coordinator.updateCandidates(listOf(primary))
+        assertEquals(17_000L, scheduler.tasks.last().delayMs)
+        advance(4_000)
+        fast.action()
+        original.action()
+        assertEquals(primary, coordinator.activeRequest())
+        assertEquals(PlaybackUiState.Buffering("one"), observedStates.last())
+        coordinator.updateCandidates(listOf(primary, backup))
+        scheduler.runNextWithDelay(0)
+        assertEquals(backup, coordinator.activeRequest())
+        assertEquals(0, engine.reopenCount)
+    }
+
+    @Test
+    fun pictureProgressWithoutReadyInvalidatesThePendingStallDeadline() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = coordinator(engine, scheduler)
+        val primary = request("one", "primary")
+        coordinator.select(listOf(primary, request("one", "backup")))
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        advance(2_000)
+        engine.emit(PlaybackEvent.VideoProgress(session, 123))
+        scheduler.runNextWithDelay(12_000)
+        assertEquals(primary, coordinator.activeRequest())
+        assertEquals(listOf(2_000L), counted)
+        assertEquals(0, engine.alternativeAttempts)
+    }
+
+    @Test
+    fun lastSourceStillWaitsTwentyFiveSecondsThenReopensInPlace() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = coordinator(engine, scheduler)
+        val only = request("one", "only")
+        coordinator.select(only)
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        assertTrue(scheduler.tasks.none { it.delayMs == 12_000L })
+        advance(25_000)
+        scheduler.runNextWithDelay(25_000)
+        assertEquals(1, engine.alternativeAttempts)
+        assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, engine.lastAlternativeKind)
+        assertEquals(PlaybackUiState.Recovering("one", 1), observedStates.last())
+        scheduler.runNextWithDelay(1_000)
+        assertEquals(1, engine.reopenCount)
+        assertEquals(listOf(only), engine.playedRequests)
+    }
+
+    @Test
     fun bufferingWatchdogSwitchesToTheNextCandidate() {
         val engine = FakeEngine()
         val scheduler = FakeScheduler()
@@ -355,8 +465,9 @@ class PlaybackCoordinatorRebufferTest {
         engine.emit(PlaybackEvent.Loading(session))
 
         assertEquals(PlaybackUiState.Buffering("one"), observedStates.last())
-        scheduler.runNextWithDelay(25_000L)
-        assertEquals(PlaybackErrorKind.TEMPORARY_NETWORK, engine.lastAlternativeKind)
+        engine.alternativeAvailable = true
+        scheduler.runNextWithDelay(12_000L)
+        assertEquals(0, engine.alternativeAttempts)
         assertEquals(request("one", "backup"), coordinator.activeRequest())
         assertEquals(PlaybackUiState.Loading("one", OpeningStage.TRYING_ALTERNATIVE), observedStates.last())
 

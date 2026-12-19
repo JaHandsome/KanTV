@@ -1532,7 +1532,7 @@ class TestQualityWeakPriority(RecheckCase):
         self.cfg.settings['limits']['max_lines_per_channel'] = 2
         first = make_deliverable_line(self.db, 'first', 'A', 10, ratio=2.0)
         insert_throughput(self.db, first, 0.1)
-        self.db.execute("UPDATE throughput_checks SET ts='same'")
+        self.db.execute("UPDATE throughput_checks SET ts=?", (utcnow(),))
         failed = make_deliverable_line(self.db, 'failed', 'A', 10)
         insert_throughput(self.db, failed, None, ok=0)
         make_deliverable_line(self.db, 'third', 'A', 10)

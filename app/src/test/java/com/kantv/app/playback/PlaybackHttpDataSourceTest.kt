@@ -13,8 +13,10 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -243,7 +245,7 @@ class PlaybackHttpDataSourceTest {
         assertEquals(SIZE.toLong(), source.open(spec.withAdditionalHeaders(mapOf("Cookie" to "fixture", "PROXY-Authorization" to "fixture"))))
         source.secondary()!!.job.get(3, TimeUnit.SECONDS)
         // The completed tail still owns the engine's one buffer until the consumer closes.
-        assertNull(worker.start(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders)!!) {})
+        assertNull(worker.start(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders)!!, { now }) {})
         now += 3_000
         assertArrayEquals(segmentBytes, source.readRemaining())
         assertEquals(MID, primary.delivered)
@@ -266,9 +268,10 @@ class PlaybackHttpDataSourceTest {
     }
 
     @Test fun invalidSecondaryResponsesTimeoutAndWrongByteCountsLeaveMainIntact() {
-        for (status in listOf(200, 403, 416, 302)) {
+        for (status in listOf(200, 403, 429, 416, 302)) {
             code = status
             fallback()
+            now += 300_000
         }
         code = 206
         for ((key, value) in listOf(
@@ -280,14 +283,14 @@ class PlaybackHttpDataSourceTest {
         }
         response = partialHeaders
         input = { throw SocketTimeoutException() }
-        fallback()
+        fallback(network = true)
         input = { ByteArrayInputStream(ByteArray(SIZE - MID - 1)) }
         fallback()
         input = { ByteArrayInputStream(ByteArray(SIZE - MID + 1)) }
         fallback()
     }
 
-    private fun fallback() {
+    private fun fallback(network: Boolean = false) {
         primary = PrimaryGet()
         val attempt = session()
         val source = attempt.probe()
@@ -297,6 +300,110 @@ class PlaybackHttpDataSourceTest {
         assertEquals(SIZE, primary.delivered)
         assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now))
         source.close()
+        when {
+            network -> {
+                assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now + 19_999))
+                assertEquals(Mode.SINGLE, attempt.policy?.modeAt(now + 20_000))
+            }
+            code == 403 || code == 429 -> {
+                assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now + 299_999))
+                assertEquals(Mode.SINGLE, attempt.policy?.modeAt(now + 300_000))
+            }
+            else -> {
+                assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now + 3_600_000))
+                attempt.reset()
+                assertTrue(attempt.firstFrame(now))
+                assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now))
+            }
+        }
+        attempt.close()
+    }
+
+    @Test fun rateLimitsSurviveReopenOnlyForTheFinalOriginIncludingDefaultPort() {
+        fun transfer(target: String, allowed: Boolean) {
+            primary = PrimaryGet(target = target)
+            val attempt = session()
+            val source = attempt.probe()
+            source.open(spec)
+            if (allowed) {
+                assertNotNull(source.secondary())
+                source.secondary()!!.job.get(3, TimeUnit.SECONDS)
+            } else {
+                assertNull(source.secondary())
+                assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now))
+            }
+            assertArrayEquals(segmentBytes, source.readRemaining())
+            source.close()
+            attempt.close()
+        }
+        for (status in listOf(403, 429)) {
+            code = status
+            response = mapOf("rEtRy-AfTeR" to listOf("750"))
+            transfer("https://CDN.invalid:443/first.ts", true)
+            response = partialHeaders
+            code = 206
+            now += 749_999
+            transfer("https://cdn.invalid/another.ts?new=1", false)
+            transfer(TEST_TS, true)
+            transfer("http://cdn.invalid:443/other.ts", true)
+            transfer("https://cdn.invalid:8443/other.ts", true)
+            now++
+            transfer("https://cdn.invalid/new.ts", true)
+        }
+    }
+
+    @Test fun primaryRateLimitBeforeFirstFramePreservesTheErrorAndBlocksLaterRange() {
+        val failure = HttpDataSource.InvalidResponseCodeException(
+            429, "Limited", null, mapOf("Retry-After" to listOf("600")), spec, byteArrayOf(),
+        )
+        val denied = object : HttpDataSource by primary {
+            override fun open(dataSpec: DataSpec): Long = throw failure
+            override fun getUri() = null
+        }
+        val startup = PlaybackHttpSession(emptyMap(), worker, { _, _ -> denied }, { now })
+        val manifest = startup.factory(C.DATA_TYPE_MANIFEST).createDataSource()
+        assertSame(failure, assertThrows(IOException::class.java) { manifest.open(spec) })
+        assertEquals(0L, primary.closed.count)
+        startup.close()
+        now += 599_999
+        primary = PrimaryGet()
+        val source = session.probe()
+        source.open(spec)
+        assertNull(source.secondary())
+        assertArrayEquals(segmentBytes, source.readRemaining())
+        source.close()
+    }
+
+    @Test fun primaryBanCancelsOnlyAnInFlightTailFromThatOrigin() {
+        val source = blocked()
+        val task = checkNotNull(source.secondary())
+        worker.limitFromMain("https://other.invalid:443", now, 300_000)
+        assertFalse(task.job.isCancelled)
+        worker.limitFromMain("https://example.invalid:443", now, 600_000)
+        assertTrue(task.job.isCancelled)
+        assertTrue(disconnected.await(3, TimeUnit.SECONDS))
+        assertArrayEquals(segmentBytes, source.readRemaining())
+        assertEquals(SIZE, primary.delivered)
+        source.close()
+        assertEquals(now + 600_000, worker.limitFromMain("https://example.invalid:443", now, 300_000))
+    }
+
+    @Test fun oneTimeoutInDualKeepsTheMainGetAndASecondTimeoutStartsShortCooldown() {
+        val source = session.probe()
+        val policy = checkNotNull(session.policy)
+        repeat(2) { policy.complete(Mode.PROBING, 5_000, 3_000, 2_000, now) }
+        input = { throw SocketTimeoutException() }
+        repeat(2) {
+            assertEquals(Mode.DUAL, policy.modeAt(now))
+            primary = PrimaryGet()
+            source.open(spec)
+            checkNotNull(source.secondary()).job.get(3, TimeUnit.SECONDS)
+            assertArrayEquals(segmentBytes, source.readRemaining())
+            assertEquals(SIZE, primary.delivered)
+            source.close()
+        }
+        assertEquals(Mode.COOLDOWN, policy.modeAt(now + 19_999))
+        assertEquals(Mode.SINGLE, policy.modeAt(now + 20_000))
     }
 
     @Test fun verifiedTailCanTakeOverAtSixtyPercentBeforeOrDuringAMainRead() {
@@ -427,6 +534,7 @@ class PlaybackHttpDataSourceTest {
     @Test fun rejectedDisconnectIsLeftToRangeWorkerFinally() {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
+        val limited = CountDownLatch(1)
         val rangeThread = AtomicReference<Thread>()
         val closedBy = AtomicReference<Thread>()
         val rangeWorker = HlsRangeWorker { target ->
@@ -452,7 +560,7 @@ class PlaybackHttpDataSourceTest {
         }
         try {
             val request = checkNotNull(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders))
-            val task = checkNotNull(rangeWorker.start(request) {})
+            val task = checkNotNull(rangeWorker.start(request, { now }) { if (it is HlsRateLimit) limited.countDown() })
             assertTrue(entered.await(3, TimeUnit.SECONDS))
             (rangeWorker.field("closer").get(rangeWorker) as ExecutorService).shutdown()
             task.cancel()
@@ -460,6 +568,10 @@ class PlaybackHttpDataSourceTest {
             resume.countDown()
             assertTrue(disconnected.await(3, TimeUnit.SECONDS))
             assertEquals(rangeThread.get(), closedBy.get())
+            assertTrue(limited.await(3, TimeUnit.SECONDS))
+            var remaining = 0L
+            assertNull(rangeWorker.start(request, { now + 1 }) { remaining = (it as HlsRateLimit).durationMs })
+            assertEquals(299_999L, remaining)
         } finally {
             resume.countDown()
             rangeWorker.release()
@@ -581,7 +693,7 @@ class PlaybackHttpDataSourceTest {
         val source = session.probe()
         source.open(spec)
         assertTrue(entered.await(3, TimeUnit.SECONDS))
-        assertNull(worker.start(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders)!!) {})
+        assertNull(worker.start(HlsRangeRequest.from(TEST_TS, TEST_TS, emptyMap(), 200, fullHeaders)!!, { now }) {})
         return source
     }
 }

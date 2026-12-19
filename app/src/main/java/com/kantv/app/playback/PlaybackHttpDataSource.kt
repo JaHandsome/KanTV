@@ -32,6 +32,7 @@ internal class PlaybackHttpSession(
     val segments = HlsSegmentRegistry()
     private val active = mutableSetOf<PlaybackHttpTransfer>()
     private var closed = false
+    private var rangesDisabled = false
     @Volatile var startedAtMs = nowMs()
         private set
     @Volatile var policy: HlsRangePolicy? = null
@@ -40,8 +41,17 @@ internal class PlaybackHttpSession(
     @Synchronized
     fun firstFrame(renderTimeMs: Long): Boolean {
         if (closed || renderTimeMs < startedAtMs) return false
-        if (policy == null) policy = HlsRangePolicy()
+        if (policy == null) policy = HlsRangePolicy().also {
+            if (rangesDisabled) it.coolDownUntil(Long.MAX_VALUE)
+        }
         return true
+    }
+
+    @Synchronized
+    fun disableRanges(attempt: HlsRangePolicy) {
+        if (policy !== attempt) return
+        rangesDisabled = true
+        attempt.coolDownUntil(Long.MAX_VALUE)
     }
 
     fun factory(hlsDataType: Int? = null) = DataSource.Factory {
@@ -176,19 +186,40 @@ internal class PlaybackHttpTransfer(
 
     fun open(spec: DataSpec): Long {
         if (cancelled) throw InterruptedIOException()
-        expected = main.open(spec)
+        expected = try {
+            main.open(spec)
+        } catch (failure: HttpDataSource.InvalidResponseCodeException) {
+            if (failure.responseCode == 403 || failure.responseCode == 429) {
+                val origin = HlsRangeRequest.originOf((main.uri ?: spec.uri).toString())
+                if (origin != null) {
+                    val delay = retryAfterMs(failure.headerFields.header("Retry-After"))
+                    val until = session.worker.limitFromMain(origin, session.nowMs(), delay)
+                    policy?.coolDownUntil(until)
+                }
+            }
+            throw failure
+        }
         uri = main.uri
         headers = main.responseHeaders
-        if (mode == Mode.PROBING || mode == Mode.DUAL) {
+        if (policy != null && (mode == Mode.PROBING || mode == Mode.DUAL) && policy.modeAt(session.nowMs()) == mode) {
             val request = HlsRangeRequest.from(
                 spec.uri.toString(), uri.toString(), session.headers + spec.httpRequestHeaders,
                 main.responseCode, headers,
             )
-            if (request == null || request.total.toLong() != expected) {
-                policy?.failed(session.nowMs())
+            if (request == null) {
+                // An unsuitable full GET (e.g. a small segment) says nothing about Range support.
+                policy.failed(session.nowMs())
+            } else if (request.total.toLong() != expected) {
+                session.disableRanges(policy)
             } else if (!cancelled) {
                 mid = request.mid
-                task = session.worker.start(request) { policy?.failed(session.nowMs()) }
+                task = session.worker.start(request, session.nowMs) { failure ->
+                    if (failure is HlsRateLimit) {
+                        policy.coolDownUntil(session.nowMs() + failure.durationMs)
+                    } else {
+                        session.disableRanges(policy)
+                    }
+                }
             }
         }
         if (cancelled) {
@@ -232,20 +263,15 @@ internal class PlaybackHttpTransfer(
     private fun updateTail() {
         val pending = task ?: return
         if (cancelled || tail != null) return
-        if (pending.failed) {
-            // The worker has already reported the protocol or network failure to the policy.
-            task = null
-            pending.cancel()
-            return
-        }
-        if (delivered < mid) return
-        if (delivered == expected) {
-            // A range completing during the last main read saved no bytes.
+        if (pending.failed || delivered == expected) {
+            // A range completing during the last main read saved no bytes. Hard failures
+            // already put the policy in cooldown and ignore this soft miss.
             task = null
             pending.cancel()
             policy?.failed(session.nowMs())
             return
         }
+        if (delivered < mid) return
         // read() skips the overlap already delivered by the main connection.
         tail = pending.result ?: return
         measure()

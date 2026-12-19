@@ -312,6 +312,7 @@ class MainActivity : AppCompatActivity() {
             onPlaybackStable = localRouteHealth::recordStable,
             isNetworkAvailable = { hasPlaybackNetwork() },
             onSourceAttemptFailed = { request, _ -> localRouteHealth.recordFailure(request) },
+            isSourceCoolingDown = localRouteHealth::isCoolingDown,
             onNativeSourceFailed = { request, kind ->
                 if (request.hubUrlKey != null && request.hubUrlKey == activeFeedbackUrlKey) {
                     feedbackCollector.recordNativeFailure(kind)

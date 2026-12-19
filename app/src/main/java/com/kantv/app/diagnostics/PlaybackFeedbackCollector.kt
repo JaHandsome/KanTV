@@ -329,8 +329,7 @@ class PlaybackFeedbackCollector(
         /**
          * 反复短缓冲的累计时长门槛：≥20 秒。
          *
-         * 与"单次 ≥25 秒才换源"的换源阈值（`RebufferHealthPolicy.SINGLE_REBUFFER_LIMIT_MS`）刻意区分：
-         * 那是**动作**门槛，这是**描述**门槛，两者不冲突。
+         * 统计口径独立于播放侧按备线情况调整的换源阈值。
          */
         const val REBUFFER_TOTAL_MS_LIMIT = 20_000L
     }

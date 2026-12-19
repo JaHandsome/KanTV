@@ -40,6 +40,7 @@
     "dead_probe_every_rounds": 4,
     "probe_read_limit": 512,
     "throughput_enabled": true,
+    "peak_hours_cst": [20, 23],
     "throughput_concurrency": 3,
     "throughput_every_rounds": 2,
     "throughput_extra_candidates": 2,

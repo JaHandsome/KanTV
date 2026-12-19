@@ -33,7 +33,7 @@ class NativePlaybackRecoveryTest {
 
     @Test
     fun unstableReadyCannotOverwriteRecovery() {
-        coordinator.select(listOf(primary, backup))
+        coordinator.select(primary)
         longRebuffer()
         assertEquals(PlaybackUiState.Recovering("one", 1), states.last())
         engine.emit(PlaybackEvent.Ready(engine.lastSession))
@@ -42,7 +42,7 @@ class NativePlaybackRecoveryTest {
 
     @Test
     fun resumingAnUnstableReopenInvalidatesTheOldScheduledAttempt() {
-        coordinator.select(listOf(primary, backup))
+        coordinator.select(primary)
         longRebuffer()
         val scheduled = scheduler.tasks.single()
         assertEquals(PlaybackUiState.Recovering("one", 1), states.last())
@@ -55,11 +55,12 @@ class NativePlaybackRecoveryTest {
 
     @Test
     fun instabilityAfterReopenCanReachTheBackup() {
-        coordinator.select(listOf(primary, backup))
+        coordinator.select(primary)
         longRebuffer()
         scheduler.runNext()
         assertEquals(1, engine.reopenCount)
-        longRebuffer() // The second stall crosses the 30 s active recovery budget.
+        assertTrue(coordinator.updateCandidates(listOf(primary, backup)))
+        longRebuffer()
         assertEquals(listOf(primary, backup), engine.playedRequests)
         assertEquals(listOf(26_000L, 26_000L), counted)
         assertEquals(backup, coordinator.activeRequest())

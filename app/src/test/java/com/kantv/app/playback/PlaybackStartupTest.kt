@@ -33,6 +33,7 @@ class PlaybackStartupTest {
             store.recordFailure(request)
         },
         onPlaybackStable = store::recordStable,
+        isSourceCoolingDown = store::isCoolingDown,
     )
 
     @Test fun mediaProgressExtendsOnlyOnceFromCandidateStartAndSwitchResetsIt() {
@@ -86,8 +87,8 @@ class PlaybackStartupTest {
         assertEquals(13_000L, scheduler.tasks.single().delayMs)
     }
 
-    @Test fun unstableReopenStartsWithANewFastDeadline() {
-        coordinator.select(routes)
+    @Test fun instabilityStartsTheBackupWithANewFastDeadline() {
+        coordinator.select(routes + backup.copy(uri = "https://media.invalid/three"))
         val session = engine.lastSession
         val progress = PlaybackEvent.Technical(session, PlaybackTechnicalUpdate.PreparingPlayback)
         engine.emit(progress)
@@ -97,11 +98,38 @@ class PlaybackStartupTest {
         engine.emit(PlaybackEvent.Loading(session))
         now += 25_000
         engine.emit(PlaybackEvent.Ready(session))
-        scheduler.runNext()
-        assertEquals(1, engine.reopenCount)
+        assertEquals(0, engine.reopenCount)
+        assertEquals(listOf(primary, backup), engine.playedRequests)
+        assertEquals(listOf(primary), failed)
         assertEquals(5_500L, scheduler.tasks.single().delayMs)
         engine.emit(progress)
         assertEquals(13_000L, scheduler.tasks.single().delayMs)
+    }
+
+    @Test fun freshLineupCannotBounceFromBackupBackToACoolingPrimary() {
+        coordinator.select(routes)
+        val session = engine.lastSession
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        now += 12_000
+        scheduler.runNextWithDelay(12_000)
+        assertEquals(listOf(primary), failed)
+        assertEquals(backup, coordinator.activeRequest())
+        val rotated = primary.copy(uri = "https://media.invalid/rotated")
+        assertTrue(store.isCoolingDown(rotated))
+        coordinator.updateCandidates(listOf(backup, rotated))
+        engine.emit(PlaybackEvent.FirstFrame(session))
+        engine.emit(PlaybackEvent.Loading(session))
+        assertEquals(25_000L, scheduler.tasks.last().delayMs)
+        now += 25_000
+        scheduler.runNextWithDelay(25_000)
+        assertEquals(PlaybackUiState.Recovering("news", 1), states.last())
+        scheduler.runNextWithDelay(1_000)
+        assertEquals(1, engine.reopenCount)
+        assertEquals(routes, engine.playedRequests)
+        assertEquals(listOf(primary), failed)
+        now += LocalRouteHealthPolicy.HUB_COOLDOWN_MS
+        assertFalse(store.isCoolingDown(rotated))
     }
 
     @Test fun formatRetryGetsOneNewProgressAllowance() {

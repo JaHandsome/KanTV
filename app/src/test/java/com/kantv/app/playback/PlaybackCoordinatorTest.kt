@@ -381,8 +381,7 @@ class PlaybackCoordinatorTest {
         engine.emit(PlaybackEvent.FirstFrame(primarySession))
         engine.emit(PlaybackEvent.Loading(primarySession))
 
-        // 25s 对齐 RebufferHealthPolicy.SINGLE_REBUFFER_LIMIT_MS：先原地等，超过才换源。
-        scheduler.runNextWithDelay(25_000)
+        scheduler.runNextWithDelay(12_000)
 
         assertTrue(engine.playedRequests.last().uri.endsWith("/backup"))
         assertEquals(primarySession, engine.lastSession)
@@ -409,7 +408,7 @@ class PlaybackCoordinatorTest {
         engine.emit(PlaybackEvent.Loading(session))
         engine.emit(PlaybackEvent.Ready(session))
 
-        assertTrue(scheduler.tasks.none { it.delayMs == 25_000L })
+        assertTrue(scheduler.tasks.none { it.delayMs == 12_000L || it.delayMs == 25_000L })
         assertEquals(1, engine.playedRequests.size)
     }
 
@@ -446,7 +445,7 @@ class PlaybackCoordinatorTest {
         val session = engine.lastSession
         firstFrame(session)
         engine.emit(PlaybackEvent.Loading(session))
-        val delayedAction = scheduler.tasks.first { it.delayMs == 25_000L }.action
+        val delayedAction = scheduler.tasks.first { it.delayMs == 12_000L }.action
 
         coordinator.pause()
         delayedAction()

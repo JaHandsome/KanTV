@@ -42,20 +42,38 @@ class HlsRangePolicyTest {
         probe()
     }
 
-    @Test fun bothProbesMustImproveOverTheLatestSingleByAtLeastFifteenPercent() {
+    @Test fun aBorderlineProbeCanBeConfirmedButTwoMissesEndTheTrial() {
         probe()
         sample(4_250)
         sample(4_251)
+        expect(Mode.PROBING)
+        sample(4_251)
         expect(Mode.COOLDOWN)
+        now += 20_000
+        probe()
+        sample(4_251)
+        sample(4_250)
+        sample(4_250)
+        expect(Mode.DUAL)
     }
 
-    @Test fun ratioOfExactlyPointNineFiveFailsEvenWithLargeImprovement() {
+    @Test fun nearRealtimeProbesWithLargeImprovementAreUseful() {
         repeat(2) { sample(7_500) }
         sample(4_750)
+        expect(Mode.PROBING)
+        sample(5_249)
+        expect(Mode.DUAL)
+    }
+
+    @Test fun probesAtOrAboveOnePointZeroFiveStillNeedToBackOff() {
+        repeat(2) { sample(7_500) }
+        sample(5_250)
+        expect(Mode.PROBING)
+        sample(5_250)
         expect(Mode.COOLDOWN)
     }
 
-    @Test fun twoConsecutiveSlowDualSegmentsCoolDownForExactlyOneMinute() {
+    @Test fun twoConsecutiveSlowDualSegmentsCoolDownForExactlyTwentySeconds() {
         dual()
         sample(5_750)
         sample(5_749)
@@ -63,7 +81,7 @@ class HlsRangePolicyTest {
         expect(Mode.DUAL)
         sample(5_750)
         expect(Mode.COOLDOWN)
-        val retryAt = now + 60_000
+        val retryAt = now + 20_000
         repeat(2) { sample(8_000) }
         policy.failed(now)
         now = retryAt - 1
@@ -73,15 +91,31 @@ class HlsRangePolicyTest {
         probe()
     }
 
-    @Test fun eitherParallelModeFailsClosedAndIgnoresLateCompletions() {
+    @Test fun networkFailureEndsAProbeButAnIsolatedFailureDoesNotEndDual() {
         probe()
         policy.failed(now)
         policy.complete(Mode.PROBING, 5_000, 2_000, 2_000, now)
         expect(Mode.COOLDOWN)
-        now += 60_000
+        now += 20_000
         dual()
+        policy.failed(now)
+        expect(Mode.DUAL)
+        sample(4_000)
+        policy.failed(now)
+        expect(Mode.DUAL)
         policy.failed(now)
         expect(Mode.COOLDOWN)
         assertEquals(Mode.SINGLE, HlsRangePolicy().modeAt(now))
+    }
+
+    @Test fun hardFailuresStopDualImmediatelyAndLateReportsCannotShortenTheBan() {
+        dual()
+        val until = now + 500_000
+        policy.coolDownUntil(until)
+        policy.complete(Mode.DUAL, 5_000, 1_000, 900, now)
+        policy.failed(now)
+        policy.coolDownUntil(now + 300_000)
+        assertEquals(Mode.COOLDOWN, policy.modeAt(until - 1))
+        assertEquals(Mode.SINGLE, policy.modeAt(until))
     }
 }

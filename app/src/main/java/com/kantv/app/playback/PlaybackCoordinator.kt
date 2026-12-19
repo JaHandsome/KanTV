@@ -30,6 +30,7 @@ class PlaybackCoordinator(
     private val isNetworkAvailable: () -> Boolean = { true },
     /** 自动切走、终端失败或进入冷却时记录，原地重开和手动切线不计。 */
     private val onSourceAttemptFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
+    private val isSourceCoolingDown: (PlaybackRequest) -> Boolean = { false },
 ) {
     constructor(
         engine: PlaybackEngine,
@@ -50,7 +51,7 @@ class PlaybackCoordinator(
     private var activeRouteSession: RouteSession? = null
     private var desiredPictureMode = PictureMode.FILL
     private var released = false
-    private val healthPolicy = RebufferHealthPolicy()
+    private val healthPolicy = RebufferHealthPolicy(hasBackupSource = { nextStallBackup() != null })
     /** Increments on every candidate start, reopen, resume, and session teardown. */
     private var sourceGeneration = 0L
     private var sourceStartedAtMs = 0L
@@ -83,6 +84,7 @@ class PlaybackCoordinator(
             engine?.setHasBackupSource(hasBackupSource)
             scheduleFirstFrameFallback()
         }
+        scheduleStallFallbackIfNeeded()
         return true
     }
 
@@ -112,6 +114,10 @@ class PlaybackCoordinator(
     private var activeRequests: List<PlaybackRequest> = emptyList()
     private var activeSourceIndex = 0
     private val hasBackupSource get() = activeSourceIndex < activeRequests.lastIndex
+    // A catalogue refresh can append the just-failed source again, even when sorted last.
+    private fun nextStallBackup(): Int? = (activeSourceIndex + 1..activeRequests.lastIndex)
+        .firstOrNull { !isSourceCoolingDown(activeRequests[it]) }
+
     private var awaitingLiveRecoveryFrame = false
     private var recoveryStartedAtMs: Long? = null
     private var automaticReopens = 0
@@ -235,8 +241,8 @@ class PlaybackCoordinator(
 
     fun activeRequest(): PlaybackRequest? = activeRequests.getOrNull(activeSourceIndex)
 
-    private fun switchToNextSourceInternal() {
-        activeSourceIndex++
+    private fun switchToNextSourceInternal(index: Int = activeSourceIndex + 1) {
+        activeSourceIndex = index
         terminalFailure = false
         cooldownDueMs = null
         recoveryGeneration++
@@ -354,6 +360,7 @@ class PlaybackCoordinator(
         // then be applied to the candidate that just replaced this one, so stop here instead.
         val observedSessionId = activeSessionId
         val observedSourceGeneration = sourceGeneration
+        val wasBuffering = healthPolicy.bufferingStartedAtMs != null
         observeHealth(event)
         // The last native source may have entered cooldown while processing this very event.
         if (activeSessionId != observedSessionId || sourceGeneration != observedSourceGeneration || cooldownDueMs != null) return
@@ -366,7 +373,7 @@ class PlaybackCoordinator(
                         PlaybackUiState.Loading(activeChannelId.orEmpty(), openingStage)
                     },
                 )
-                if (renderedFirstFrame) {
+                if (renderedFirstFrame && !wasBuffering) {
                     // Buffering is governed by the network stall deadline, including any pending freeze action.
                     frameProgressGeneration++
                     stablePlaybackGeneration++
@@ -398,6 +405,7 @@ class PlaybackCoordinator(
                 scheduleStablePlayback()
             }
             is PlaybackEvent.VideoProgress -> {
+                if (wasBuffering) bufferingGeneration++
                 // 先记录"画面推进"，再重新布防：布防抓到的计数必须**已经包含这一次推进**，
                 // 否则计时器到点会误判为"刚推进过"，画面冻结永远检测不到（2026-09-18 实证）。
                 lastPictureProgressAtMs = elapsedRealtimeMs()
@@ -465,6 +473,7 @@ class PlaybackCoordinator(
             return
         }
         if (errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE && switchAfterFailure(kind)) return
+        if (errorCode == STALL_ERROR_CODE && switchAfterFailure(kind, nextStallBackup())) return
         if (engine?.tryAlternative(activeSessionId, kind, errorCode) == true) {
             pendingRecoveryOnResume = false
             sourceGeneration++
@@ -473,7 +482,7 @@ class PlaybackCoordinator(
             scheduleFirstFrameFallback()
             return
         }
-        if (switchAfterFailure(kind)) return
+        if (errorCode != STALL_ERROR_CODE && switchAfterFailure(kind)) return
         if (kind == PlaybackErrorKind.AUTHORIZATION || kind == PlaybackErrorKind.UNSUPPORTED_FORMAT) {
             recordAttemptFailure(kind)
             terminalFailure = true
@@ -490,11 +499,11 @@ class PlaybackCoordinator(
         activeRequest()?.let { onSourceAttemptFailed(it, kind) }
     }
 
-    private fun switchAfterFailure(failureKind: PlaybackErrorKind): Boolean {
-        if (!hasBackupSource) return false
+    private fun switchAfterFailure(failureKind: PlaybackErrorKind, index: Int? = activeSourceIndex + 1): Boolean {
+        if (index == null || index !in activeRequests.indices) return false
         activeRequest()?.let { onNativeSourceFailed(it, failureKind) }
         recordAttemptFailure(failureKind)
-        switchToNextSourceInternal()
+        switchToNextSourceInternal(index)
         return true
     }
 
@@ -542,15 +551,7 @@ class PlaybackCoordinator(
         }
     }
 
-    /**
-     * The rebuffering threshold was crossed.
-     *
-     * A stall is far more often a network hiccup than a dead candidate, and switching candidates is
-     * not free: live candidates sit at different live edges, so the picture jumps. Waiting in place
-     * costs nothing — a live stream resumes at its own live edge, which is continuous with what the
-     * user was already watching. So the same candidate is given the bounded in-place recovery budget
-     * first, and the next candidate is tried only once that budget is spent.
-     */
+    /** Spend the in-place recovery budget only when no healthy alternative remains. */
     private fun onCandidateUnstable() {
         healthPolicy.endSource(elapsedRealtimeMs(), RebufferEndReason.SOURCE_SWITCHED)
         renderedFirstFrame = false
@@ -559,18 +560,8 @@ class PlaybackCoordinator(
         stablePlaybackGeneration++
         scheduler.cancelAll()
         openingStage = OpeningStage.TRYING_ALTERNATIVE
-        if (!recoveryBudgetAvailable() && switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK)) return
+        if (switchAfterFailure(PlaybackErrorKind.TEMPORARY_NETWORK, nextStallBackup())) return
         scheduleReopenOrFail(PlaybackErrorKind.TEMPORARY_NETWORK)
-    }
-
-    /**
-     * Read-only recovery budget check, so a caller can decide *before* spending the attempt.
-     * [reserveRecoveryAttempt] mutates on success, which would burn two attempts if used as a probe.
-     */
-    private fun recoveryBudgetAvailable(): Boolean {
-        val now = elapsedRealtimeMs()
-        val startedAt = recoveryStartedAtMs ?: now
-        return automaticReopens < policy.maxAutomaticReopens && now - startedAt <= policy.maxActiveRecoveryMs
     }
 
     private fun scheduleReopenOrFail(kind: PlaybackErrorKind) {
@@ -626,9 +617,11 @@ class PlaybackCoordinator(
 
     private fun scheduleStallFallbackIfNeeded() {
         if (!renderedFirstFrame || paused) return
+        val startMs = healthPolicy.bufferingStartedAtMs ?: return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
-        scheduler.schedule(STALL_BEFORE_SOURCE_SWITCH_MS) {
+        val deadlineMs = startMs + healthPolicy.stallLimitMs
+        scheduler.schedule((deadlineMs - elapsedRealtimeMs()).coerceAtLeast(0L)) {
             if (!paused && activeSessionId == observedSession && bufferingGeneration == observedGeneration) {
                 handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, STALL_ERROR_CODE)
             }
@@ -729,10 +722,6 @@ class PlaybackCoordinator(
         const val STALL_ERROR_CODE = -10_002
         const val FIRST_FRAME_TIMEOUT_ERROR_CODE = -10_003
         const val FRAME_PROGRESS_TIMEOUT_ERROR_CODE = -10_004
-        // 与 RebufferHealthPolicy.SINGLE_REBUFFER_LIMIT_MS 对齐：一次卡顿先原地等恢复
-        // （直播在同一 live edge 续上），超过这个耐心上限才换候选源。旧值 5s 会让普通网络
-        // 抖动把用户甩到另一条线的时间点上。
-        const val STALL_BEFORE_SOURCE_SWITCH_MS = 25_000L
         const val FIRST_FRAME_WITH_BACKUP_MS = 5_500L
         const val FIRST_FRAME_WITH_PROGRESS_MS = 13_000L
         const val LAST_SOURCE_FIRST_FRAME_MS = 15_000L

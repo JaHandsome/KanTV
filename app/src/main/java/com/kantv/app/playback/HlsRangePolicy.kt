@@ -6,6 +6,7 @@ internal class HlsRangePolicy {
 
     private var mode = Mode.SINGLE
     private var consecutive = 0
+    private var missedProbes = 0
     private var lastSingleMs = 0L
     private var retryAtMs = 0L
 
@@ -27,15 +28,13 @@ internal class HlsRangePolicy {
                 if (consecutive == 2) transition(Mode.PROBING)
             }
             Mode.PROBING -> {
-                if (ratio >= 0.95 || downloadMs > lastSingleMs * 0.85) {
-                    failed(nowMs)
-                } else if (++consecutive == 2) {
-                    transition(Mode.DUAL)
-                }
+                // Two of at most three probes must save 15% and stay close to real time.
+                if (ratio < 1.05 && downloadMs <= lastSingleMs * 0.85) {
+                    if (++consecutive == 2) transition(Mode.DUAL)
+                } else if (++missedProbes == 2) failed(nowMs)
             }
             Mode.DUAL -> {
-                consecutive = if (ratio >= 1.15) consecutive + 1 else 0
-                if (consecutive == 2) failed(nowMs)
+                if (ratio >= 1.15) failed(nowMs) else consecutive = 0
             }
             Mode.COOLDOWN -> Unit
         }
@@ -44,12 +43,19 @@ internal class HlsRangePolicy {
     @Synchronized
     fun failed(nowMs: Long) {
         if (mode != Mode.PROBING && mode != Mode.DUAL) return
+        if (mode == Mode.DUAL && ++consecutive < 2) return
+        coolDownUntil(nowMs + 20_000L)
+    }
+
+    @Synchronized
+    fun coolDownUntil(deadlineMs: Long) {
         transition(Mode.COOLDOWN)
-        retryAtMs = nowMs + 60_000L
+        retryAtMs = maxOf(retryAtMs, deadlineMs)
     }
 
     private fun transition(next: Mode) {
         mode = next
         consecutive = 0
+        missedProbes = 0
     }
 }

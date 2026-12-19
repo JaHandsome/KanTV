@@ -275,7 +275,8 @@ class TestSchemaV14Migration(DatabasePathCase):
                 affected[sid] = status
             else:
                 untouched[sid] = db.query_one('SELECT * FROM sources WHERE id=?', (sid,))
-        db.migrate()
+        with patch.object(schema, 'SCHEMA_VERSION', 14):
+            db.migrate()
         self.assertEqual(db.get_meta('schema_version'), '14')
         self.assertEqual([(r['source_id'], r['rank']) for r in db.query('SELECT * FROM lineups ORDER BY rank')],
                          list(zip(untouched, (5, 6, 7))))
@@ -314,11 +315,63 @@ class TestSchemaV14Migration(DatabasePathCase):
         self.assertEqual(db.get_meta(f'reverify_after:{sid}'), '1')
         self.assertEqual(db.query_one('SELECT source_id FROM lineups')['source_id'], sid)
         self.assertFalse(migration_waiting(db, ['CCTV1']))
-        db.migrate()
-        db.migrate()
+        with patch.object(schema, 'SCHEMA_VERSION', 14):
+            db.migrate()
+            db.migrate()
         self.assertEqual(db.get_meta('schema_version'), '14')
         self.assertTrue(migration_waiting(db, ['CCTV1']))
         self.assertFalse(collect_deliverable_lines(db, ['CCTV1'], 3))
+
+
+class TestSchemaV15Migration(DatabasePathCase):
+    def setUp(self):
+        super().setUp()
+        with patch.object(schema, 'SCHEMA_VERSION', 14):
+            db = self.db = migrated_db(self.path)
+        self.addCleanup(db.close)
+        sid = insert_source(db, 'https://example.invalid/media.flv', status='active', av='video',
+                            **QUALIFIED_FLV)
+        db.execute("INSERT INTO lineups VALUES ('CCTV1',?,0,?)", (sid, utcnow()))
+        db.execute("INSERT INTO throughput_checks(source_id,ts,ok,ratio) VALUES (?,?,1,.3)", (sid, utcnow()))
+        self.old_source = db.query_one('SELECT * FROM sources')
+        self.old_line = db.query_one('SELECT * FROM lineups')
+        self.old_check = db.query_one('SELECT * FROM throughput_checks')
+
+    def test_reentry_from_partial_upgrade_keeps_old_samples_and_active_line(self):
+        db = self.db
+        db.execute("ALTER TABLE throughput_checks ADD COLUMN ttfb_ms INTEGER")
+        db.migrate()
+        db.migrate()
+        self.assertEqual(db.get_meta('schema_version'), '15')
+        columns = {r['name']: (r['type'], r['notnull'], r['dflt_value'])
+                   for r in db.query("PRAGMA table_info(throughput_checks)")}
+        fields = dict(ttfb_ms='INTEGER', transfer_ms='INTEGER', playlist_ms='INTEGER', dual_ratio='REAL')
+        for name, datatype in fields.items():
+            self.assertEqual(columns[name], (datatype, 0, None))
+        self.assertEqual(db.query('SELECT * FROM throughput_checks'), [{**self.old_check, **dict.fromkeys(fields)}])
+        self.assertEqual(db.query('SELECT * FROM sources'), [self.old_source])
+        self.assertEqual(db.query('SELECT * FROM lineups'), [self.old_line])
+        db.execute('UPDATE throughput_checks SET transfer_ms=123')
+        db.set_meta('schema_version', 14)
+        db.migrate()
+        self.assertEqual(db.query_one('SELECT transfer_ms FROM throughput_checks')['transfer_ms'], 123)
+
+    def test_interrupted_ddl_rolls_back_all_columns_and_version_then_retries(self):
+        migrate = schema._apply_ddl_v15
+
+        def interrupt(conn):
+            migrate(conn)
+            raise RuntimeError('simulated interruption')
+
+        with patch.object(schema, '_apply_ddl_v15', interrupt), self.assertRaisesRegex(RuntimeError, 'interruption'):
+            self.db.migrate()
+        self.assertEqual(self.db.get_meta('schema_version'), '14')
+        self.assertEqual(self.db.query('SELECT * FROM throughput_checks'), [self.old_check])
+        self.db.migrate()
+        self.assertEqual(self.db.get_meta('schema_version'), '15')
+        self.assertEqual(self.db.query('SELECT * FROM lineups'), [self.old_line])
+        with patch.object(schema, 'SCHEMA_VERSION', 14), self.assertRaisesRegex(RuntimeError, '拒绝降级'):
+            self.db.migrate()
 
 
 class TestStatusView(ServerCase):

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""sqlite 迁移 DDL 与迁移钩子（schema v1..v14 的唯一事实来源）。
+"""sqlite 迁移 DDL 与迁移钩子（schema v1..v15 的唯一事实来源）。
 
 url_key 计算统一调用 app.urlkey。
 """
@@ -10,7 +10,7 @@ from app.logutil import get_logger
 
 log = get_logger('schema')
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # v2（P1）：失败候选退避截止时间 + status/channel_key 复合索引（探活查询走索引）
 DDL_V2 = [
@@ -201,7 +201,7 @@ DDL_V8 = [
 #   base_score 列是折算前的"纯净基线"快照（首次运行幂等回填现有 score），
 #   保证吞吐因子只作用于基线、不会把上一次的折算结果再折算一次（防复利漂移）。
 #
-#   最近 3 次检查默认取中位数，达到 0.95 时判慢。一次尖峰不会淘汰两次达标的线路，
+#   选定时段最近 3 次检查默认取中位数。单次尖峰先降权，连续超线再判慢，
 #   两次达标也能让此前的慢线恢复。历史记录保留原值。
 #
 # ⚠️ ratio 的 NULL 语义：health 未能完整测得所选分片 -> ratio=NULL、ok=0，
@@ -306,6 +306,14 @@ def _apply_ddl_v14(conn):
     for prefix in ('reverify_after:', 'verify_fail_streak:', 'slow_retry:'):
         conn.execute("DELETE FROM meta WHERE key IN (SELECT ? || id FROM sources WHERE container='flv')",
                      (prefix,))
+
+
+def _apply_ddl_v15(conn):
+    """保留原始单连接耗时与比值。历史行没有排队或双连接证据，全部留空。"""
+    for name, datatype in (('ttfb_ms', 'INTEGER'), ('playlist_ms', 'INTEGER'),
+                           ('transfer_ms', 'INTEGER'), ('dual_ratio', 'REAL')):
+        if not _column_exists(conn, 'throughput_checks', name):
+            conn.execute(f'ALTER TABLE throughput_checks ADD COLUMN {name} {datatype}')
 
 
 # v9（枢纽：回流「画面冻结」字段组，HUB_CONTRACT_CHANGELOG 2026-09-18「两端冻结」）：

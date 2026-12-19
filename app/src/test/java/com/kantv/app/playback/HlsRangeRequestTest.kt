@@ -48,4 +48,15 @@ class HlsRangeRequestTest {
         assertEquals("test", connection.getRequestProperty("Cookie"))
         assertTrue(connection.getRequestProperty("Range").startsWith("bytes="))
     }
+
+    @Test fun retryAfterAcceptsDeltaSecondsAndHttpDateAndBoundsUntrustedDelays() {
+        val atDate = 1_445_412_480_000L
+        assertEquals(600_000L, retryAfterMs(DATE, atDate - 600_000))
+        assertEquals(600_000L, retryAfterMs(" 600 "))
+        assertEquals(86_400_000L, retryAfterMs("999999999999999999999999"))
+        assertEquals(86_400_000L, retryAfterMs(DATE, atDate - 100_000_000))
+        for (value in listOf(null, "", "-10", "0", "10", "299", "1.5", "tomorrow", DATE)) {
+            assertEquals(300_000L, retryAfterMs(value, atDate + 1_000))
+        }
+    }
 }

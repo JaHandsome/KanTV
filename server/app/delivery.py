@@ -2,7 +2,7 @@
 """投递路由叶子模块（无副作用；不 import hub/builder，杜绝横向依赖）。
 
 路由映射与行级准入分开。明文 FLV 还必须通过实测编解码和质量门禁。
-排线与候选取数共用 select_lines，HLS/DASH 有空位时才补一条 FLV。
+排线与候选取数共用 select_lines，单连接主线、双连接 HLS 备线、最多一条 FLV 依次补位。
 
 `builder._collect_media3_items`（静态 `live.media3.json` 候选全集）与
 `hub._line_rows`（按请求 caps 取子集的基础候选集）**必须调用同一函数**，
@@ -18,10 +18,11 @@ import ipaddress
 import json
 from urllib.parse import urlsplit
 
-from app.db import DELIVERABLE_PROFILES, infer_container_from_url, query_in_batches
+from app.config import DEFAULT_SETTINGS
+from app.db import DELIVERABLE_PROFILES, infer_container_from_url, query_in_batches, utcnow
 from app.flv import FLV_MIN_BITRATE_KBPS, supported_codecs, verified_hd
 from app.parser import clearkey_kid
-from app.throughput import THROUGHPUT_FAIL_RATIO
+from app.throughput import THROUGHPUT_FAIL_RATIO, dual_media, peak_start, severe_sample
 
 # route 枚举与 caps 枚举 v1 为**同一封闭集合**（契约 §3.1 / §5.1 逐字一致）。
 # 任何新增必须两端同步（视为破坏性变更，记 HUB_CONTRACT_CHANGELOG）。
@@ -145,6 +146,8 @@ def line_route(row, *, allow_slow=False):
     """仅测速和恢复路径可读取曾通过媒体验证、当前被降速的 FLV。"""
     route = media3_deliverable_route(row.get('container'), row.get('encryption'),
                                      row.get('drm'), row.get('url'))
+    if row.get('quality_tier') == 'dual' and not dual_media(row):
+        return None
     if route == 'flv':
         tier = row.get('quality_tier')
         if tier != 'qualified' and not (allow_slow and tier == 'slow'):
@@ -162,8 +165,10 @@ def _has_clearkey(row):
     return bool(clearkey_kid(parse_clearkey(row.get('drm_key'))))
 
 
-def _deliverable_line(row):
+def _deliverable_line(row, direct_only):
     route = line_route(row)
+    if direct_only:
+        return route in ('hls-ts', 'hls-aes128')
     return route is not None and (route != 'dash-clearkey' or _has_clearkey(row))
 
 
@@ -189,26 +194,40 @@ def _is_flv(row):
     return deliverable_container(row['container'], row['url']) == 'flv'
 
 
+def _backup(row):
+    return _is_flv(row) or row.get('quality_tier') == 'dual'
+
+
 def available_lines(rows, max_lines, *, diversify=False):
-    """统计保留全部主线路，只有名额未满才计一条 FLV。分散落点时 FLV 不抢主线路的落点。"""
-    primary, duplicates, backups = [], [], []
-    seen = set()
+    """统计保留全部主线。双连接只填空位，最后最多补一条 FLV。"""
+    primary, delayed, dual, flv, delayed_flv = [], [], [], [], []
     for row in rows:
+        congested = diversify and (row.get('queue_ms', 0) >= 2500 or severe_sample(row))
         if _is_flv(row):
-            backups.append(row)
-            continue
-        if diversify:
+            (delayed_flv if congested else flv).append(row)
+        elif row.get('quality_tier') == 'dual':
+            dual.append(row)
+        else:
+            (delayed if congested else primary).append(row)
+    seen = set()
+
+    def spread(group):
+        distinct, duplicates = [], []
+        for row in group:
             landing = row.get('landing') or landing_key(row['url'])
-            if landing in seen:
+            if landing in seen and (diversify or _backup(row)):
                 duplicates.append(row)
-                continue
+            else:
+                distinct.append(row)
             seen.add(landing)
-        primary.append(row)
-    picked = primary + duplicates
-    if backups and len(picked) < max_lines:
-        backup = next((r for r in backups if (r.get('landing') or landing_key(r['url'])) not in seen),
-                      backups[0])
-        picked.append(backup)
+        return distinct + duplicates
+
+    # 分散站点不能把已排队的线路提到同站健康备线前面。
+    picked = spread(primary) + spread(delayed)
+    if len(picked) < max_lines:
+        picked.extend(spread(dual)[:max_lines - len(picked)])
+    if len(picked) < max_lines:
+        picked.extend(spread(flv or delayed_flv)[:1])
     return picked
 
 
@@ -217,9 +236,9 @@ def select_lines(rows, max_lines, *, diversify=True):
     return available_lines(rows, max_lines, diversify=diversify)[:max(0, max_lines)]
 
 
-def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROFILES):
-    """Hub 与静态 Media3 共用。快照按 rank，空快照或满额后失效时按分数重选。
-    未排满的健康快照保留原排名。涉及 FLV 补位时另查可用主线路，避免旧快照
+def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROFILES, *, direct_only=False):
+    """Hub、静态 Media3 和直链 M3U 共用。快照按 rank，空快照或满额后失效时按分数重选。
+    未排满的健康快照保留原排名。涉及双连接或 FLV 补位时另查可用主线路，避免旧快照
     遮挡刚恢复的 HLS/DASH。两条路径都在路由和媒体过滤之后才截断。
     """
     channels = tuple(dict.fromkeys(k for k in channels if k))
@@ -231,18 +250,21 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
     slot_count = lineup_slot_counts(db, channels)
     for r in db.query(
             'SELECT l.channel_key AS k, l.rank AS rank, ' + _fields('s.') +
+            ", (SELECT value FROM meta WHERE key='landing:' || s.id) AS landing "
             ' FROM lineups l JOIN sources s ON s.id = l.source_id AND s.channel_key = l.channel_key '
             "WHERE s.status='active' AND s.av LIKE 'video%%' AND COALESCE(s.quality_tier,'') NOT IN ('pending','slow','rejected') "
             'AND l.channel_key IN (%s) AND s.profile IN (%s) ORDER BY l.channel_key, l.rank' % (channel_marks, marks),
             channels + tuple(profiles)):
-        if _deliverable_line(r):
+        if _deliverable_line(r, direct_only):
             lines_by_key.setdefault(r['k'], []).append(r)
     short = []
     for key in channels:
         have = lines_by_key.get(key, [])
         if have:
             have = lines_by_key[key] = select_lines(have, max_lines, diversify=False)
-        if len(have) < max_lines or _is_flv(have[-1]):
+        if direct_only and have and not _backup(have[-1]) and slot_count.get(key, 0) < max_lines:
+            continue
+        if len(have) < max_lines or _backup(have[-1]):
             short.append(key)
     if short:
         key_marks = ','.join('?' * len(short))
@@ -255,15 +277,15 @@ def collect_deliverable_lines(db, channels, max_lines, profiles=DELIVERABLE_PROF
             tuple(short) + tuple(profiles))
         by_key = {}
         for row in cands:
-            if _deliverable_line(row):
+            if _deliverable_line(row, direct_only):
                 by_key.setdefault(row['k'], []).append(row)
         for key, rows in by_key.items():
             have = lines_by_key.get(key)
-            if have and (slot_count.get(key, 0) < max_lines or len(have) == max_lines):
-                if not any(_is_flv(r) for r in rows):
+            if have and (direct_only or slot_count.get(key, 0) < max_lines or len(have) == max_lines):
+                if not direct_only and not any(_backup(r) for r in rows):
                     continue
-                ranked = {r['id'] for r in have}
-                rows = have + [r for r in rows if r['id'] not in ranked]
+                ranked = {r['id']: i for i, r in enumerate(have)}
+                rows.sort(key=lambda r: ranked.get(r['id'], len(ranked)))
                 lines_by_key[key] = select_lines(rows, max_lines, diversify=False)
             else:
                 lines_by_key[key] = select_lines(rows, max_lines)
@@ -313,28 +335,53 @@ def pending_channels(db, channels=None):
 def migration_waiting(db, channels):
     """Do not publish a new snapshot until at least one usable route passes v11."""
     return bool(pending_channels(db, channels)) and not any(
-        r['quality_tier'] == 'qualified' for r in active_routes(db, channels))
+        r['quality_tier'] in ('qualified', 'dual') for r in active_routes(db, channels))
 
 
-def active_routes(db, channels=None, window=0, *, recent_checks=False):
+def _sample_sql(window, now, hours):
+    # 每个子查询均在验证下界内按时间倒序取数。COALESCE 短路，绝不跨时段凑满窗口。
+    since = "COALESCE(s.media_verified_at, s.last_verified, '')"
+
+    def samples(condition):
+        return f"""NULLIF((SELECT json_group_array(json_array(ok, ratio, ttfb_ms, playlist_ms,
+                           dual_ratio, reason='verify')) FROM (
+            SELECT ok, ratio, ttfb_ms, playlist_ms, dual_ratio, reason
+            FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since} {condition}
+            ORDER BY ts DESC, id DESC LIMIT {max(2, int(window))})), '[]')"""
+
+    start = peak_start(now, hours)
+    regular = samples('AND t.ts <= ?')
+    if not start:
+        return regular, (now,)
+    tonight = samples('AND t.ts >= ? AND t.ts <= ?')
+    previous = samples("""AND t.ts >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-7 days') AND t.ts < ?
+                        AND CAST(strftime('%H', t.ts, '+8 hours') AS INTEGER) BETWEEN ? AND ?""")
+    return (f'COALESCE({tonight}, {previous}, {regular})',
+            (start, now, start, start, hours[0], hours[1] - 1, now))
+
+
+def active_routes(db, channels=None, window=0, *, recent_checks=False, now=None, peak_hours_cst=None):
     """Narrow rows for ranking. Filter routes before any per-channel limit."""
     scope, params = channel_scope(channels)
     samples = ''
-    # 回流可能清空 media_verified_at 以唤醒复验，不能因此重新计入上次验证前的故障。
-    since = "COALESCE(s.media_verified_at, s.last_verified, '')"
+    args = ()
+    if window or recent_checks:
+        now = now or utcnow()
     if window:
-        samples = f""", (SELECT group_concat(value) FROM (
-            SELECT CASE WHEN ok=0 THEN {THROUGHPUT_FAIL_RATIO} ELSE ratio END AS value
-            FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since}
-            ORDER BY ts DESC, id DESC LIMIT {max(1, int(window))})) AS samples"""
+        expression, args = _sample_sql(window, now, peak_hours_cst or DEFAULT_SETTINGS['health']['peak_hours_cst'])
+        samples = f', {expression} AS samples'
     if recent_checks:
-        samples += f""",
-            (SELECT ok FROM throughput_checks t WHERE t.source_id=s.id AND t.ts >= {since}
-              ORDER BY ts DESC, id DESC LIMIT 1) AS latest_ok,
-            (SELECT latency_ms FROM health_checks h WHERE h.source_id=s.id AND h.alive=1 AND h.ts >= {since}
-              ORDER BY ts DESC, id DESC LIMIT 1) AS latency_ms"""
+        # 回流可能清空 media_verified_at，不能重新计入上次验证前的故障。
+        samples += """, (SELECT json_group_array(json_array(alive, latency_ms)) FROM (
+            SELECT alive, latency_ms
+              FROM health_checks h WHERE h.source_id=s.id AND h.ts <= ?
+              AND (h.alive=1 OR h.reason IN ('TimeoutError','timeout'))
+              AND h.ts >= COALESCE(s.media_verified_at, s.last_verified, '')
+              ORDER BY ts DESC, id DESC LIMIT 2)) AS latencies"""
+        args += (now,)
+    params = args + params
     rows = db.query("""
-        SELECT id, channel_key, url, container, encryption, drm, profile, score, base_score,
+        SELECT id, channel_key, url, container, encryption, drm, keyformat, profile, score, base_score,
                width, height, fps, bitrate_kbps, video_codec, audio_codec, has_audio,
                quality_label, quality_tier, media_verified_at,
                (SELECT rank FROM lineups l WHERE l.source_id=s.id AND l.channel_key=s.channel_key) AS rank,
@@ -362,5 +409,16 @@ def active_routes(db, channels=None, window=0, *, recent_checks=False):
     for row, route in candidates:
         if route == 'dash-clearkey' and row['id'] not in valid_dash:
             continue
-        row['ratios'] = [float(x) for x in (row.pop('samples', '') or '').split(',') if x]
+        checks = json.loads(row.pop('samples', None) or '[]')
+        ratios = [ratio if ok else THROUGHPUT_FAIL_RATIO for ok, ratio, *_ in checks
+                  if not ok or ratio is not None]
+        row['ratios'] = ratios[:window]
+        row['recent_ratios'] = ratios[:2]
+        latencies = json.loads(row.pop('latencies', None) or '[]')
+        row['latency_ms'] = next((ms for alive, ms in latencies if alive), None)
+        row['queue_ms'] = max([(ms or 0) if alive else 4500 for alive, ms in latencies] +
+                              [ms or 0 for check in checks[:2] for ms in check[2:4]], default=0)
+        if checks:
+            (row['latest_ok'], row['ratio'], row['ttfb_ms'], row['playlist_ms'],
+             row['dual_ratio'], row['verified_sample']) = checks[0]
         yield row
