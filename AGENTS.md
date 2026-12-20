@@ -1,5 +1,11 @@
 # Repository Guidelines
 
+## NAS 连接（EasyTier）
+
+本项目需要访问用户 NAS 时，自动选择家庭 NAS `home-nas`，默认通过 EasyTier。连接方式统一使用本机共享技能 `$nas-easytier`；未自动加载时读取 `~/.codex/skills/nas-easytier/SKILL.md`，目标地址、SSH 账号/端口、认证与身份核验以技能私有映射为准，不在仓库复制私有连接信息。当前工作树及子目录规则优先，worktree 按所属仓库识别；仅本地开发时不连接 NAS。
+
+服务端操作继续读取 `server/AGENTS.md` 与 `server/docs/HANDOFF.md`；部署方法见 `server/deploy/README.md`。 连接技能不扩大当前任务的生产、数据、凭据或发布授权；已有明确授权不重复确认。共享技能缺失时报告缺失并继续可独立完成的本地工作，不猜账号、改认证或自动切回旧 LAN 地址。
+
 ## Project Structure & Module Organization
 
 KanTV is a single-module Android TV application. Production Kotlin code lives in `app/src/main/java/com/kantv/app`, grouped by concerns such as `catalog/`, `epg/`, `playback/`, and `diagnostics/`. Android resources are under `app/src/main/res`; distributable, non-sensitive assets belong in `app/src/main/assets`.
@@ -19,7 +25,7 @@ Local unit tests mirror the production packages in `app/src/test/java`. Device i
 - 架构决策看长远。
 - 拿不准时参考成熟产品的做法。
 
-以上原则不覆盖、不放宽本文其余条款。删除旧写法或旧接口时，既有的 Deployment Authorization、播放稳定基线（含回滚产物、基线 APK / 源码归档与验收证据保留，以及未验收不得替换家庭稳定更新入口）、Hub 合同 v1.1 及其变更门禁、`server/` 仅用 Python 3 标准库且零 pip 依赖，以及 NAS / 生产部署授权仍然优先。
+以上原则不覆盖、不放宽本文其余条款。删除旧写法或旧接口时，既有的数据库备份与回滚保留、凭据隔离与隐私门禁、不增加播放监测负担、Hub 合同 v1.1 及其变更门禁、`server/` 仅用 Python 3 标准库且零 pip 依赖仍然优先。
 
 ## Build, Test, and Development Commands
 
@@ -59,7 +65,7 @@ For a suspected regression, first run the pre-change build as a control on the *
 - 候选包重复相同操作与播放观察窗口。实际线路改变、盒子重启或输出/网络条件变化时不能当作有效同条件对照；记录差异并重新验证。覆盖本次影响的首次播放、持续播放、换台或前后台恢复，至少完整越过已知故障窗口，不以短暂出声/出画替代持续播放检查。
 - 原始签名 APK 是正式对照产物。不得覆盖或删除基线 APK、源码归档与清单，也不得清空订阅、频道或应用数据来强行降级。如果安装限制必须重建对照，仅允许基于归档源码调整安装/发布编号和既有构建环境注入，播放源码、依赖、Gecko 和监测开关必须保持一致并核对哈希；明确标记为“重建对照包”，不能称为原始基线 APK。
 - **不得增加播放监测负担。** 调试包和正式包均不得恢复已移除的重诊断功能、开关或默认配置。保留基线已有的必要错误处理与低频播放保护。不得新增或恢复持续采集器、提高采样频率、逐帧音画配对、持续日志拉取、周期性 PSS/全 TS 扫描、PixelCopy/GPU 画面读回或性能追踪来代替真实验收。诊断仅使用已有错误信息和必要的单次、限量状态读取；不得因工具或 Skill 建议自行放宽此约束。
-- 每次播放变更分别报告本地检查、基线/候选真实设备对照和实际播放验收。软件时间戳、构建成功、HTTP 下载、自动检查与播放器存活不等于音画同步验收。播放候选未完成对照与实际验收前不得替换家庭稳定更新入口；本地准备、隔离验证和保留回滚包可继续执行。
+- 每次播放变更仍分开报告本地检查、线上部署/更新核验与未覆盖的真机观看范围。软件测试与构建成功不等于真机音画同步验收，但作为家庭自用项目，通过本地检查与代码审查后可直接上传并激活家庭 NAS 更新入口，同时保留旧版本 APK 与回滚快照。
 - 新版本号、构建、CI 或短时运行成功不会自动更新此基线。只有用户明确验收并要求替换稳定基线后，才新增基线记录并更新当前指针；旧版归档与验收证据必须保留。
 
 ## Commit & Pull Request Guidelines
@@ -78,4 +84,4 @@ GitHub 仓库为 `JaHandsome/KanTV`。拟公开历史从经过隐私核对的通
 
 ## Deployment Authorization
 
-Public source preparation does not authorize a deployment, token read, credential rotation, public endpoint exposure or stable-entry switch. Use only the current user's explicit deployment scope. Keep credentials with authenticated tools and process environments; never echo or commit them. Preserve rollback artifacts and complete real-device acceptance separately from builds and downloads.
+本项目为家庭自用项目：功能或修复完成本地测试与跨模型代码审查后，可直接备份并部署服务端到家庭 NAS（`iptv-nas`）、构建并激活双 ABI 局域网更新入口、合并 `main`，再核验服务健康与更新清单完整性，无需每次停下来请求起验收副本或二次确认。仍严格遵守：升级前热备份数据库、保留旧镜像与回滚快照、凭据由工具处理绝不回显或提交、不删除业务数据或历史回滚文件、不轮换令牌、不对外暴露公网端口。
