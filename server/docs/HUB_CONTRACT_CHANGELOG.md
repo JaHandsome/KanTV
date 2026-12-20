@@ -32,7 +32,7 @@
 - 变更前：短缓冲只参与整次附着的结果判断，缺少本次打开的缓冲、Range、直播偏移、丢帧和切换依据。
 - 变更后：仅给 `results[]` 增加七个独立可选字段。正整数 `rebuffers`、`rebuffer_ms` 为已计入的缓冲次数和累计毫秒，`weak_live_offset_ms` 为弱 HLS 实际应用的目标偏移毫秒，`dropped_frames` 为丢帧总数。`range_mode` 取本次峰值（`single` < `probing` < `dual`），`range_rate_limited` 仅本次主请求或 Range 实收 403/429 触发站点冷却时报 true。`switch_reason` 为切线或失败原因码，取 `stall_backup_timeout`、`stall_last_timeout`、`rebuffer_unstable`、`first_frame_timeout`、`frame_freeze`、`behind_live_window`、`ended`、`player_error` 或 `manual_switch`。零、false、未测及不适用值省略。
 - 客户端同步状态：复用已有事件和结束回流，每次打开或原地追直播独立计数，旧队列缺键可读。整次附着的 outcome 与冻结口径不变。
-- 服务端同步状态：沿用 `playback_reports.raw_json` 透明保存完整结果项，不提升 SQLite `schema_version`，未部署。
+- 服务端同步状态：沿用 `playback_reports.raw_json` 透明保存完整结果项，不提升 SQLite `schema_version`，已部署。
 - 备注：保持 v1.1、`hub_schema=2` 和 caps 枚举不变。新增字段仅供只读排查，不参与自动删除、降级或拉黑。
 
 ### 2026-12-17 — §3.1 恢复投递合格明文 FLV 兜底线路（实现说明）
