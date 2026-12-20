@@ -554,6 +554,22 @@ class TestFeedback(HubCase):
              'results': [r]}
         return p
 
+    def test_optional_attempt_metrics_round_trip_only_in_raw_json(self):
+        payload = self._payload(outcome='fail', fail_reason='network', stalls=1, stall_seconds=12)
+        payload['hub_schema'] = 2
+        item = dict(payload['results'][0], rebuffers=3, rebuffer_ms=2400, range_mode='dual',
+                    range_rate_limited=True, weak_live_offset_ms=15000, dropped_frames=9,
+                    switch_reason='stall_backup_timeout')
+        payload['results'].append(item)
+        counts = self.hub.record_feedback(payload)
+        self.assertEqual((counts['accepted'], counts['rejected']), (2, 0))
+        old, new = map(dict, self.db.query('SELECT * FROM playback_reports ORDER BY id'))
+        self.assertEqual(json.loads(new.pop('raw_json')), item)
+        self.assertEqual(json.loads(old.pop('raw_json')), payload['results'][0])
+        old.pop('id')
+        new.pop('id')
+        self.assertEqual(new, old)
+
     def test_feedback_log_keeps_client_and_url_key_on_one_line(self):
         """回流里的 client / url_key 带换行时，警告和汇总仍是一条日志。"""
         payload = self._payload(

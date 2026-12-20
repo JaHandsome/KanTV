@@ -27,7 +27,11 @@ internal class PlaybackHttpSession(
     val worker: HlsRangeWorker,
     private val createHttp: (Map<String, String>, HttpTimeouts) -> HttpDataSource,
     val nowMs: () -> Long = SystemClock::elapsedRealtime,
+    metrics: PlaybackAttemptMetrics? = null,
+    private val rangeApplicable: Boolean = false,
 ) {
+    var metrics = metrics
+        private set
     val headers = headers.filterKeys { !it.equals("Connection", true) }
     val segments = HlsSegmentRegistry()
     private val active = mutableSetOf<PlaybackHttpTransfer>()
@@ -41,7 +45,7 @@ internal class PlaybackHttpSession(
     @Synchronized
     fun firstFrame(renderTimeMs: Long): Boolean {
         if (closed || renderTimeMs < startedAtMs) return false
-        if (policy == null) policy = HlsRangePolicy().also {
+        if (policy == null) policy = HlsRangePolicy(if (rangeApplicable) metrics else null).also {
             if (rangesDisabled) it.coolDownUntil(Long.MAX_VALUE)
         }
         return true
@@ -82,7 +86,7 @@ internal class PlaybackHttpSession(
             headers.keys.none { it.equals("Range", true) } && spec.httpRequestHeaders.keys.none { it.equals("Range", true) }
         ) segments.durationMs(uri) else null
         return PlaybackHttpTransfer(
-            this, createHttp(headers, timeouts), current.takeIf { duration != null }, duration ?: 0L,
+            this, createHttp(headers, timeouts), current.takeIf { duration != null }, duration ?: 0L, metrics,
         ).also { active.add(it) }
     }
 
@@ -92,7 +96,8 @@ internal class PlaybackHttpSession(
     }
 
     @Synchronized
-    fun reset() {
+    fun reset(metrics: PlaybackAttemptMetrics? = null) {
+        this.metrics = metrics
         policy = null
         startedAtMs = nowMs()
         active.forEach { it.cancel() }
@@ -167,6 +172,7 @@ internal class PlaybackHttpTransfer(
     private val main: HttpDataSource,
     private val policy: HlsRangePolicy?,
     private val durationMs: Long,
+    private val metrics: PlaybackAttemptMetrics?,
 ) {
     private val start = session.nowMs()
     private val mode = policy?.modeAt(start)
@@ -194,6 +200,7 @@ internal class PlaybackHttpTransfer(
                 if (origin != null) {
                     val delay = retryAfterMs(failure.headerFields.header("Retry-After"))
                     val until = session.worker.limitFromMain(origin, session.nowMs(), delay)
+                    metrics?.onRateLimited()
                     policy?.coolDownUntil(until)
                 }
             }
@@ -215,6 +222,7 @@ internal class PlaybackHttpTransfer(
                 mid = request.mid
                 task = session.worker.start(request, session.nowMs) { failure ->
                     if (failure is HlsRateLimit) {
+                        if (!failure.inherited) metrics?.onRateLimited()
                         policy.coolDownUntil(session.nowMs() + failure.durationMs)
                     } else {
                         session.disableRanges(policy)

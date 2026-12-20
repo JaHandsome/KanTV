@@ -1,7 +1,7 @@
 package com.kantv.app.playback
 
 /** One instance per playback attempt. Only complete, eligible segments contribute samples. */
-internal class HlsRangePolicy {
+internal class HlsRangePolicy(private val metrics: PlaybackAttemptMetrics? = null) {
     enum class Mode { SINGLE, PROBING, DUAL, COOLDOWN }
 
     private var mode = Mode.SINGLE
@@ -9,6 +9,10 @@ internal class HlsRangePolicy {
     private var missedProbes = 0
     private var lastSingleMs = 0L
     private var retryAtMs = 0L
+
+    init {
+        metrics?.onRangeMode(mode)
+    }
 
     @Synchronized
     fun modeAt(nowMs: Long): Mode {
@@ -55,6 +59,7 @@ internal class HlsRangePolicy {
 
     private fun transition(next: Mode) {
         mode = next
+        metrics?.onRangeMode(next)
         consecutive = 0
         missedProbes = 0
     }

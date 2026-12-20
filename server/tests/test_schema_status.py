@@ -32,6 +32,7 @@ from app.db import (
 from app.delivery import active_routes, collect_deliverable_lines, migration_waiting, pending_channels
 from app.health import HealthMonitor
 from app.hub import Hub
+from app.range_probe import RangeProbe
 from app.scheduler import Scheduler
 from app.schema import DDL_V1, DDL_V2, SCHEMA_VERSION
 from app.status import STATUS_KEYS, StatusProvider
@@ -548,6 +549,23 @@ class TestStatusView(ServerCase):
             self.assertEqual(p.healthz()[1]['probe_alive_rate'], 1.0)
             self.assertEqual(len(hits), 2)
 
+    def test_api_status_counts_active_target_dual_sources_and_live_cooldowns(self):
+        for i, (key, status) in enumerate((('CCTV1', 'active'), ('CCTV2', 'active'),
+                                           ('CCTV1', 'dead'), ('old', 'active'))):
+            sid = status_source(self.db, f'http://x/{i}', key=key, status=status, av='video')
+            self.db.execute("UPDATE sources SET quality_tier='dual' WHERE id=?", (sid,))
+        status_source(self.db, 'http://x/other', key='CCTV1', status='active', av='video')
+        self.assertEqual(StatusProvider(self.cfg, self.db).api_status()['range_cooldown_sites'], 0)
+        probe = RangeProbe()
+        provider = StatusProvider(self.cfg, self.db, range_probe=probe)
+        with patch('app.range_probe.time.monotonic', return_value=1):
+            probe.cooldown('a' * 64, None, 'http_403')
+            snap = provider.api_status()
+        self.assertEqual(snap['dual_sources'], 2)
+        self.assertEqual(snap['range_cooldown_sites'], 1)
+        with patch('app.range_probe.time.monotonic', return_value=3601):
+            self.assertEqual(provider.api_status()['range_cooldown_sites'], 0)
+
     def test_api_status_exposes_pending_reverify_and_slow_routes(self):
         """P1：/api/status 暴露待复验数与慢线路数。"""
         s1 = status_source(self.db, 'http://x/pr1', key='CCTV1', status='active', av='video')
@@ -727,9 +745,11 @@ class TestMigrationWindow(unittest.TestCase):
             self.assertEqual(len(json.loads(products[1].read_bytes())['channels']), 3)
 
         with (patch.object(main, 'ROOT', self.cfg.root), patch.object(main, 'setup_logging'),
-              patch.object(main, 'HttpServer'), patch.object(main.signal, 'signal'),
+              patch.object(main, 'HttpServer') as http, patch.object(main.signal, 'signal'),
               patch.object(Scheduler, 'start', first_tick), patch.object(Scheduler, 'join')):
             self.assertEqual(main.main([]), 0)
+            provider = http.call_args.args[1]
+            self.assertIs(provider.range_probe, provider.scheduler.net.range_probe)
         self.assertEqual(ran, ['verify', 'rebuild', 'probe', 'discovery'])
 
     def test_no_artifacts_and_partial_channel_recovery(self):

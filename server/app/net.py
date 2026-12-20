@@ -854,7 +854,7 @@ class NetClient(object):
                 return (status, body, ct, final_url)
         except urllib.error.HTTPError as exc:
             if site and exc.code in (403, 429):
-                self.range_probe.cooldown(site, exc.headers)
+                self.range_probe.cooldown(site, exc.headers, f'http_{exc.code}')
             exc.close()
             raise
         finally:

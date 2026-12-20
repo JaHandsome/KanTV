@@ -24,7 +24,7 @@ private const val MIB = 1024 * 1024
 private const val MIN_LIMIT_MS = 300_000L
 private const val MAX_LIMIT_MS = 86_400_000L
 
-internal class HlsRateLimit(val durationMs: Long) : IOException()
+internal class HlsRateLimit(val durationMs: Long, val inherited: Boolean = false) : IOException()
 
 internal fun retryAfterMs(value: String?, wallTimeMs: Long = System.currentTimeMillis()): Long {
     val text = value?.trim()?.takeIf { it.isNotEmpty() } ?: return MIN_LIMIT_MS
@@ -188,7 +188,7 @@ internal class HlsRangeWorker(
         if (until != null) {
             val remaining = until - nowMs()
             if (remaining > 0) {
-                onRejection(HlsRateLimit(remaining))
+                onRejection(HlsRateLimit(remaining, inherited = true))
                 return null
             }
             blockedUntil.remove(request.origin)

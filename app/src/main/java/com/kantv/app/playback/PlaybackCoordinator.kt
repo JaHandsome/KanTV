@@ -31,6 +31,8 @@ class PlaybackCoordinator(
     /** 自动切走、终端失败或进入冷却时记录，原地重开和手动切线不计。 */
     private val onSourceAttemptFailed: (PlaybackRequest, PlaybackErrorKind) -> Unit = { _, _ -> },
     private val isSourceCoolingDown: (PlaybackRequest) -> Boolean = { false },
+    private val onFeedbackAttempt: (RouteSession, PlaybackAttemptMetrics) -> Unit = { _, _ -> },
+    private val onSwitchReason: (PlaybackSwitchReason) -> Unit = {},
 ) {
     constructor(
         engine: PlaybackEngine,
@@ -233,6 +235,7 @@ class PlaybackCoordinator(
     fun switchToNextSource(): Boolean {
         if (paused) return false
         if (activeSourceIndex >= activeRequests.lastIndex) return false
+        onSwitchReason(PlaybackSwitchReason.MANUAL_SWITCH)
         switchToNextSourceInternal()
         return true
     }
@@ -353,6 +356,12 @@ class PlaybackCoordinator(
 
     private fun onEngineEvent(event: PlaybackEvent) {
         if (event.sessionId != activeSessionId) return
+        // Media3 can retry the format even while paused. Attach the new counters without
+        // advancing the health policy, watch time, or opening stage.
+        if (event is PlaybackEvent.Technical && event.update is PlaybackTechnicalUpdate.AttemptStarted) {
+            activeRouteSession?.let { onFeedbackAttempt(it, event.update.metrics) }
+            return
+        }
         if (paused || pendingRecoveryOnResume || cooldownDueMs != null || terminalFailure) return
         // The health policy runs first and may leave for the next candidate. Everything below would
         // then be applied to the candidate that just replaced this one, so stop here instead.
@@ -415,6 +424,7 @@ class PlaybackCoordinator(
             }
             is PlaybackEvent.Technical -> {
                 val next = when (val update = event.update) {
+                    is PlaybackTechnicalUpdate.AttemptStarted -> return
                     is PlaybackTechnicalUpdate.StreamDeliverySelected -> openingStage
                     is PlaybackTechnicalUpdate.RuntimeGeneration -> if (update.reopened) {
                         trackSnapshot = null
@@ -450,8 +460,19 @@ class PlaybackCoordinator(
         }
     }
 
-    private fun handleFailure(kind: PlaybackErrorKind, errorCode: Int) {
+    private fun handleFailure(
+        kind: PlaybackErrorKind,
+        errorCode: Int,
+        reason: PlaybackSwitchReason = when {
+            kind == PlaybackErrorKind.BEHIND_LIVE_WINDOW -> PlaybackSwitchReason.BEHIND_LIVE_WINDOW
+            errorCode == END_OF_LIVE_STREAM -> PlaybackSwitchReason.ENDED
+            errorCode == FIRST_FRAME_TIMEOUT_ERROR_CODE -> PlaybackSwitchReason.FIRST_FRAME_TIMEOUT
+            errorCode == FRAME_PROGRESS_TIMEOUT_ERROR_CODE -> PlaybackSwitchReason.FRAME_FREEZE
+            else -> PlaybackSwitchReason.PLAYER_ERROR
+        },
+    ) {
         if (paused) return
+        onSwitchReason(reason)
         renderedFirstFrame = false
         bufferingGeneration++
         frameProgressGeneration++
@@ -550,6 +571,7 @@ class PlaybackCoordinator(
 
     /** Spend the in-place recovery budget only when no healthy alternative remains. */
     private fun onCandidateUnstable() {
+        onSwitchReason(PlaybackSwitchReason.REBUFFER_UNSTABLE)
         healthPolicy.endSource(elapsedRealtimeMs(), RebufferEndReason.SOURCE_SWITCHED)
         renderedFirstFrame = false
         bufferingGeneration++
@@ -617,10 +639,16 @@ class PlaybackCoordinator(
         val startMs = healthPolicy.bufferingStartedAtMs ?: return
         val observedSession = activeSessionId
         val observedGeneration = ++bufferingGeneration
-        val deadlineMs = startMs + healthPolicy.stallLimitMs
+        val limitMs = healthPolicy.stallLimitMs
+        val deadlineMs = startMs + limitMs
         scheduler.schedule((deadlineMs - elapsedRealtimeMs()).coerceAtLeast(0L)) {
             if (!paused && activeSessionId == observedSession && bufferingGeneration == observedGeneration) {
-                handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, STALL_ERROR_CODE)
+                val reason = if (limitMs == RebufferHealthPolicy.BACKUP_REBUFFER_LIMIT_MS) {
+                    PlaybackSwitchReason.STALL_BACKUP_TIMEOUT
+                } else {
+                    PlaybackSwitchReason.STALL_LAST_TIMEOUT
+                }
+                handleFailure(PlaybackErrorKind.TEMPORARY_NETWORK, STALL_ERROR_CODE, reason)
             }
         }
     }

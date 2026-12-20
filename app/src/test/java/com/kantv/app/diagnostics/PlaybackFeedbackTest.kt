@@ -9,7 +9,13 @@ import com.kantv.app.catalog.HubClientIdentity
 import com.kantv.app.catalog.HubNotice
 import com.kantv.app.playback.FakeEngine
 import com.kantv.app.playback.FakeScheduler
+import com.kantv.app.playback.HlsRangePolicy
+import com.kantv.app.playback.PlaybackAttemptMetrics
 import com.kantv.app.playback.PlaybackCoordinator
+import com.kantv.app.playback.PlaybackSwitchReason
+import com.kantv.app.playback.PlaybackTechnicalUpdate
+import com.kantv.app.playback.RecoveryPolicy
+import com.kantv.app.playback.weakHlsLiveConfiguration
 import com.kantv.app.playback.PlaybackErrorKind
 import com.kantv.app.playback.PlaybackEvent
 import com.kantv.app.playback.PlaybackRequest
@@ -52,6 +58,170 @@ class PlaybackFeedbackTest {
     }
 
     // ---------- 采集 ----------
+
+    @Test fun attemptMetricsRoundTripWithIdenticalOmissionAndPrivacyRules() {
+        val item = result().copy(
+            rebuffers = 3, rebufferMs = 2_700, rangeMode = "dual", rangeRateLimited = true,
+            weakLiveOffsetMs = 15_000, droppedFrames = 12, switchReason = "stall_backup_timeout",
+        )
+        val expected = mapOf(
+            "rebuffers" to 3, "rebuffer_ms" to 2700, "range_mode" to "dual", "range_rate_limited" to true,
+            "weak_live_offset_ms" to 15000, "dropped_frames" to 12, "switch_reason" to "stall_backup_timeout",
+        )
+        fun rows(value: PlaybackFeedbackResult) = listOf(
+            org.json.JSONArray(FeedbackQueueCodec.encode(listOf(value))).getJSONObject(0),
+            org.json.JSONObject(encodeResult(value)).getJSONArray("results").getJSONObject(0),
+        )
+        for (row in rows(item)) {
+            expected.forEach { (name, value) -> assertEquals(name, value, row.get(name)) }
+            assertTrue(row.toString().length < 4000)
+        }
+        assertEquals(listOf(item), FeedbackQueueCodec.decode(FeedbackQueueCodec.encode(listOf(item))))
+        val invalid = result().copy(
+            rebuffers = 0, rebufferMs = 0, weakLiveOffsetMs = 0, droppedFrames = 0,
+            rangeMode = "https://stream.invalid/path?q=secret", switchReason = "Authorization: Bearer private",
+        )
+        for (row in rows(result()) + rows(invalid)) expected.keys.forEach { assertFalse(it, row.has(it)) }
+        for (json in listOf(encodeResult(invalid), FeedbackQueueCodec.encode(listOf(invalid)))) {
+            for (text in listOf("http", "stream.invalid", "?q", "secret", "Authorization", "Bearer", "private")) {
+                assertFalse(text, json.contains(text, ignoreCase = true))
+            }
+        }
+    }
+
+    @Test fun legacyQueueEntriesWithoutAttemptKeysSurviveMixedBatches() {
+        val old = """{"channel_id":"old","url_key":"$urlKey","outcome":"ok","route":"hls-ts","engine":"media3"}"""
+        val batch = FeedbackQueueCodec.decode("""[$old,$old]""")
+        assertEquals(2, batch.size)
+        assertEquals("old", batch.first().channelId)
+        val modern = result().copy(droppedFrames = 8)
+        val mixed = batch + modern
+        assertEquals(mixed, FeedbackQueueCodec.decode(FeedbackQueueCodec.encode(mixed)))
+        for (row in batch) {
+            assertNull(row.rangeMode)
+            assertFalse(row.rangeRateLimited)
+            assertNull(row.switchReason)
+            assertNull(row.droppedFrames)
+            assertNull(row.rebuffers)
+            assertNull(row.rebufferMs)
+            assertNull(row.weakLiveOffsetMs)
+        }
+    }
+
+    @Test fun opensIsolateLateCallbacksButLeaveSessionOutcomeIntact() {
+        val collector = playing()
+        val old = PlaybackAttemptMetrics(7, 1, 12_000)
+        collector.onAttemptStarted(old)
+        repeat(5) { collector.onRebufferCounted(800) }
+        collector.onSwitchReason(PlaybackSwitchReason.PLAYER_ERROR)
+        val current = PlaybackAttemptMetrics(7, 2)
+        collector.onAttemptStarted(current)
+        old.onRangeMode(HlsRangePolicy.Mode.DUAL)
+        old.onRateLimited()
+        old.onDroppedFrames(7, 1, 32)
+        current.onDroppedFrames(6, 2, 21)
+        current.onDroppedFrames(7, 1, 43)
+        val row = checkNotNull(collector.finish(30_000))
+        assertEquals(FeedbackOutcome.PARTIAL, row.outcome)
+        assertNull(row.rangeMode)
+        assertNull(row.weakLiveOffsetMs)
+        assertNull(row.rebuffers)
+        assertNull(row.rebufferMs)
+        assertNull(row.droppedFrames)
+        assertFalse(row.rangeRateLimited)
+        assertNull(row.switchReason)
+    }
+
+    @Test fun activeAttemptReportsPeakRangeModeWeakTargetAndDroppedFrameBatches() {
+        val collector = playing()
+        val offset = checkNotNull(weakHlsLiveConfiguration(20_000, 6_000)).targetOffsetMs
+        val metrics = PlaybackAttemptMetrics(4, 2, offset)
+        collector.onAttemptStarted(metrics)
+        val policy = HlsRangePolicy(metrics)
+        assertEquals("single", metrics.rangeMode)
+        repeat(2) { policy.complete(HlsRangePolicy.Mode.SINGLE, 5000, 5000, 4500, 0) }
+        assertEquals("probing", metrics.rangeMode)
+        repeat(2) { policy.complete(HlsRangePolicy.Mode.PROBING, 5000, 3500, 3000, 0) }
+        assertEquals("dual", metrics.rangeMode)
+        policy.coolDownUntil(100)
+        policy.modeAt(101)
+        assertFalse(metrics.rangeRateLimited)
+        metrics.onRateLimited()
+        metrics.onDroppedFrames(4, 2, 3)
+        metrics.onDroppedFrames(4, 2, 5)
+        collector.onRebufferCounted(700)
+        collector.onRebufferCounted(900)
+        val row = checkNotNull(collector.finish(30_000))
+        assertEquals("dual", row.rangeMode)
+        assertTrue(row.rangeRateLimited)
+        assertEquals(12_000L, row.weakLiveOffsetMs)
+        assertEquals(8, row.droppedFrames)
+        assertEquals(2, row.rebuffers)
+        assertEquals(1_600L, row.rebufferMs)
+        assertNull(row.switchReason)
+    }
+
+    @Test fun coordinatorReportsTheTriggerBeforeBackupOrTerminalSettlement() {
+        for (reason in PlaybackSwitchReason.entries) {
+            val engine = FakeEngine()
+            val scheduler = FakeScheduler()
+            var now = 0L
+            val collector = PlaybackFeedbackCollector(nowMs = { now })
+            var settled: PlaybackFeedbackResult? = null
+            fun settle(kind: PlaybackErrorKind) {
+                collector.recordNativeFailure(kind)
+                settled = collector.finish()
+            }
+            val coordinator = PlaybackCoordinator(
+                engineFactory = { engine }, scheduler = scheduler, elapsedRealtimeMs = { now },
+                policy = RecoveryPolicy(maxAutomaticReopens = 0),
+                onStateChanged = { if (it is PlaybackUiState.Failed) settle(it.kind) },
+                onFirstFrame = { collector.onFirstFrame() },
+                onRebufferCounted = collector::onRebufferCounted,
+                onFeedbackAttempt = { _, metrics -> collector.onAttemptStarted(metrics) },
+                onSwitchReason = collector::onSwitchReason,
+                onNativeSourceFailed = { _, kind -> settle(kind) },
+                onActiveSourceChanged = { if (settled == null) settled = collector.finish() },
+            )
+            val primary = PlaybackRequest("ch", "https://fixture.invalid/live")
+            val last = reason == PlaybackSwitchReason.STALL_LAST_TIMEOUT || reason == PlaybackSwitchReason.PLAYER_ERROR
+            coordinator.select(if (last) listOf(primary) else listOf(primary, primary.copy(uri = "backup")))
+            val id = engine.lastSession
+            collector.begin(session())
+            val metrics = PlaybackAttemptMetrics(id, 1)
+            engine.emit(PlaybackEvent.Technical(id, PlaybackTechnicalUpdate.AttemptStarted(metrics)))
+            engine.emit(PlaybackEvent.Technical(id + 1, PlaybackTechnicalUpdate.AttemptStarted(PlaybackAttemptMetrics(id + 1, 2))))
+            metrics.onDroppedFrames(id, 1, 2)
+            if (reason != PlaybackSwitchReason.FIRST_FRAME_TIMEOUT) engine.emit(PlaybackEvent.FirstFrame(id))
+            when (reason) {
+                PlaybackSwitchReason.STALL_BACKUP_TIMEOUT, PlaybackSwitchReason.STALL_LAST_TIMEOUT -> {
+                    engine.emit(PlaybackEvent.Loading(id))
+                    now = if (last) 25_000 else 12_000
+                    scheduler.runNextWithDelay(now)
+                }
+                PlaybackSwitchReason.FIRST_FRAME_TIMEOUT -> scheduler.runNextWithDelay(5_500)
+                PlaybackSwitchReason.FRAME_FREEZE -> {
+                    now = 15_000
+                    scheduler.runNextWithDelay(6_000)
+                }
+                PlaybackSwitchReason.REBUFFER_UNSTABLE -> {
+                    now = 10_000
+                    engine.emit(PlaybackEvent.Loading(id))
+                    now += 12_000
+                    engine.emit(PlaybackEvent.Ready(id))
+                }
+                PlaybackSwitchReason.ENDED -> engine.emit(PlaybackEvent.Ended(id))
+                PlaybackSwitchReason.BEHIND_LIVE_WINDOW ->
+                    engine.emit(PlaybackEvent.Error(id, PlaybackErrorKind.BEHIND_LIVE_WINDOW, 1002))
+                PlaybackSwitchReason.PLAYER_ERROR ->
+                    engine.emit(PlaybackEvent.Error(id, PlaybackErrorKind.AUTHORIZATION, 403))
+                PlaybackSwitchReason.MANUAL_SWITCH -> assertTrue(coordinator.switchToNextSource())
+            }
+            assertEquals(reason.code, reason.code, settled?.switchReason)
+            assertEquals(2, settled?.droppedFrames)
+            if (reason == PlaybackSwitchReason.REBUFFER_UNSTABLE) assertEquals(12_000L, settled?.rebufferMs)
+        }
+    }
 
     @Test fun nullIdentifiersInPersistedFeedbackAreNotUploadedAsStrings() {
         val missing = org.json.JSONObject.NULL
@@ -304,12 +474,12 @@ class PlaybackFeedbackTest {
         assertEquals(FeedbackOutcome.OK, result.outcome)
     }
 
-    @Test fun `repeated rebuffers add no new wire fields and leave the stall counters alone`() {
+    @Test fun `repeated rebuffers add exactly two wire fields and leave the stall counters alone`() {
         val collector = playing()
         repeat(9) { collector.onRebufferCounted(2_000L) }
         val result = requireNotNull(collector.finish(nowMs = 200_000L))
         assertEquals(FeedbackOutcome.PARTIAL, result.outcome)
-        // 契约 §4 的字段集不变：短缓冲不改写既有停帧字段。
+        // 契约 §4 仅增加短缓冲次数与总时长，不改写既有停帧字段。
         assertEquals(0, result.stalls)
         assertEquals(0L, result.stallSeconds)
         val body = FeedbackPayloadEncoder.encode(
@@ -318,7 +488,16 @@ class PlaybackFeedbackTest {
         )
         assertTrue(body.contains("\"outcome\":\"partial\""))
         assertTrue(body.contains("\"stalls\":0"))
-        assertFalse(body.contains("rebuffer"))
+        val row = org.json.JSONObject(body).getJSONArray("results").getJSONObject(0)
+        assertEquals(9, row.getInt("rebuffers"))
+        assertEquals(18_000L, row.getLong("rebuffer_ms"))
+        assertEquals(0L, row.getLong("stall_seconds"))
+        val allowed = setOf("rebuffers", "rebuffer_ms")
+        assertFalse(row.keys().asSequence().any { "rebuffer" in it && it !in allowed })
+        val original = org.json.JSONObject(encodeResult(result.copy(rebuffers = null, rebufferMs = null)))
+            .getJSONArray("results").getJSONObject(0)
+        assertFalse(original.toString().contains("rebuffer"))
+        assertEquals(original.keys().asSequence().toSet() + allowed, row.keys().asSequence().toSet())
     }
 
     @Test fun `a failure outranks a rebuffering session`() {

@@ -126,6 +126,7 @@ class PlaybackHttpDataSourceTest {
     }
     private fun session(headers: Map<String, String> = emptyMap()) = PlaybackHttpSession(
         headers, worker, { _, timeout -> timeouts += timeout; primary }, { now },
+        metrics = PlaybackAttemptMetrics(1, 1), rangeApplicable = true,
     )
     private val session = session()
 
@@ -332,6 +333,8 @@ class PlaybackHttpDataSourceTest {
                 assertNull(source.secondary())
                 assertEquals(Mode.COOLDOWN, attempt.policy?.modeAt(now))
             }
+            assertEquals(code == 403 || code == 429, attempt.metrics?.rangeRateLimited)
+            assertEquals("probing", attempt.metrics?.rangeMode)
             assertArrayEquals(segmentBytes, source.readRemaining())
             source.close()
             attempt.close()
@@ -360,9 +363,13 @@ class PlaybackHttpDataSourceTest {
             override fun open(dataSpec: DataSpec): Long = throw failure
             override fun getUri() = null
         }
-        val startup = PlaybackHttpSession(emptyMap(), worker, { _, _ -> denied }, { now })
+        val startup = PlaybackHttpSession(
+            emptyMap(), worker, { _, _ -> denied }, { now }, metrics = PlaybackAttemptMetrics(1, 1),
+        )
         val manifest = startup.factory(C.DATA_TYPE_MANIFEST).createDataSource()
         assertSame(failure, assertThrows(IOException::class.java) { manifest.open(spec) })
+        assertTrue(checkNotNull(startup.metrics).rangeRateLimited)
+        assertNull(startup.metrics?.rangeMode)
         assertEquals(0L, primary.closed.count)
         startup.close()
         now += 599_999
@@ -372,6 +379,32 @@ class PlaybackHttpDataSourceTest {
         assertNull(source.secondary())
         assertArrayEquals(segmentBytes, source.readRemaining())
         source.close()
+    }
+
+    @Test fun latePolicyAndPrimaryBanStayWithTheTransferOpenedBeforeLiveSeek() {
+        val old = PlaybackAttemptMetrics(7, 1)
+        val next = PlaybackAttemptMetrics(7, 1)
+        lateinit var owner: PlaybackHttpSession
+        val denied = object : HttpDataSource by primary {
+            override fun open(dataSpec: DataSpec): Long {
+                owner.reset(next)
+                owner.firstFrame(now)
+                throw HttpDataSource.InvalidResponseCodeException(403, "Denied", null, emptyMap(), spec, byteArrayOf())
+            }
+        }
+        owner = PlaybackHttpSession(emptyMap(), worker, { _, _ -> denied }, { now }, old, rangeApplicable = true)
+        owner.segments.update(livePlaylist(listOf(tsSegment(TEST_TS))))
+        owner.firstFrame(now)
+        val previousPolicy = checkNotNull(owner.policy)
+        val source = owner.factory(C.DATA_TYPE_MEDIA).createDataSource()
+        assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) { source.open(spec) }
+        previousPolicy.modeAt(now + 300_000)
+        repeat(2) { previousPolicy.complete(Mode.SINGLE, 5000, 5000, 4500, now + 300_000) }
+        assertEquals("probing", old.rangeMode)
+        assertTrue(old.rangeRateLimited)
+        assertEquals("single", next.rangeMode)
+        assertFalse(next.rangeRateLimited)
+        owner.close()
     }
 
     @Test fun primaryBanCancelsOnlyAnInFlightTailFromThatOrigin() {

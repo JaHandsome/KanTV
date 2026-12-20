@@ -384,6 +384,37 @@ class TestRange(OutputCase):
                     self.assertEqual(result['download_ms'], 800 if failure else 1200)
                     self.assertFalse(self.net.range_probe._busy)
 
+    def test_cooldowns_log_only_digest_reason_and_bounded_seconds_and_expire(self):
+        probe = self.net.range_probe
+        site = landing_key(self.edge)
+        headers = {'Retry-After': '999999', 'Authorization': 'private'}
+        with self.assertLogs('range_probe', 'WARNING') as logs:
+            probe.cooldown(site, None, 'mismatch')
+            probe.cooldown(site, headers, 'http_429')
+            probe.cooldown(site, None, 'timeout')  # No extension.
+            probe.cooldown(self.url, None, self.edge)
+        self.assertEqual(logs.output, [
+            f'WARNING:range_probe:site={site[:12]} reason=mismatch cooldown_s=3600',
+            f'WARNING:range_probe:site={site[:12]} reason=http_429 cooldown_s=86400',
+            'WARNING:range_probe:site=unknown reason=unknown cooldown_s=3600',
+        ])
+        self.assertEqual(probe.active_cooldown_count(), 2)
+        self.now += 3600
+        self.assertEqual(probe.active_cooldown_count(), 1)
+        self.assertEqual(set(probe._until), {site})
+        self.now += 82800
+        self.assertEqual(probe.active_cooldown_count(), 0)
+        self.assertFalse(probe._until)
+
+    def test_range_failure_codes_do_not_include_request_details(self):
+        for error, reason in ((403, 'http_403'), (429, 'http_429'), ('corrupt', 'mismatch')):
+            self.error = error
+            self.now += 86401
+            with self.assertLogs('range_probe', 'WARNING') as logs:
+                self.assertIsNone(self.measure()['dual_ratio'])
+            for line in logs.output:
+                self.assertRegex(line, rf'^WARNING:range_probe:site=[0-9a-f]{{12}} reason={reason} cooldown_s=\d+$')
+
     def test_retry_after_is_bounded_for_seconds_dates_and_invalid_values(self):
         probe = self.net.range_probe
         for i, (value, seconds) in enumerate((
@@ -617,8 +648,12 @@ class TestRange(OutputCase):
             return handler.http_error_302(request, io.BytesIO(), 302, 'Found', headers)
 
         handler.parent.open.side_effect = redirected
-        with patch.object(self.net._opener, 'open', side_effect=redirect), self.assertRaises(HTTPError):
-            self.net.fetch_ex(self.url, timing={}, require_complete=True)
+        with self.assertLogs('range_probe', 'WARNING') as logs:
+            with patch.object(self.net._opener, 'open', side_effect=redirect), self.assertRaises(HTTPError):
+                self.net.fetch_ex(self.url, timing={}, require_complete=True)
+        self.assertEqual(logs.output, [
+            f'WARNING:range_probe:site={landing_key(self.edge)[:12]} reason=http_429 cooldown_s=7200',
+        ])
         for url in (self.url, self.edge):
             site = landing_key(url)
             self.net.range_probe.acquire(site, 0)

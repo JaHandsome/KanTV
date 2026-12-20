@@ -61,6 +61,7 @@ import com.kantv.app.playback.PlaybackEngineFactory
 import com.kantv.app.playback.PlaybackCoordinator
 import com.kantv.app.playback.PlaybackRequest
 import com.kantv.app.playback.PlaybackStatusCopy
+import com.kantv.app.playback.PlaybackSwitchReason
 import com.kantv.app.playback.RouteSourceKind
 import com.kantv.app.playback.RouteSelectionToken
 import com.kantv.app.playback.RouteSession
@@ -303,12 +304,15 @@ class MainActivity : AppCompatActivity() {
                 refreshPlaybackCandidates()
             },
             // 同一会话自动换源时结算上一条线路，切到非 Hub 来源后停止归因。
-            onActiveSourceChanged = { request ->
-                if (request.hubUrlKey != activeFeedbackUrlKey) {
-                    finishHubFeedback()
-                    activeChannel?.let { beginHubFeedback(it, request) }
+            onActiveSourceChanged = { finishHubFeedback() },
+            onFeedbackAttempt = { session, metrics ->
+                val request = coordinator.startedFeedbackRequest(session)
+                if (request != null) {
+                    if (activeFeedbackUrlKey == null) activeChannel?.let { beginHubFeedback(it, request) }
+                    feedbackCollector.onAttemptStarted(metrics)
                 }
             },
+            onSwitchReason = feedbackCollector::onSwitchReason,
             onPlaybackStable = localRouteHealth::recordStable,
             isNetworkAvailable = { hasPlaybackNetwork() },
             onSourceAttemptFailed = { request, _ -> localRouteHealth.recordFailure(request) },
@@ -1080,6 +1084,9 @@ class MainActivity : AppCompatActivity() {
         openingChannelId = channel.id
         openingStartedMs = SystemClock.elapsedRealtime()
         PlaybackActivityFlag.release(nativePlaybackOwner)
+        if (manualSource != null && hasActiveSession) {
+            feedbackCollector.onSwitchReason(PlaybackSwitchReason.MANUAL_SWITCH)
+        }
         finishHubFeedback()
         hadRecoveryThisSession = false
         syncingHubAfterFailure = false
@@ -1136,8 +1143,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 is CatalogSourceSelectionResult.Selected -> {
                     currentAttemptRouteSnapshots = PlaybackUxPolicy.routeSnapshots(resolution.attemptedRequests)
-                    val started = coordinator.startedFeedbackRequest(resolution.session) ?: return@launch
-                    if (started.hubUrlKey != activeFeedbackUrlKey) beginHubFeedback(channel, started)
                 }
             }
         }

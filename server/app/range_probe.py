@@ -9,7 +9,24 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
 from app.delivery import landing_key
+from app.logutil import get_logger
 from app.throughput import dual_candidate
+
+log = get_logger('range_probe')
+
+
+def _failure_reason(exc):
+    code = getattr(exc, 'code', None)
+    if isinstance(code, int) and 300 <= code <= 599:
+        return f'http_{code}'
+    if isinstance(exc, TimeoutError):
+        return 'timeout'
+    if isinstance(exc, (ValueError, http.client.IncompleteRead)) or code in (200, 206):
+        return 'mismatch'
+    if isinstance(exc, InterruptedError):
+        return 'cancelled'
+    return 'transport'
+
 
 _UNSAFE = re.compile(rb'^[ \t]*#EXT-X-(?:KEY|SESSION-KEY|BYTERANGE|MAP|PART|PRELOAD-HINT|PREFETCH|'
                      rb'SERVER-CONTROL|RENDITION-REPORT|SKIP|I-FRAMES-ONLY)', re.I | re.M)
@@ -117,7 +134,7 @@ class RangeProbe:
             self._busy.remove(site)
             self._lock.notify_all()
 
-    def cooldown(self, site, headers):
+    def cooldown(self, site, headers, reason='unknown'):
         retry = headers.get('Retry-After') if headers else None
         retry = retry.strip() if isinstance(retry, str) else ''
         if retry.isascii() and retry.isdigit():
@@ -126,9 +143,24 @@ class RangeProbe:
             delay = _MAX_COOLDOWN_S if len(digits) > len(str(_MAX_COOLDOWN_S)) else int(digits or '0')
         else:
             delay = (_date(retry) or 0) - time.time()
-        until = time.monotonic() + min(_MAX_COOLDOWN_S, max(_COOLDOWN_S, delay))
+        duration = min(_MAX_COOLDOWN_S, max(_COOLDOWN_S, delay))
+        until = time.monotonic() + duration
         with self._lock:
-            self._until[site] = max(self._until.get(site, 0), until)
+            if until <= self._until.get(site, 0):
+                return
+            self._until[site] = until
+        # Only landing_key digests and closed reason codes may reach the log.
+        prefix = site[:12] if isinstance(site, str) and re.fullmatch('[0-9a-f]{64}', site) else 'unknown'
+        if not re.fullmatch(r'http_[3-5][0-9]{2}|timeout|mismatch|cancelled|transport', reason):
+            reason = 'unknown'
+        log.warning('site=%s reason=%s cooldown_s=%d', prefix, reason, duration)
+
+    def active_cooldown_count(self):
+        with self._lock:
+            now = time.monotonic()
+            for site in [key for key, until in self._until.items() if until <= now]:
+                del self._until[site]
+            return len(self._until)
 
     def measure(self, net, row, sample, ua, timeout, deadline=None, *, lease=None):
         """Only one extra segment per source, no redirects, retries or speculative requests."""
@@ -170,7 +202,7 @@ class RangeProbe:
                     return True
                 except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
                     cancel.set()
-                    self.cooldown(site, getattr(exc, 'headers', None))
+                    self.cooldown(site, getattr(exc, 'headers', None), _failure_reason(exc))
                     return False
 
             mid = len(data) // 2
@@ -182,7 +214,7 @@ class RangeProbe:
             if complete and finished <= end:
                 return (finished - start) * 1000 / duration_ms
             if complete:
-                self.cooldown(site, None)
+                self.cooldown(site, None, 'timeout')
             return None
         finally:
             if lease is None:

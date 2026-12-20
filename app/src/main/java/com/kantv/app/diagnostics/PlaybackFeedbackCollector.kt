@@ -3,6 +3,8 @@ package com.kantv.app.diagnostics
 import com.kantv.app.catalog.FeedbackEngine
 import com.kantv.app.catalog.FeedbackFailReason
 import com.kantv.app.catalog.FeedbackOutcome
+import com.kantv.app.playback.PlaybackAttemptMetrics
+import com.kantv.app.playback.PlaybackSwitchReason
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,7 +51,26 @@ data class PlaybackFeedbackResult(
      * 契约要求"要么整组给齐、要么整组不给"，绝不把"没测"报成"零冻结"。
      */
     val freezeMeasured: Boolean = false,
-)
+    val rebuffers: Int? = null,
+    val rebufferMs: Long? = null,
+    val rangeMode: String? = null,
+    val rangeRateLimited: Boolean = false,
+    val weakLiveOffsetMs: Long? = null,
+    val droppedFrames: Int? = null,
+    val switchReason: String? = null,
+) {
+    /** Shared wire rules for persisted and uploaded JSON. Never forward arbitrary text. */
+    internal fun writeAttemptFields(put: (String, Any) -> Unit) {
+        rebuffers?.takeIf { it > 0 }?.let { put("rebuffers", it) }
+        rebufferMs?.takeIf { it > 0 }?.let { put("rebuffer_ms", it) }
+        rangeMode?.takeIf { it == "single" || it == "probing" || it == "dual" }?.let { put("range_mode", it) }
+        if (rangeRateLimited) put("range_rate_limited", true)
+        weakLiveOffsetMs?.takeIf { it > 0 }?.let { put("weak_live_offset_ms", it) }
+        droppedFrames?.takeIf { it > 0 }?.let { put("dropped_frames", it) }
+        switchReason?.takeIf { value -> PlaybackSwitchReason.entries.any { it.code == value } }
+            ?.let { put("switch_reason", it) }
+    }
+}
 
 /**
  * 回流「冻结」字段的契约常量（两端冻结，2026-09-18）。
@@ -98,10 +119,14 @@ class PlaybackFeedbackCollector(
     private var failReason: FeedbackFailReason? = null
     private var ended = false
 
-    // —— 反复短缓冲计数：只参与 outcome 判定，不新增上报字段（契约 §4 字段集冻结）——
+    // outcome 仍按整次附着累计。新字段只报本次打开以来的增量。
     // 记录理由见 [onRebufferCounted]：这个节奏既进不了 stalls，也进不了冻结段。
     private var countedRebuffers = 0
     private var countedRebufferMs = 0L
+    private var previousRebuffers = 0
+    private var previousRebufferMs = 0L
+    private var attempt: PlaybackAttemptMetrics? = null
+    private var switchReason: PlaybackSwitchReason? = null
 
     // —— 冻结口径（契约两端冻结：FREEZE_THRESHOLD_SECONDS = 6）——
     // 段长 = 最后一次"画面推进" → 下一次"画面推进"（或该次附着结束）；
@@ -130,6 +155,10 @@ class PlaybackFeedbackCollector(
         ended = false
         countedRebuffers = 0
         countedRebufferMs = 0L
+        previousRebuffers = 0
+        previousRebufferMs = 0L
+        attempt = null
+        switchReason = null
         // 开播即"用户在看"：后续由 UI 生命周期与播放状态驱动开合。
         watching = true
         watchingSinceMs = nowMs
@@ -227,6 +256,18 @@ class PlaybackFeedbackCollector(
         countedRebufferMs += durationMs
     }
 
+    fun onAttemptStarted(metrics: PlaybackAttemptMetrics) {
+        if (session == null || ended) return
+        attempt = metrics
+        previousRebuffers = countedRebuffers
+        previousRebufferMs = countedRebufferMs
+        switchReason = null
+    }
+
+    fun onSwitchReason(reason: PlaybackSwitchReason) {
+        if (session != null && !ended) switchReason = reason
+    }
+
     fun onFailure(reason: FeedbackFailReason, nowMs: Long = this.nowMs()) {
         if (session == null) return
         onStallEnded(nowMs)
@@ -290,6 +331,13 @@ class PlaybackFeedbackCollector(
             freezeLongSegments = longSegments,
             pictureProgressEvents = progressEvents,
             freezeMeasured = true,
+            rebuffers = (countedRebuffers - previousRebuffers).takeIf { it > 0 },
+            rebufferMs = (countedRebufferMs - previousRebufferMs).takeIf { it > 0 },
+            rangeMode = attempt?.rangeMode,
+            rangeRateLimited = attempt?.rangeRateLimited == true,
+            weakLiveOffsetMs = attempt?.weakLiveOffsetMs?.takeIf { it > 0 },
+            droppedFrames = attempt?.droppedFrames?.takeIf { it > 0 },
+            switchReason = switchReason?.code,
         )
     }
 
@@ -433,6 +481,10 @@ object FeedbackPayloadEncoder {
             builder.append("\"play_seconds\":").append(result.playSeconds).append(',')
             builder.append("\"fail_reason\":").append(result.failReason?.let { quote(it.wireName) } ?: "null").append(',')
             builder.append("\"observed_at\":").append(quote(result.observedAt))
+            result.writeAttemptFields { key, value ->
+                builder.append(',').append(quote(key)).append(':')
+                builder.append(if (value is String) quote(value) else value.toString())
+            }
             // 契约：冻结口径五个字段 + 事件计数**整组给齐或整组不给**。
             // 未采集（旧队列记录）时整组省略——绝不把"没测"报成"零冻结"。
             if (result.freezeMeasured) {

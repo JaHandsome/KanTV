@@ -88,6 +88,7 @@ data class PlaybackTrackSnapshot(
 )
 
 sealed interface PlaybackTechnicalUpdate {
+    data class AttemptStarted(val metrics: PlaybackAttemptMetrics) : PlaybackTechnicalUpdate
     data object PreparingPlayback : PlaybackTechnicalUpdate
     data class RuntimeGeneration(val generation: Long, val reopened: Boolean = false) : PlaybackTechnicalUpdate
     data class StreamDeliverySelected(

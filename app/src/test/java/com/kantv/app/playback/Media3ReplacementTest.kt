@@ -238,8 +238,17 @@ class Media3ReplacementTest {
         engine.field("activeSessionId").setLong(engine, 7)
         engine.field("playbackRequested").setBoolean(engine, true)
         val worker = HlsRangeWorker()
-        val http = PlaybackHttpSession(emptyMap(), worker, { _, _ -> error("unused") }, { 123L })
+        val old = PlaybackAttemptMetrics(7, 0, 12_000)
+        old.onDroppedFrames(7, 0, 4)
+        val attempts = mutableListOf<PlaybackAttemptMetrics>()
+        engine.setEventListener { event ->
+            val update = (event as PlaybackEvent.Technical).update as PlaybackTechnicalUpdate.AttemptStarted
+            assertEquals(7L, event.sessionId)
+            attempts += update.metrics
+        }
+        val http = PlaybackHttpSession(emptyMap(), worker, { _, _ -> error("unused") }, { 123L }, old)
         http.firstFrame(123)
+        assertNull(old.rangeMode)
         engine.field("httpSession").set(engine, http)
         engine.field("activeRequest").set(engine, PlaybackRequest("one", TEST_TS, mimeType = "video/x-flv"))
         engine.recoverToLive(7)
@@ -249,7 +258,13 @@ class Media3ReplacementTest {
         engine.recoverToLive(6)
         assertTrue(calls.isEmpty())
         assertTrue(policy.renderedFirstFrame)
+        assertTrue(attempts.isEmpty())
         engine.recoverToLive(7)
+        val current = attempts.single()
+        assertNotSame(old, current)
+        assertSame(current, http.metrics)
+        assertEquals(12_000L, current.weakLiveOffsetMs)
+        assertEquals(0, current.droppedFrames)
         assertNull(http.policy)
         assertFalse(policy.renderedFirstFrame)
         assertEquals(0, policy.getMinimumLoadableRetryCount(C.DATA_TYPE_MANIFEST))

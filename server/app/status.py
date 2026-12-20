@@ -143,11 +143,12 @@ _PAGE_TMPL = """<!DOCTYPE html>
 class StatusProvider(object):
     """聚合 cfg / db / scheduler 数据生成健康与状态视图（只读）。"""
 
-    def __init__(self, cfg, db, scheduler=None):
+    def __init__(self, cfg, db, scheduler=None, range_probe=None):
         """scheduler 可为 None（离线测试/独立装配），此时心跳项报未知但不误报故障。"""
         self.cfg = cfg
         self.db = db
         self.scheduler = scheduler
+        self.range_probe = range_probe
         self._cache_lock = threading.Lock()
         self._probe_rate_cache = None
 
@@ -451,7 +452,15 @@ class StatusProvider(object):
 
     def api_status(self):
         """GET /api/status 的 JSON 数据。"""
-        return self.snapshot()
+        snap = self.snapshot()
+        with self.cfg.lock:
+            scope, params = channel_scope(self.cfg.channels.get('channels') or [])
+        row = self.db.query_one(
+            f"SELECT COUNT(*) AS c FROM sources WHERE {scope} AND status='active' AND quality_tier='dual'",
+            params)
+        snap['dual_sources'] = int(row['c'])
+        snap['range_cooldown_sites'] = self.range_probe.active_cooldown_count() if self.range_probe else 0
+        return snap
 
     def render_html(self):
         """GET /status 的服务端预渲染 HTML（无 JS）。"""

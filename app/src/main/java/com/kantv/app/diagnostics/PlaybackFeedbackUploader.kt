@@ -326,6 +326,7 @@ internal object FeedbackQueueCodec {
                     .put("fail_reason", result.failReason?.wireName ?: JSONObject.NULL)
                     .put("observed_at", result.observedAt)
                     .apply {
+                        result.writeAttemptFields { key, value -> put(key, value) }
                         // 冻结口径：整组给齐或整组不给（旧版本写入的队列记录没有这一组）。
                         if (result.freezeMeasured) {
                             // 成组五个字段 + 独立可选的长冻结段数（-1 = 本次取不到，只省它一个）。
@@ -376,6 +377,13 @@ internal object FeedbackQueueCodec {
                     pictureProgressEvents = row.optInt("picture_progress_events", 0),
                     // 只有真的采到这一组才算"已采集"：旧队列记录缺键 → 整组不上报。
                     freezeMeasured = row.has("active_seconds"),
+                    rebuffers = row.optInt("rebuffers", 0).takeIf { it > 0 },
+                    rebufferMs = row.optLong("rebuffer_ms", 0L).takeIf { it > 0 },
+                    rangeMode = row.stringOrNull("range_mode"),
+                    rangeRateLimited = row.optBoolean("range_rate_limited", false),
+                    weakLiveOffsetMs = row.optLong("weak_live_offset_ms", 0L).takeIf { it > 0 },
+                    droppedFrames = row.optInt("dropped_frames", 0).takeIf { it > 0 },
+                    switchReason = row.stringOrNull("switch_reason"),
                 )
             }
         } catch (_: Exception) {

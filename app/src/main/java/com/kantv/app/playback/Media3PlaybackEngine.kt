@@ -238,7 +238,12 @@ class Media3PlaybackEngine(
                 droppedFrames: Int,
                 elapsedMs: Long,
             ) {
-                sessionIdFor(eventTime)
+                val sessionId = sessionIdFor(eventTime) ?: return
+                val attempt = httpSession ?: return
+                // A live seek retains the MediaItem. Reject batches spanning that boundary.
+                if (eventTime.realtimeMs - elapsedMs >= attempt.startedAtMs) {
+                    attempt.metrics?.onDroppedFrames(sessionId, openGeneration, droppedFrames)
+                }
             }
 
             override fun onVideoFrameProcessingOffset(
@@ -332,7 +337,11 @@ class Media3PlaybackEngine(
             open(request, reopened = true, liveConfiguration = recovery)
             return
         }
-        httpSession?.reset()
+        val metrics = httpSession?.metrics?.let {
+            PlaybackAttemptMetrics(sessionId, openGeneration, it.weakLiveOffsetMs)
+        }
+        httpSession?.reset(metrics)
+        metrics?.let { reportAttempt(sessionId, it) }
         rebuffered = false
         progress = MediaProgressSignals()
         loadErrorPolicy.renderedFirstFrame = false
@@ -418,6 +427,11 @@ class Media3PlaybackEngine(
         player.release()
     }
 
+    private fun reportAttempt(sessionId: Long, metrics: PlaybackAttemptMetrics) {
+        if (sessionId != activeSessionId || httpSession?.metrics !== metrics) return
+        listener(PlaybackEvent.Technical(sessionId, PlaybackTechnicalUpdate.AttemptStarted(metrics)))
+    }
+
     private fun recoveryLiveConfiguration(request: PlaybackRequest): MediaItem.LiveConfiguration? {
         val session = httpSession ?: return null
         if (activeRequest !== request || request.isFlv() || request.drm != null ||
@@ -456,11 +470,19 @@ class Media3PlaybackEngine(
             PlaybackTechnicalUpdate.StreamDeliverySelected(StreamDeliveryStrategy.DIRECT, StreamDeliveryReason.DEFAULT),
         ))
         listener(PlaybackEvent.Technical(observedSessionId, PlaybackTechnicalUpdate.RuntimeGeneration(observedGeneration, reopened)))
+        val useHls = !request.isFlv() && (forceHlsForActiveSession || request.isHls())
+        val metrics = request.hubUrlKey?.let {
+            PlaybackAttemptMetrics(observedSessionId, observedGeneration, liveConfiguration?.targetOffsetMs)
+        }
         val session = PlaybackHttpSession(
             request.requestHeaders, rangeWorker,
             { headers, timeouts -> httpFactoryCache.forHeaders(headers, timeouts).createDataSource() },
+            metrics = metrics,
+            rangeApplicable = metrics != null && useHls && request.drm == null &&
+                (request.uri.startsWith("https://", true) || request.uri.startsWith("http://", true)),
         )
         httpSession = session
+        metrics?.let { reportAttempt(observedSessionId, it) }
         val httpFactory = session.factory()
         val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaItem = MediaItem.Builder()
@@ -472,7 +494,6 @@ class Media3PlaybackEngine(
             .apply { request.mimeType?.let(::setMimeType) }
             .apply { liveConfiguration?.let(::setLiveConfiguration) }
             .build()
-        val useHls = !request.isFlv() && (forceHlsForActiveSession || request.isHls())
         debugLog(
             "prepare session=$activeSessionId " +
                 "useHls=$useHls mime=${request.mimeType ?: "none"} drm=${request.drm != null}",
